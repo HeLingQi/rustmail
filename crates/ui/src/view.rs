@@ -3406,7 +3406,7 @@ fn secondary_module_view(s: &AppState, p: &MailPalette) -> El {
                             Button::new("保存策略")
                                 .control_size(ControlSize::Regular)
                                 .variant(ButtonVariant::Outline)
-                                .on_press(|s: &mut AppState| s.save_update_settings())
+                                .on_press(|s: &mut AppState| { let _ = s.save_update_settings(); })
                                 .build(&p.kit)
                                 .key("settings/update-save"),
                         )

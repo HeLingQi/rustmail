@@ -247,9 +247,9 @@ impl WorkerHandle {
                             .await
                             {
                                 Ok(avail) => {
-                                    let mut next = cfg;
-                                    next.last_checked_at = Some(Utc::now().timestamp());
                                     if let Ok(db) = MailDb::open(&paths_u.db_path) {
+                                        let mut next = db.load_update_settings().unwrap_or(cfg);
+                                        next.last_checked_at = Some(Utc::now().timestamp());
                                         let _ = db.save_update_settings(&next);
                                     }
                                     push_event(

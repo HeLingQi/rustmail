@@ -5,6 +5,7 @@ on:
     branches: [main]
     tags: ["v*"]
   pull_request:
+  workflow_dispatch:
 
 jobs:
   verify:
@@ -25,6 +26,7 @@ jobs:
           ! cargo tree --workspace | grep -i "openssl"
 
   build-linux-musl:
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
     needs: verify
     runs-on: ubuntu-latest
     env:
@@ -46,6 +48,7 @@ jobs:
           path: dist/release/rustmail-linux-musl-x86_64.tar.gz
 
   build-windows:
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
     needs: verify
     runs-on: windows-latest
     env:
@@ -65,6 +68,7 @@ jobs:
           path: dist/release/rustmail-windows-x86_64.zip
 
   build-macos:
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
     needs: verify
     runs-on: macos-latest
     env:
@@ -91,6 +95,7 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
       - uses: actions/download-artifact@v4
         with:
           path: release-assets
@@ -98,7 +103,7 @@ jobs:
       - name: Generate unified SHA256SUMS.txt
         run: |
           cd release-assets
-          sha256sum * > SHA256SUMS.txt
+          sha256sum rustmail-* > SHA256SUMS.txt
           cat SHA256SUMS.txt
       - name: Sign SHA256SUMS.txt with Ed25519 (when secret configured)
         env:
@@ -119,6 +124,10 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release create "$GITHUB_REF_NAME" release-assets/* \
-            --title "RustMail $GITHUB_REF_NAME" \
-            --generate-notes
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" release-assets/* --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" release-assets/* \
+              --title "RustMail $GITHUB_REF_NAME" \
+              --generate-notes
+          fi

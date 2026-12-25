@@ -61,10 +61,14 @@ fn validate_update_url(url: &str) -> Result<(), ProtoError> {
         ));
     }
     let lower = trimmed.to_ascii_lowercase();
-    if lower.starts_with("https://")
-        || lower.starts_with("http://127.0.0.1")
-        || lower.starts_with("http://localhost")
-    {
+    let is_loopback_http = ["http://127.0.0.1", "http://localhost", "http://[::1]"]
+        .iter()
+        .any(|prefix| {
+            lower.strip_prefix(prefix).is_some_and(|rest| {
+                rest.is_empty() || rest.starts_with('/') || rest.starts_with(':')
+            })
+        });
+    if lower.starts_with("https://") || is_loopback_http {
         Ok(())
     } else {
         Err(ProtoError::Protocol(
@@ -124,14 +128,8 @@ pub async fn check_for_update_for_os(
             resp.status()
         )));
     }
-    let bytes = resp
-        .bytes()
-        .await
-        .map_err(|e| ProtoError::Connection(e.to_string()))?;
-    if bytes.len() > MAX_FEED_BYTES {
-        return Err(ProtoError::Protocol("更新清单体积超过 2 MiB 限制".into()));
-    }
-    let body = String::from_utf8(bytes.to_vec())
+    let bytes = read_bounded_response(resp, MAX_FEED_BYTES, "更新清单").await?;
+    let body = String::from_utf8(bytes)
         .map_err(|e| ProtoError::Protocol(format!("更新清单非 UTF-8：{e}")))?;
 
     let Some(mut release) =
@@ -204,14 +202,29 @@ async fn fetch_bounded_bytes(
             resp.status()
         )));
     }
-    let bytes = resp
-        .bytes()
-        .await
-        .map_err(|e| ProtoError::Connection(e.to_string()))?;
-    if bytes.len() > max_bytes {
+    read_bounded_response(resp, max_bytes, label).await
+}
+
+async fn read_bounded_response(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+    label: &str,
+) -> Result<Vec<u8>, ProtoError> {
+    if resp.content_length().is_some_and(|n| n > max_bytes as u64) {
         return Err(ProtoError::Protocol(format!("{label} 体积超出上限")));
     }
-    Ok(bytes.to_vec())
+    let mut out = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| ProtoError::Connection(e.to_string()))?
+    {
+        if out.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(ProtoError::Protocol(format!("{label} 体积超出上限")));
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
 }
 
 pub async fn download_and_verify_update(
@@ -240,8 +253,7 @@ pub async fn download_and_verify_update(
     let safe_name = sanitize_asset_filename(raw_name);
     fs::create_dir_all(dest_dir).map_err(|e| ProtoError::Protocol(e.to_string()))?;
     let final_path = dest_dir.join(&safe_name);
-    let tmp_path = dest_dir.join(format!(".{safe_name}.part"));
-    let _ = fs::remove_file(&tmp_path);
+    let tmp_path = dest_dir.join(format!(".{safe_name}.{}.part", uuid::Uuid::new_v4()));
 
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(DOWNLOAD_TIMEOUT_SECS))
@@ -506,16 +518,23 @@ mod tests {
                 .is_err()
         );
 
-        // Plain HTTP to non-loopback host is rejected.
-        let bad_cfg = UpdateSettings {
-            feed_url: "http://evil.example.com/releases".into(),
-            ..UpdateSettings::default()
-        };
-        assert!(
-            check_for_update_for_os("0.1.0", &bad_cfg, false, "windows")
-                .await
-                .is_err()
-        );
+        // Plain HTTP to non-loopback or prefix-spoofed loopback host is rejected.
+        for bad_url in [
+            "http://evil.example.com/releases",
+            "http://localhost.evil.com/releases",
+            "http://127.0.0.1.evil.com/releases",
+        ] {
+            let bad_cfg = UpdateSettings {
+                feed_url: bad_url.into(),
+                ..UpdateSettings::default()
+            };
+            assert!(
+                check_for_update_for_os("0.1.0", &bad_cfg, false, "windows")
+                    .await
+                    .is_err(),
+                "expected {bad_url} to be rejected"
+            );
+        }
 
         let _ = fs::remove_dir_all(&dir);
         server.await.unwrap();

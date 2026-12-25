@@ -3529,7 +3529,7 @@ impl AppState {
         self.status_notice = Some(msg.into());
     }
 
-    pub fn save_update_settings(&mut self) {
+    pub fn save_update_settings(&mut self) -> bool {
         let feed = self.update_feed_input.text.trim();
         self.update_settings.feed_url = if feed.is_empty() {
             rustmail_core::update::DEFAULT_UPDATE_FEED_URL.to_owned()
@@ -3541,7 +3541,7 @@ impl AppState {
             let msg = "Ed25519 公钥必须是 64 位十六进制字符".to_owned();
             self.update_status_text = Some(msg.clone());
             self.status_notice = Some(msg);
-            return;
+            return false;
         }
         self.update_settings.signing_public_key = (!pk.is_empty()).then(|| pk.to_ascii_lowercase());
         self.update_feed_input
@@ -3556,13 +3556,19 @@ impl AppState {
             Ok(()) => {
                 self.update_status_text = Some("更新策略已保存".into());
                 self.status_notice = Some("更新策略已保存".into());
+                true
             }
-            Err(e) => self.status_notice = Some(format!("保存更新策略失败：{e}")),
+            Err(e) => {
+                self.status_notice = Some(format!("保存更新策略失败：{e}"));
+                false
+            }
         }
     }
 
     pub fn trigger_check_update(&mut self) {
-        self.save_update_settings();
+        if self.update_checking || !self.save_update_settings() {
+            return;
+        }
         if !self.worker.is_enabled() {
             let msg = format!(
                 "当前为演示模式（本地版本 v{}），正常启动可联网检查更新",
@@ -3578,6 +3584,9 @@ impl AppState {
     }
 
     pub fn download_available_update(&mut self) {
+        if self.update_downloading {
+            return;
+        }
         let Some(rel) = self.update_available.clone() else {
             return;
         };
