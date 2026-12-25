@@ -92,6 +92,13 @@ pub struct AppState {
     pub vault_unlock_password: rune::TextEdit,
     pub vault_new_password: rune::TextEdit,
     pub auto_sync_mins: rune::TextEdit,
+    pub update_settings: rustmail_core::update::UpdateSettings,
+    pub update_feed_input: rune::TextEdit,
+    pub update_pubkey_input: rune::TextEdit,
+    pub update_checking: bool,
+    pub update_downloading: bool,
+    pub update_available: Option<rustmail_core::update::UpdateReleaseInfo>,
+    pub update_status_text: Option<String>,
     pub templates: Vec<MailTemplate>,
     pub template_name_input: rune::TextEdit,
     pub compose_account_id: Option<String>,
@@ -327,6 +334,13 @@ impl AppState {
             vault_unlock_password: rune::TextEdit::new("").secure(),
             vault_new_password: rune::TextEdit::new("").secure(),
             auto_sync_mins: rune::TextEdit::new("5"),
+            update_settings: rustmail_core::update::UpdateSettings::default(),
+            update_feed_input: rune::TextEdit::new(rustmail_core::update::DEFAULT_UPDATE_FEED_URL),
+            update_pubkey_input: rune::TextEdit::new(""),
+            update_checking: false,
+            update_downloading: false,
+            update_available: None,
+            update_status_text: None,
             templates: Vec::new(),
             template_name_input: rune::TextEdit::new(""),
             compose_account_id: None,
@@ -473,6 +487,13 @@ impl AppState {
         state.refresh_counts();
         if let Ok(mins) = state.db.get_auto_sync_interval_mins() {
             state.auto_sync_mins.replace_text(mins.to_string());
+        }
+        if let Ok(ucfg) = state.db.load_update_settings() {
+            state.update_feed_input.replace_text(ucfg.feed_url.clone());
+            state
+                .update_pubkey_input
+                .replace_text(ucfg.signing_public_key.clone().unwrap_or_default());
+            state.update_settings = ucfg;
         }
         if !state.vault_locked
             && let Ok(tcfg) = state
@@ -787,6 +808,47 @@ impl AppState {
                 CoreEvent::ScheduledSendDispatched { message, .. } => {
                     self.refresh_counts();
                     self.status_notice = Some(message);
+                }
+                CoreEvent::UpdateCheckFinished {
+                    manual,
+                    available,
+                    error,
+                } => {
+                    self.update_checking = false;
+                    if let Ok(ucfg) = self.db.load_update_settings() {
+                        self.update_settings = ucfg;
+                    }
+                    if let Some(err) = error {
+                        if manual {
+                            let msg = format!("检查更新失败：{err}");
+                            self.update_status_text = Some(msg.clone());
+                            self.status_notice = Some(msg);
+                        }
+                    } else if let Some(rel) = available {
+                        let msg = format!("发现新版本 v{}", rel.version);
+                        self.update_status_text = Some(msg.clone());
+                        self.update_available = Some(*rel);
+                        self.status_notice = Some(msg);
+                    } else {
+                        self.update_available = None;
+                        if manual {
+                            let msg = format!("当前已是最新版本 v{}", env!("CARGO_PKG_VERSION"));
+                            self.update_status_text = Some(msg.clone());
+                            self.status_notice = Some(msg);
+                        }
+                    }
+                }
+                CoreEvent::UpdateDownloaded { ok, path, message } => {
+                    self.update_downloading = false;
+                    self.update_status_text = Some(message.clone());
+                    self.status_notice = Some(message);
+                    if ok
+                        && self.persistent_mode
+                        && let Some(p) = path
+                        && let Some(parent) = Path::new(&p).parent()
+                    {
+                        let _ = rune::open_path(parent);
+                    }
                 }
                 CoreEvent::Error { message } => {
                     self.acct_busy = false;
@@ -3425,6 +3487,144 @@ impl AppState {
                 format!("已设置每 {mins} 分钟自动同步邮件与追踪事件")
             });
         }
+    }
+
+    pub fn cycle_update_policy(&mut self) {
+        self.update_settings.policy = self.update_settings.policy.next();
+        if let Err(e) = self.db.save_update_settings(&self.update_settings) {
+            self.status_notice = Some(format!("保存更新策略失败：{e}"));
+            return;
+        }
+        let msg = format!("更新策略已设为：{}", self.update_settings.policy.label_zh());
+        self.update_status_text = Some(msg.clone());
+        self.status_notice = Some(msg);
+    }
+
+    pub fn toggle_update_channel(&mut self) {
+        self.update_settings.channel = self.update_settings.channel.toggle();
+        if let Err(e) = self.db.save_update_settings(&self.update_settings) {
+            self.status_notice = Some(format!("保存更新通道失败：{e}"));
+            return;
+        }
+        let msg = format!(
+            "更新通道已设为：{}",
+            self.update_settings.channel.label_zh()
+        );
+        self.update_status_text = Some(msg.clone());
+        self.status_notice = Some(msg);
+    }
+
+    pub fn toggle_update_require_signature(&mut self) {
+        self.update_settings.require_signature = !self.update_settings.require_signature;
+        if let Err(e) = self.db.save_update_settings(&self.update_settings) {
+            self.status_notice = Some(format!("保存验签开关失败：{e}"));
+            return;
+        }
+        let msg = if self.update_settings.require_signature {
+            "已启用强制 Ed25519 签名校验"
+        } else {
+            "已关闭强制验签（若配置公钥仍会自动验签）"
+        };
+        self.update_status_text = Some(msg.into());
+        self.status_notice = Some(msg.into());
+    }
+
+    pub fn save_update_settings(&mut self) {
+        let feed = self.update_feed_input.text.trim();
+        self.update_settings.feed_url = if feed.is_empty() {
+            rustmail_core::update::DEFAULT_UPDATE_FEED_URL.to_owned()
+        } else {
+            feed.to_owned()
+        };
+        let pk = self.update_pubkey_input.text.trim();
+        if !pk.is_empty() && (pk.len() != 64 || !pk.bytes().all(|b| b.is_ascii_hexdigit())) {
+            let msg = "Ed25519 公钥必须是 64 位十六进制字符".to_owned();
+            self.update_status_text = Some(msg.clone());
+            self.status_notice = Some(msg);
+            return;
+        }
+        self.update_settings.signing_public_key = (!pk.is_empty()).then(|| pk.to_ascii_lowercase());
+        self.update_feed_input
+            .replace_text(self.update_settings.feed_url.clone());
+        self.update_pubkey_input.replace_text(
+            self.update_settings
+                .signing_public_key
+                .clone()
+                .unwrap_or_default(),
+        );
+        match self.db.save_update_settings(&self.update_settings) {
+            Ok(()) => {
+                self.update_status_text = Some("更新策略已保存".into());
+                self.status_notice = Some("更新策略已保存".into());
+            }
+            Err(e) => self.status_notice = Some(format!("保存更新策略失败：{e}")),
+        }
+    }
+
+    pub fn trigger_check_update(&mut self) {
+        self.save_update_settings();
+        if !self.worker.is_enabled() {
+            let msg = format!(
+                "当前为演示模式（本地版本 v{}），正常启动可联网检查更新",
+                env!("CARGO_PKG_VERSION")
+            );
+            self.update_status_text = Some(msg.clone());
+            self.status_notice = Some(msg);
+            return;
+        }
+        self.update_checking = true;
+        self.update_status_text = Some("正在检查新版本…".into());
+        let _ = self.worker.send(UiCommand::CheckForUpdate { manual: true });
+    }
+
+    pub fn download_available_update(&mut self) {
+        let Some(rel) = self.update_available.clone() else {
+            return;
+        };
+        if !self.worker.is_enabled() {
+            self.status_notice = Some("演示模式不支持下载安装包".into());
+            return;
+        }
+        let dest_dir = self
+            .storage_paths
+            .as_ref()
+            .map(|p| p.data_dir.join("updates"))
+            .unwrap_or_else(|| std::env::temp_dir().join("rustmail-updates"));
+        self.update_downloading = true;
+        self.update_status_text = Some(format!("正在下载并校验 v{}…", rel.version));
+        let _ = self.worker.send(UiCommand::DownloadUpdate {
+            release: Box::new(rel),
+            dest_dir: dest_dir.display().to_string(),
+        });
+    }
+
+    pub fn open_available_update_page(&mut self) {
+        if let Some(url) = self
+            .update_available
+            .as_ref()
+            .map(|r| r.html_url.clone())
+            .filter(|u| !u.is_empty())
+        {
+            self.pending_open_url = Some(url);
+        }
+    }
+
+    pub fn skip_available_update(&mut self) {
+        let Some(ver) = self.update_available.take().map(|r| r.version) else {
+            return;
+        };
+        self.update_settings.skipped_version = Some(ver.clone());
+        let _ = self.db.save_update_settings(&self.update_settings);
+        let msg = format!("已忽略版本 v{ver}（手动检查仍可查看）");
+        self.update_status_text = Some(msg.clone());
+        self.status_notice = Some(msg);
+    }
+
+    pub fn clear_skipped_update(&mut self) {
+        self.update_settings.skipped_version = None;
+        let _ = self.db.save_update_settings(&self.update_settings);
+        self.update_status_text = Some("已清除忽略的版本".into());
+        self.status_notice = Some("已清除忽略的版本".into());
     }
 }
 

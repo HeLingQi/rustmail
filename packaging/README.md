@@ -53,3 +53,14 @@ cp packaging/macos/Info.plist dist/RustMail.app/Contents/Info.plist
 ```
 
 分发前请使用 `codesign` 与 `xcrun notarytool` 完成签名与公证。
+
+## 4. 自动更新 Ed25519 签名配置
+
+1. 本地生成一对 Ed25519 签名密钥（私钥种子切勿提交到仓库）：
+   ```bash
+   cargo run -p rustmail-proto --bin rustmail-sign -- keygen
+   ```
+2. 在 GitHub 仓库 `Settings -> Secrets and variables -> Actions` 中配置：
+   - **Secret** `RUSTMAIL_RELEASE_SIGNING_KEY`：填入输出的 64 位私钥种子（用于发布时签出 `SHA256SUMS.txt.sig`）。
+   - **Variable** `RUSTMAIL_UPDATE_PUBKEY`：填入输出的 64 位公钥（编译期自动内置进 Windows/macOS/Linux 客户端）。
+3. 推送 `v*` 标签触发 Release 流水线后，CI 自动生成 `SHA256SUMS.txt` 与 `SHA256SUMS.txt.sig` 并完成自验签；客户端检查更新时先验 Ed25519 签名，再核对安装包 SHA-256。

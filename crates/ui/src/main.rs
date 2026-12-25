@@ -1051,4 +1051,109 @@ mod tests {
         assert!(!rt.state.show_l2_embedded);
         assert!(rt.native_views().is_empty());
     }
+
+    #[test]
+    fn update_policy_settings_badge_and_skip_version() {
+        let env = Env {
+            system_dark: false,
+            scale: 1.0,
+        };
+        let mut rt = Runtime::new(AppState::new_demo(), view::view, (1280.0, 740.0), env);
+        rt.frame(0.0);
+
+        tap(&mut rt, "rail/settings");
+        assert!(rt.find("settings/update-card").is_some());
+
+        // Policy cycles AutoCheck -> ManualOnly -> Disabled and persists.
+        assert_eq!(
+            rt.state.update_settings.policy,
+            rustmail_core::update::UpdatePolicy::AutoCheck
+        );
+        rt.state.cycle_update_policy();
+        assert_eq!(
+            rt.state.db.load_update_settings().unwrap().policy,
+            rustmail_core::update::UpdatePolicy::ManualOnly
+        );
+        rt.state.cycle_update_policy();
+        assert_eq!(
+            rt.state.db.load_update_settings().unwrap().policy,
+            rustmail_core::update::UpdatePolicy::Disabled
+        );
+
+        // Channel toggles Stable -> PreRelease and persists.
+        rt.state.toggle_update_channel();
+        assert_eq!(
+            rt.state.db.load_update_settings().unwrap().channel,
+            rustmail_core::update::UpdateChannel::PreRelease
+        );
+
+        // Custom feed URL and Ed25519 pubkey validation & persistence.
+        rt.state
+            .update_feed_input
+            .replace_text("https://mirror.example.com/rustmail/releases");
+        rt.state.update_pubkey_input.replace_text("not-valid-hex");
+        rt.state.save_update_settings();
+        assert!(
+            rt.state
+                .db
+                .load_update_settings()
+                .unwrap()
+                .signing_public_key
+                .is_none()
+        );
+
+        let valid_pk = "a1".repeat(32);
+        rt.state.update_pubkey_input.replace_text(valid_pk.clone());
+        rt.state.save_update_settings();
+        let saved_u = rt.state.db.load_update_settings().unwrap();
+        assert_eq!(
+            saved_u.feed_url,
+            "https://mirror.example.com/rustmail/releases"
+        );
+        assert_eq!(
+            saved_u.signing_public_key.as_deref(),
+            Some(valid_pk.as_str())
+        );
+
+        rt.state.toggle_update_require_signature();
+        assert!(
+            rt.state
+                .db
+                .load_update_settings()
+                .unwrap()
+                .require_signature
+        );
+
+        // Mock available update shows top-bar badge and skip persists.
+        rt.state.update_available = Some(rustmail_core::update::UpdateReleaseInfo {
+            version: "9.9.9".into(),
+            tag_name: "v9.9.9".into(),
+            notes: "测试更新说明".into(),
+            html_url: "https://github.com/HeLingQi/rustmail/releases/tag/v9.9.9".into(),
+            published_at: None,
+            asset_name: Some("rustmail-windows-x86_64.zip".into()),
+            asset_url: Some("https://example.com/rustmail-windows-x86_64.zip".into()),
+            checksums_url: None,
+            checksums_sig_url: None,
+            asset_sha256: Some("a".repeat(64)),
+            signature_verified: true,
+            is_prerelease: false,
+        });
+        tap(&mut rt, "rail/settings");
+        assert!(rt.find("tabbar/update-badge").is_some());
+        assert!(rt.find("settings/update-skip").is_some());
+
+        rt.state.skip_available_update();
+        tap(&mut rt, "rail/settings");
+        assert!(rt.find("tabbar/update-badge").is_none());
+        assert_eq!(
+            rt.state
+                .db
+                .load_update_settings()
+                .unwrap()
+                .skipped_version
+                .as_deref(),
+            Some("9.9.9")
+        );
+    }
 }

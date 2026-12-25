@@ -2485,6 +2485,22 @@ impl MailDb {
         self.set_setting("ui_dark_theme", if dark { "1" } else { "0" })
     }
 
+    pub fn load_update_settings(&self) -> Result<crate::update::UpdateSettings, CoreError> {
+        let Some(raw) = self.get_setting("update_settings")? else {
+            return Ok(crate::update::UpdateSettings::default());
+        };
+        serde_json::from_str(&raw).map_err(|e| CoreError::InvalidInput(e.to_string()))
+    }
+
+    pub fn save_update_settings(
+        &self,
+        cfg: &crate::update::UpdateSettings,
+    ) -> Result<(), CoreError> {
+        let json =
+            serde_json::to_string(cfg).map_err(|e| CoreError::InvalidInput(e.to_string()))?;
+        self.set_setting("update_settings", &json)
+    }
+
     pub fn list_templates(&self) -> Result<Vec<MailTemplate>, CoreError> {
         let mut stmt = self
             .conn

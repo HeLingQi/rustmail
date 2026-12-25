@@ -2989,6 +2989,7 @@ dependencies = [
  "base64 0.23.1",
  "chrono",
  "reqwest",
+ "ring",
  "rustls",
  "rustls-pki-types",
  "rustmail-core",

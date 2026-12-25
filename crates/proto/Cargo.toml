@@ -5,10 +5,15 @@ rust-version.workspace = true
 version.workspace = true
 license.workspace = true
 
+[[bin]]
+name = "rustmail-sign"
+path = "src/bin/rustmail_sign.rs"
+
 [dependencies]
 base64.workspace = true
 chrono.workspace = true
 reqwest.workspace = true
+ring.workspace = true
 rustls.workspace = true
 rustls-pki-types.workspace = true
 rustmail-core.workspace = true

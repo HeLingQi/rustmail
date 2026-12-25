@@ -320,13 +320,27 @@ fn tab_bar(s: &AppState, p: &MailPalette) -> El {
     .build(&p.kit)
     .key("tabbar/theme-toggle");
 
-    let mut right = row().gap(8.0).center_y();
+    let mut right = row().key("tabbar/right").gap(8.0).center_y();
     if let Some(n) = notice {
         right = right.child(n);
     }
-    right = right
-        .child(theme_btn)
-        .child(text("RustMail 1.6").font(p.tiny_font).color(p.text_muted));
+    if let Some(rel) = s.update_available.as_ref() {
+        right = right.child(
+            Button::new(format!("发现新版本 v{}", rel.version))
+                .control_size(ControlSize::Regular)
+                .variant(ButtonVariant::Contrast)
+                .on_press(|s: &mut AppState| {
+                    s.active_rail = RailModule::Settings;
+                })
+                .build(&p.kit)
+                .key("tabbar/update-badge"),
+        );
+    }
+    right = right.child(theme_btn).child(
+        text(format!("RustMail v{}", env!("CARGO_PKG_VERSION")))
+            .font(p.tiny_font)
+            .color(p.text_muted),
+    );
 
     row()
         .key("top-tab-bar")
@@ -3331,6 +3345,213 @@ fn secondary_module_view(s: &AppState, p: &MailPalette) -> El {
                 );
             }
             content = content.child(rules_card);
+
+            let mut update_card = col()
+                .key("settings/update-card")
+                .w_full()
+                .padding(12.0)
+                .gap(8.0)
+                .radius(6.0)
+                .fill(p.surface_alt)
+                .border(1.0, p.divider)
+                .child(
+                    row()
+                        .w_full()
+                        .gap(8.0)
+                        .center_y()
+                        .child(
+                            text(format!(
+                                "软件更新策略（当前 v{}）",
+                                env!("CARGO_PKG_VERSION")
+                            ))
+                            .font(p.ui_bold)
+                            .color(p.text_primary)
+                            .grow(1.0),
+                        )
+                        .child(
+                            Button::new(format!("策略：{}", s.update_settings.policy.label_zh()))
+                                .control_size(ControlSize::Regular)
+                                .variant(ButtonVariant::Outline)
+                                .on_press(|s: &mut AppState| s.cycle_update_policy())
+                                .build(&p.kit)
+                                .key("settings/update-policy"),
+                        )
+                        .child(
+                            Button::new(format!("通道：{}", s.update_settings.channel.label_zh()))
+                                .control_size(ControlSize::Regular)
+                                .variant(ButtonVariant::Outline)
+                                .on_press(|s: &mut AppState| s.toggle_update_channel())
+                                .build(&p.kit)
+                                .key("settings/update-channel"),
+                        ),
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .gap(8.0)
+                        .center_y()
+                        .child(
+                            el().grow(1.0).min_w(0.0).child(
+                                TextInput::new(&s.update_feed_input)
+                                    .placeholder(
+                                        "https://api.github.com/repos/HeLingQi/rustmail/releases",
+                                    )
+                                    .width(None)
+                                    .on_edit(|s: &mut AppState| &mut s.update_feed_input)
+                                    .build(&p.kit)
+                                    .key("settings/update-feed"),
+                            ),
+                        )
+                        .child(
+                            Button::new("保存策略")
+                                .control_size(ControlSize::Regular)
+                                .variant(ButtonVariant::Outline)
+                                .on_press(|s: &mut AppState| s.save_update_settings())
+                                .build(&p.kit)
+                                .key("settings/update-save"),
+                        )
+                        .child(
+                            Button::new(if s.update_checking {
+                                "检查中…"
+                            } else {
+                                "立即检查更新"
+                            })
+                            .control_size(ControlSize::Regular)
+                            .variant(ButtonVariant::Contrast)
+                            .on_press(|s: &mut AppState| s.trigger_check_update())
+                            .build(&p.kit)
+                            .key("settings/update-check"),
+                        ),
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .gap(8.0)
+                        .center_y()
+                        .child(
+                            el().grow(1.0).min_w(0.0).child(
+                                TextInput::new(&s.update_pubkey_input)
+                                    .placeholder(
+                                        if rustmail_proto::update::builtin_update_pubkey().is_some()
+                                        {
+                                            "Ed25519 公钥（已内置编译期公钥，留空即使用内置公钥）"
+                                        } else {
+                                            "Ed25519 公钥（64 位十六进制，填后自动验证 SHA256SUMS.txt.sig）"
+                                        },
+                                    )
+                                    .width(None)
+                                    .on_edit(|s: &mut AppState| &mut s.update_pubkey_input)
+                                    .build(&p.kit)
+                                    .key("settings/update-pubkey"),
+                            ),
+                        )
+                        .child(
+                            Button::new(if s.update_settings.require_signature {
+                                "强制验签：开"
+                            } else {
+                                "强制验签：关"
+                            })
+                            .control_size(ControlSize::Regular)
+                            .variant(ButtonVariant::Outline)
+                            .on_press(|s: &mut AppState| s.toggle_update_require_signature())
+                            .build(&p.kit)
+                            .key("settings/update-require-sig"),
+                        ),
+                );
+            if let Some(skipped) = s.update_settings.skipped_version.as_deref() {
+                update_card = update_card.child(
+                    row()
+                        .w_full()
+                        .gap(8.0)
+                        .center_y()
+                        .child(
+                            text(format!("已忽略版本：v{skipped}"))
+                                .font(p.tiny_font)
+                                .color(p.text_muted)
+                                .grow(1.0),
+                        )
+                        .child(
+                            Button::new("清除已忽略版本")
+                                .control_size(ControlSize::Regular)
+                                .variant(ButtonVariant::GhostMuted)
+                                .on_press(|s: &mut AppState| s.clear_skipped_update())
+                                .build(&p.kit)
+                                .key("settings/update-clear-skip"),
+                        ),
+                );
+            }
+            if let Some(rel) = s.update_available.as_ref() {
+                let sha_label = if rel.signature_verified && rel.asset_sha256.is_some() {
+                    "Ed25519 签名 + SHA-256 已验证"
+                } else if rel.asset_sha256.is_some() {
+                    "仅 SHA-256（未配置验签公钥）"
+                } else {
+                    "无匹配校验文件"
+                };
+                update_card = update_card.child(
+                    col()
+                        .w_full()
+                        .padding(10.0)
+                        .gap(6.0)
+                        .radius(5.0)
+                        .fill(p.surface)
+                        .border(1.0, p.accent)
+                        .child(
+                            row()
+                                .w_full()
+                                .gap(8.0)
+                                .center_y()
+                                .child(
+                                    text(format!("发现新版本 v{} · {sha_label}", rel.version))
+                                        .font(p.ui_bold)
+                                        .color(p.text_primary)
+                                        .grow(1.0),
+                                )
+                                .child(
+                                    Button::new(if s.update_downloading {
+                                        "下载校验中…"
+                                    } else {
+                                        "下载并校验"
+                                    })
+                                    .control_size(ControlSize::Regular)
+                                    .variant(ButtonVariant::Contrast)
+                                    .on_press(|s: &mut AppState| s.download_available_update())
+                                    .build(&p.kit)
+                                    .key("settings/update-download"),
+                                )
+                                .child(
+                                    Button::new("打开 Release 页")
+                                        .control_size(ControlSize::Regular)
+                                        .variant(ButtonVariant::Outline)
+                                        .on_press(|s: &mut AppState| s.open_available_update_page())
+                                        .build(&p.kit)
+                                        .key("settings/update-open-url"),
+                                )
+                                .child(
+                                    Button::new("忽略此版本")
+                                        .control_size(ControlSize::Regular)
+                                        .variant(ButtonVariant::GhostMuted)
+                                        .on_press(|s: &mut AppState| s.skip_available_update())
+                                        .build(&p.kit)
+                                        .key("settings/update-skip"),
+                                ),
+                        )
+                        .child(
+                            text(if rel.notes.trim().is_empty() {
+                                "暂无更新说明。".to_owned()
+                            } else {
+                                rel.notes.clone()
+                            })
+                            .font(p.small_font)
+                            .color(p.text_secondary)
+                            .wrap(),
+                        ),
+                );
+            } else if let Some(msg) = s.update_status_text.as_deref() {
+                update_card =
+                    update_card.child(text(msg).font(p.small_font).color(p.text_secondary).wrap());
+            }
+            content = content.child(update_card);
 
             let io_card = col()
                 .key("settings/io-card")

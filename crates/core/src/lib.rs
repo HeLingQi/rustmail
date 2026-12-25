@@ -11,4 +11,5 @@ pub mod model;
 pub mod rules;
 pub mod storage;
 pub mod tokenizer;
+pub mod update;
 pub mod vault;

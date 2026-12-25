@@ -1,5 +1,6 @@
 use crate::campaign::{CampaignStats, CampaignStatus};
 use crate::model::{AccountConfig, AccountSecret, ComposeDraft};
+use crate::update::UpdateReleaseInfo;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MessageFilter {
@@ -91,6 +92,13 @@ pub enum UiCommand {
     EmptyRemoteTrash {
         account_id: String,
     },
+    CheckForUpdate {
+        manual: bool,
+    },
+    DownloadUpdate {
+        release: Box<UpdateReleaseInfo>,
+        dest_dir: String,
+    },
 }
 
 /// Events pushed from the background tokio runtime to the Rune UI thread.
@@ -171,6 +179,16 @@ pub enum CoreEvent {
     ScheduledSendDispatched {
         id: String,
         ok: bool,
+        message: String,
+    },
+    UpdateCheckFinished {
+        manual: bool,
+        available: Option<Box<UpdateReleaseInfo>>,
+        error: Option<String>,
+    },
+    UpdateDownloaded {
+        ok: bool,
+        path: Option<String>,
         message: String,
     },
     Error {

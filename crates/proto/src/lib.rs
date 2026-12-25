@@ -6,6 +6,7 @@ pub mod service;
 pub mod smtp;
 pub mod tls;
 pub mod tracking;
+pub mod update;
 pub mod utf7;
 
 use rustmail_core::model::ComposeDraft;

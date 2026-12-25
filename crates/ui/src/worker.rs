@@ -14,6 +14,7 @@ use rustmail_core::db::MailDb;
 use rustmail_core::ipc::{CoreEvent, UiCommand};
 use rustmail_core::model::{AiApprovalStatus, AiAuditLog};
 use rustmail_core::storage::AppPaths;
+use rustmail_core::update::UpdatePolicy;
 use rustmail_core::vault::MasterKey;
 use rustmail_proto::campaign::{ClockMode, SmtpCampaignSender, run_campaign};
 use rustmail_proto::imap::IdleEvent;
@@ -56,6 +57,8 @@ impl WorkerHandle {
         let campaign_cancels: CancelMap = Arc::new(Mutex::new(HashMap::new()));
         let cancels_clone = campaign_cancels.clone();
         let timer_tx = cmd_tx.clone();
+        let update_boot_tx = cmd_tx.clone();
+        let update_boot_paths = paths.clone();
         let idle_tx = cmd_tx.clone();
         let timer_paths = paths.clone();
         let timer_ev_tx = ev_tx.clone();
@@ -84,6 +87,15 @@ impl WorkerHandle {
                     );
                     return;
                 };
+                rt.spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                    let should_check = MailDb::open(&update_boot_paths.db_path)
+                        .and_then(|db| db.load_update_settings())
+                        .is_ok_and(|cfg| cfg.policy == UpdatePolicy::AutoCheck);
+                    if should_check {
+                        let _ = update_boot_tx.send(UiCommand::CheckForUpdate { manual: false });
+                    }
+                });
                 let timer_key = MasterKey::from_bytes(master_key_bytes);
                 rt.spawn(async move {
                     let mut elapsed = 0u64;
@@ -202,6 +214,114 @@ impl WorkerHandle {
                 });
                 let mut mcp_shutdown: Option<tokio::sync::oneshot::Sender<()>> = None;
                 while let Ok(cmd) = cmd_rx.recv() {
+                    if let UiCommand::CheckForUpdate { manual } = cmd {
+                        let ev_tx_u = ev_tx.clone();
+                        let waker_u = waker_clone.clone();
+                        let paths_u = paths.clone();
+                        rt.spawn(async move {
+                            let cfg = match MailDb::open(&paths_u.db_path)
+                                .and_then(|db| db.load_update_settings())
+                            {
+                                Ok(c) => c,
+                                Err(e) => {
+                                    push_event(
+                                        &ev_tx_u,
+                                        &waker_u,
+                                        CoreEvent::UpdateCheckFinished {
+                                            manual,
+                                            available: None,
+                                            error: Some(e.to_string()),
+                                        },
+                                    );
+                                    return;
+                                }
+                            };
+                            if !manual && cfg.policy != UpdatePolicy::AutoCheck {
+                                return;
+                            }
+                            match rustmail_proto::update::check_for_update(
+                                env!("CARGO_PKG_VERSION"),
+                                &cfg,
+                                manual,
+                            )
+                            .await
+                            {
+                                Ok(avail) => {
+                                    let mut next = cfg;
+                                    next.last_checked_at = Some(Utc::now().timestamp());
+                                    if let Ok(db) = MailDb::open(&paths_u.db_path) {
+                                        let _ = db.save_update_settings(&next);
+                                    }
+                                    push_event(
+                                        &ev_tx_u,
+                                        &waker_u,
+                                        CoreEvent::UpdateCheckFinished {
+                                            manual,
+                                            available: avail.map(Box::new),
+                                            error: None,
+                                        },
+                                    );
+                                }
+                                Err(e) => push_event(
+                                    &ev_tx_u,
+                                    &waker_u,
+                                    CoreEvent::UpdateCheckFinished {
+                                        manual,
+                                        available: None,
+                                        error: Some(e.to_string()),
+                                    },
+                                ),
+                            }
+                        });
+                        continue;
+                    }
+                    if let UiCommand::DownloadUpdate { release, dest_dir } = cmd {
+                        let ev_tx_d = ev_tx.clone();
+                        let waker_d = waker_clone.clone();
+                        let paths_d = paths.clone();
+                        rt.spawn(async move {
+                            let require_sig = MailDb::open(&paths_d.db_path)
+                                .and_then(|db| db.load_update_settings())
+                                .is_ok_and(|cfg| {
+                                    cfg.require_signature
+                                        || cfg
+                                            .effective_public_key(
+                                                rustmail_proto::update::builtin_update_pubkey(),
+                                            )
+                                            .is_some()
+                                });
+                            match rustmail_proto::update::download_and_verify_update(
+                                &release,
+                                std::path::Path::new(&dest_dir),
+                                require_sig,
+                            )
+                            .await
+                            {
+                                Ok(path) => push_event(
+                                    &ev_tx_d,
+                                    &waker_d,
+                                    CoreEvent::UpdateDownloaded {
+                                        ok: true,
+                                        path: Some(path.display().to_string()),
+                                        message: format!(
+                                            "安装包下载并校验通过：{}",
+                                            path.display()
+                                        ),
+                                    },
+                                ),
+                                Err(e) => push_event(
+                                    &ev_tx_d,
+                                    &waker_d,
+                                    CoreEvent::UpdateDownloaded {
+                                        ok: false,
+                                        path: None,
+                                        message: format!("更新下载失败：{e}"),
+                                    },
+                                ),
+                            }
+                        });
+                        continue;
+                    }
                     if let UiCommand::UpdateSyncInterval { minutes } = cmd {
                         sync_interval_secs.store((minutes as u64) * 60, Ordering::Relaxed);
                         continue;
@@ -867,7 +987,9 @@ async fn handle_command(
         | UiCommand::PauseCampaign { .. }
         | UiCommand::ToggleMcpHttpServer { .. }
         | UiCommand::UpdateSyncInterval { .. }
-        | UiCommand::StartOAuthLogin { .. } => {}
+        | UiCommand::StartOAuthLogin { .. }
+        | UiCommand::CheckForUpdate { .. }
+        | UiCommand::DownloadUpdate { .. } => {}
     }
 }
 
