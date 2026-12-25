@@ -1,0 +1,578 @@
+use scraper::Html;
+use scraper::node::Node;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HtmlBlock {
+    Heading {
+        level: u8,
+        text: String,
+    },
+    Paragraph(String),
+    Quote(String),
+    ListItem {
+        ordered: bool,
+        index: usize,
+        text: String,
+    },
+    Table {
+        rows: Vec<Vec<String>>,
+    },
+    LinkButton {
+        label: String,
+        href: String,
+    },
+    ImageCard {
+        alt: String,
+        src: String,
+        blocked: bool,
+    },
+    Divider,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SanitizedHtml {
+    pub blocks: Vec<HtmlBlock>,
+    pub sandbox_document: String,
+    pub blocked_remote_images: usize,
+    pub is_complex_edm: bool,
+}
+
+const STRIPPED_TAGS: &[&str] = &[
+    "script", "style", "head", "iframe", "object", "embed", "applet", "form", "noscript", "svg",
+    "math", "base", "meta", "link",
+];
+
+pub fn sanitize_email_html(raw_html: &str, allow_remote_images: bool) -> SanitizedHtml {
+    let doc = Html::parse_document(raw_html);
+    let mut blocks = Vec::new();
+    let mut blocked_remote_images = 0usize;
+    let mut is_complex_edm = false;
+    let mut body_html = String::new();
+
+    if let Some(body) = doc.root_element().children().find(|c| {
+        matches!(
+            c.value(),
+            Node::Element(el) if el.name().eq_ignore_ascii_case("body")
+        )
+    }) {
+        extract_blocks(
+            body,
+            allow_remote_images,
+            &mut blocks,
+            &mut blocked_remote_images,
+            &mut is_complex_edm,
+        );
+        sanitize_node_into(body, allow_remote_images, &mut body_html, &mut 0);
+    } else {
+        extract_blocks(
+            *doc.root_element(),
+            allow_remote_images,
+            &mut blocks,
+            &mut blocked_remote_images,
+            &mut is_complex_edm,
+        );
+        sanitize_node_into(
+            *doc.root_element(),
+            allow_remote_images,
+            &mut body_html,
+            &mut 0,
+        );
+    }
+
+    if raw_html.contains("<table") || raw_html.contains("linear-gradient") || blocks.len() >= 6 {
+        is_complex_edm = true;
+    }
+
+    let img_src_csp = if allow_remote_images {
+        "https: http: data: cid:"
+    } else {
+        "data: cid:"
+    };
+    let sandbox_document = format!(
+        "<!doctype html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\">\
+         <meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; script-src 'none'; object-src 'none'; form-action 'none'; base-uri 'none'; img-src {img_src_csp}; style-src 'unsafe-inline';\">\
+         <style>body{{font-family:-apple-system,BlinkMacSystemFont,'Noto Sans CJK SC',sans-serif;line-height:1.6;color:#1f2937;padding:20px;margin:0;}}table{{border-collapse:collapse;width:100%;margin:12px 0;}}th,td{{border:1px solid #d1d5db;padding:8px 10px;text-align:left;}}th{{background:#f3f4f6;}}blockquote{{border-left:3px solid #2563eb;margin:10px 0;padding:4px 12px;color:#4b5563;background:#f8fafc;}}a{{color:#1570d8;}}</style>\
+         </head><body>{body_html}</body></html>"
+    );
+
+    SanitizedHtml {
+        blocks,
+        sandbox_document,
+        blocked_remote_images,
+        is_complex_edm,
+    }
+}
+
+fn is_remote_url(url: &str) -> bool {
+    let lower = url.trim().to_ascii_lowercase();
+    lower.starts_with("http://") || lower.starts_with("https://")
+}
+
+fn safe_href(url: &str) -> Option<String> {
+    let trimmed = url.trim();
+    let compact: String = trimmed
+        .chars()
+        .filter(|c| !c.is_control() && !c.is_whitespace())
+        .collect();
+    let lower = compact.to_ascii_lowercase();
+    if lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("mailto:")
+        || lower.starts_with("tel:")
+    {
+        Some(trimmed.to_owned())
+    } else {
+        None
+    }
+}
+
+fn safe_img_src(src: &str, allow_remote: bool) -> (Option<String>, bool) {
+    let trimmed = src.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("javascript:")
+        || lower.starts_with("vbscript:")
+        || lower.starts_with("data:text/html")
+    {
+        return (None, false);
+    }
+    if is_remote_url(trimmed) {
+        if allow_remote {
+            (Some(trimmed.to_owned()), false)
+        } else {
+            (None, true)
+        }
+    } else if lower.starts_with("cid:") || lower.starts_with("data:image/") {
+        (Some(trimmed.to_owned()), false)
+    } else {
+        (None, false)
+    }
+}
+
+fn collect_visible_text(node: ego_tree::NodeRef<'_, Node>, out: &mut String) {
+    match node.value() {
+        Node::Text(t) => out.push_str(t),
+        Node::Element(el) => {
+            let tag = el.name().to_ascii_lowercase();
+            if STRIPPED_TAGS.contains(&tag.as_str()) {
+                return;
+            }
+            if tag == "br" {
+                out.push('\n');
+                return;
+            }
+            for child in node.children() {
+                collect_visible_text(child, out);
+            }
+        }
+        _ => {
+            for child in node.children() {
+                collect_visible_text(child, out);
+            }
+        }
+    }
+}
+
+fn collapse_ws(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn extract_blocks(
+    node: ego_tree::NodeRef<'_, Node>,
+    allow_remote: bool,
+    blocks: &mut Vec<HtmlBlock>,
+    blocked_remote: &mut usize,
+    is_complex_edm: &mut bool,
+) {
+    for child in node.children() {
+        let Node::Element(el) = child.value() else {
+            if let Node::Text(t) = child.value() {
+                let s = collapse_ws(t);
+                if !s.is_empty() {
+                    blocks.push(HtmlBlock::Paragraph(s));
+                }
+            }
+            continue;
+        };
+        let tag = el.name().to_ascii_lowercase();
+        if STRIPPED_TAGS.contains(&tag.as_str()) {
+            continue;
+        }
+        match tag.as_str() {
+            "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
+                let level = tag.as_bytes()[1] - b'0';
+                let mut t = String::new();
+                collect_visible_text(child, &mut t);
+                let clean = collapse_ws(&t);
+                if !clean.is_empty() {
+                    blocks.push(HtmlBlock::Heading { level, text: clean });
+                }
+            }
+            "hr" => blocks.push(HtmlBlock::Divider),
+            "img" => {
+                let src = el.attr("src").unwrap_or("").trim();
+                let alt = el.attr("alt").unwrap_or("图片").trim();
+                let (allowed, blocked) = safe_img_src(src, allow_remote);
+                if blocked {
+                    *blocked_remote += 1;
+                }
+                if blocked || allowed.is_some() {
+                    blocks.push(HtmlBlock::ImageCard {
+                        alt: if alt.is_empty() {
+                            "图片".into()
+                        } else {
+                            alt.to_owned()
+                        },
+                        src: src.to_owned(),
+                        blocked,
+                    });
+                }
+            }
+            "a" => {
+                let mut label = String::new();
+                collect_visible_text(child, &mut label);
+                let label = collapse_ws(&label);
+                if let Some(href) = el.attr("href").and_then(safe_href)
+                    && !label.is_empty()
+                {
+                    blocks.push(HtmlBlock::LinkButton { label, href });
+                }
+            }
+            "blockquote" => {
+                let mut t = String::new();
+                collect_visible_text(child, &mut t);
+                let clean = collapse_ws(&t);
+                if !clean.is_empty() {
+                    blocks.push(HtmlBlock::Quote(clean));
+                }
+            }
+            "ul" | "ol" => {
+                let ordered = tag == "ol";
+                let mut idx = 1usize;
+                for li in child.children() {
+                    if let Node::Element(li_el) = li.value()
+                        && li_el.name().eq_ignore_ascii_case("li")
+                    {
+                        let mut t = String::new();
+                        collect_visible_text(li, &mut t);
+                        let clean = collapse_ws(&t);
+                        if !clean.is_empty() {
+                            blocks.push(HtmlBlock::ListItem {
+                                ordered,
+                                index: idx,
+                                text: clean,
+                            });
+                            idx += 1;
+                        }
+                    }
+                }
+            }
+            "table" => {
+                *is_complex_edm = true;
+                let mut rows = Vec::new();
+                extract_table_rows(child, &mut rows);
+                if !rows.is_empty() {
+                    blocks.push(HtmlBlock::Table { rows });
+                }
+            }
+            "p" => {
+                // Keep embedded images and CTA links distinct while extracting surrounding text.
+                let mut has_rich_child = false;
+                for c in child.children() {
+                    if let Node::Element(ce) = c.value()
+                        && matches!(
+                            ce.name().to_ascii_lowercase().as_str(),
+                            "img" | "a" | "table"
+                        )
+                    {
+                        has_rich_child = true;
+                        break;
+                    }
+                }
+                if has_rich_child {
+                    extract_blocks(child, allow_remote, blocks, blocked_remote, is_complex_edm);
+                } else {
+                    let mut t = String::new();
+                    collect_visible_text(child, &mut t);
+                    let clean = collapse_ws(&t);
+                    if !clean.is_empty() {
+                        blocks.push(HtmlBlock::Paragraph(clean));
+                    }
+                }
+            }
+            _ => {
+                extract_blocks(child, allow_remote, blocks, blocked_remote, is_complex_edm);
+            }
+        }
+    }
+}
+
+fn extract_table_rows(node: ego_tree::NodeRef<'_, Node>, rows: &mut Vec<Vec<String>>) {
+    for child in node.children() {
+        let Node::Element(el) = child.value() else {
+            continue;
+        };
+        let tag = el.name().to_ascii_lowercase();
+        if tag == "tr" {
+            let mut cells = Vec::new();
+            for cell in child.children() {
+                if let Node::Element(cel) = cell.value()
+                    && matches!(cel.name().to_ascii_lowercase().as_str(), "td" | "th")
+                {
+                    let mut t = String::new();
+                    collect_visible_text(cell, &mut t);
+                    cells.push(collapse_ws(&t));
+                }
+            }
+            if !cells.is_empty() {
+                rows.push(cells);
+            }
+        } else if matches!(tag.as_str(), "thead" | "tbody" | "tfoot") {
+            extract_table_rows(child, rows);
+        }
+    }
+}
+
+fn sanitize_node_into(
+    node: ego_tree::NodeRef<'_, Node>,
+    allow_remote: bool,
+    out: &mut String,
+    blocked: &mut usize,
+) {
+    for child in node.children() {
+        match child.value() {
+            Node::Text(t) => out.push_str(&escape_html(t)),
+            Node::Element(el) => {
+                let tag = el.name().to_ascii_lowercase();
+                if STRIPPED_TAGS.contains(&tag.as_str()) {
+                    continue;
+                }
+                if tag == "body" {
+                    sanitize_node_into(child, allow_remote, out, blocked);
+                    continue;
+                }
+                let allowed_tag = matches!(
+                    tag.as_str(),
+                    "div"
+                        | "p"
+                        | "span"
+                        | "br"
+                        | "hr"
+                        | "h1"
+                        | "h2"
+                        | "h3"
+                        | "h4"
+                        | "h5"
+                        | "h6"
+                        | "strong"
+                        | "b"
+                        | "em"
+                        | "i"
+                        | "u"
+                        | "s"
+                        | "code"
+                        | "pre"
+                        | "blockquote"
+                        | "ul"
+                        | "ol"
+                        | "li"
+                        | "table"
+                        | "thead"
+                        | "tbody"
+                        | "tfoot"
+                        | "tr"
+                        | "th"
+                        | "td"
+                        | "a"
+                        | "img"
+                );
+                if !allowed_tag {
+                    sanitize_node_into(child, allow_remote, out, blocked);
+                    continue;
+                }
+                out.push('<');
+                out.push_str(&tag);
+                if let Some(style) = el.attr("style")
+                    && !style.to_ascii_lowercase().contains("javascript:")
+                    && !style.to_ascii_lowercase().contains("expression(")
+                {
+                    out.push_str(" style=\"");
+                    out.push_str(&escape_attr(style));
+                    out.push('"');
+                }
+                if tag == "a"
+                    && let Some(href) = el.attr("href").and_then(safe_href)
+                {
+                    out.push_str(" href=\"");
+                    out.push_str(&escape_attr(&href));
+                    out.push_str("\" rel=\"noopener noreferrer\" target=\"_blank\"");
+                }
+                if tag == "img" {
+                    let src = el.attr("src").unwrap_or("");
+                    let alt = el.attr("alt").unwrap_or("");
+                    let (ok_src, is_blocked) = safe_img_src(src, allow_remote);
+                    if is_blocked {
+                        *blocked += 1;
+                    }
+                    if let Some(safe) = ok_src {
+                        out.push_str(" src=\"");
+                        out.push_str(&escape_attr(&safe));
+                        out.push('"');
+                    }
+                    out.push_str(" alt=\"");
+                    out.push_str(&escape_attr(alt));
+                    out.push('"');
+                }
+                if matches!(tag.as_str(), "br" | "hr" | "img") {
+                    out.push('>');
+                } else {
+                    out.push('>');
+                    sanitize_node_into(child, allow_remote, out, blocked);
+                    out.push_str("</");
+                    out.push_str(&tag);
+                    out.push('>');
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn escape_html(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+fn escape_attr(s: &str) -> String {
+    escape_html(s).replace('"', "&quot;").replace('\'', "&#39;")
+}
+
+const MAX_INLINE_CID_BYTES: usize = 5 * 1024 * 1024;
+
+/// Safely replaces `cid:<id>` references in sanitized HTML with base64 data URIs
+/// ONLY for allowlisted raster image types (`png`/`jpeg`/`gif`/`webp`), rejecting SVG to prevent XSS.
+pub fn inline_cid_images(
+    sandbox_html: &str,
+    cid_map: &std::collections::HashMap<String, (String, Vec<u8>)>,
+) -> String {
+    use base64::Engine;
+    use base64::engine::general_purpose::STANDARD as BASE64;
+
+    if cid_map.is_empty() {
+        return sandbox_html.to_owned();
+    }
+    let mut out = sandbox_html.to_owned();
+    for (raw_cid, (content_type, bytes)) in cid_map {
+        let mime = content_type.trim().to_ascii_lowercase();
+        let safe_mime = matches!(
+            mime.as_str(),
+            "image/png" | "image/jpeg" | "image/jpg" | "image/gif" | "image/webp"
+        );
+        if !safe_mime || bytes.is_empty() || bytes.len() > MAX_INLINE_CID_BYTES {
+            continue;
+        }
+        let cid = raw_cid.trim().trim_matches(['<', '>']);
+        if cid.is_empty() {
+            continue;
+        }
+        let escaped = escape_attr(cid);
+        let data_uri = format!("data:{mime};base64,{}", BASE64.encode(bytes));
+        let double_needle = format!("src=\"cid:{escaped}\"");
+        let single_needle = format!("src='cid:{escaped}'");
+        let replacement = format!("src=\"{data_uri}\"");
+        out = out
+            .replace(&double_needle, &replacement)
+            .replace(&single_needle, &replacement);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strips_xss_blocks_remote_images_and_parses_edm_tables() {
+        let raw = r#"
+        <html><head><script>alert(1)</script><meta http-equiv="refresh" content="0;url=http://evil"></head>
+        <body>
+          <h1>春季选品会</h1>
+          <p onclick="steal()">周明，您好！</p>
+          <script>evil()</script>
+          <iframe src="https://evil.example"></iframe>
+          <img src="https://cdn.example.com/banner.png" alt="活动海报">
+          <img src="javascript:alert(2)" alt="bad">
+          <table>
+            <tr><th>场次</th><th>时间</th></tr>
+            <tr><td>上海展厅</td><td>3 月 19 日 14:00</td></tr>
+          </table>
+          <blockquote>欢迎预约样品体验。</blockquote>
+          <a href="javascript:alert(3)">危险链接</a>
+          <a href="https://example.com/catalog">查看产品目录</a>
+        </body></html>"#;
+
+        let blocked_res = sanitize_email_html(raw, false);
+        assert!(blocked_res.is_complex_edm);
+        assert_eq!(blocked_res.blocked_remote_images, 1);
+        assert!(!blocked_res.sandbox_document.contains("<script"));
+        assert!(!blocked_res.sandbox_document.contains("<iframe"));
+        assert!(!blocked_res.sandbox_document.contains("onclick"));
+        assert!(!blocked_res.sandbox_document.contains("javascript:"));
+        assert!(
+            !blocked_res
+                .sandbox_document
+                .contains("https://cdn.example.com/banner.png")
+        );
+        assert!(blocked_res.sandbox_document.contains("script-src 'none'"));
+        assert!(
+            blocked_res
+                .blocks
+                .iter()
+                .any(|b| matches!(b, HtmlBlock::Heading { text, .. } if text == "春季选品会"))
+        );
+        assert!(blocked_res.blocks.iter().any(|b| matches!(b, HtmlBlock::Table { rows } if rows.len() == 2 && rows[1][0] == "上海展厅")));
+        assert!(
+            blocked_res.blocks.iter().any(
+                |b| matches!(b, HtmlBlock::LinkButton { label, .. } if label == "查看产品目录")
+            )
+        );
+        assert!(
+            !blocked_res
+                .blocks
+                .iter()
+                .any(|b| matches!(b, HtmlBlock::LinkButton { label, .. } if label == "危险链接"))
+        );
+
+        let allowed_res = sanitize_email_html(raw, true);
+        assert_eq!(allowed_res.blocked_remote_images, 0);
+        assert!(
+            allowed_res
+                .sandbox_document
+                .contains("https://cdn.example.com/banner.png")
+        );
+    }
+
+    #[test]
+    fn inlines_safe_raster_cid_images_and_rejects_svg() {
+        let mut cids = std::collections::HashMap::new();
+        cids.insert(
+            "<logo@example.com>".into(),
+            ("image/png".into(), vec![0x89, 0x50, 0x4E, 0x47]),
+        );
+        cids.insert(
+            "logo".into(),
+            ("image/png".into(), vec![0x89, 0x50, 0x4E, 0x47]),
+        );
+        cids.insert(
+            "evil@example.com".into(),
+            ("image/svg+xml".into(), b"<svg onload=alert(1)>".to_vec()),
+        );
+        let html = r#"<img src="cid:logo@example.com"><img src="cid:evil@example.com"><img src="cid:logo"><img src="cid:logo2"><p>ref cid:logo</p>"#;
+        let resolved = inline_cid_images(html, &cids);
+        assert!(resolved.contains("data:image/png;base64,"));
+        assert!(!resolved.contains("data:image/svg+xml"));
+        assert!(resolved.contains("cid:evil@example.com"));
+        assert!(resolved.contains("src=\"cid:logo2\""));
+        assert!(resolved.contains("<p>ref cid:logo</p>"));
+    }
+}

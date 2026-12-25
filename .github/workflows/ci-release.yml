@@ -1,0 +1,68 @@
+name: CI & Release
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test --workspace
+      - name: Verify crate boundaries and zero OpenSSL
+        run: |
+          ! cargo tree -p rustmail-core | grep -E "rune|rustls|reqwest|tokio|axum"
+          ! cargo tree -p rustmail-ai | grep -E "rustmail-proto|rustmail-ui|rune"
+          ! cargo tree -p rustmail-tracker | grep -E "rustmail-core|rustmail-ui|rune"
+          ! cargo tree --workspace | grep -i "openssl"
+
+  build-linux-musl:
+    needs: verify
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+      - run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - run: bash packaging/build-linux-musl.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rustmail-linux-musl
+          path: dist/linux-musl/*
+
+  build-windows:
+    needs: verify
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build --release -p rustmail-ui
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rustmail-windows-x64
+          path: target/release/rustmail-ui.exe
+
+  build-macos:
+    needs: verify
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build --release -p rustmail-ui
+      - run: |
+          mkdir -p dist/RustMail.app/Contents/MacOS
+          cp target/release/rustmail-ui dist/RustMail.app/Contents/MacOS/
+          cp packaging/macos/Info.plist dist/RustMail.app/Contents/Info.plist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rustmail-macos-app
+          path: dist/RustMail.app

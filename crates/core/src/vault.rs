@@ -1,0 +1,217 @@
+use aes_gcm::aead::{Aead, KeyInit};
+use aes_gcm::{Aes256Gcm, Key, Nonce};
+use argon2::{Algorithm, Argon2, Params, Version};
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as BASE64;
+use serde::{Deserialize, Serialize};
+use zeroize::Zeroize;
+
+use crate::error::CoreError;
+
+const VAULT_VERSION: u8 = 1;
+const SALT_LEN: usize = 16;
+const NONCE_LEN: usize = 12;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VaultEnvelope {
+    pub version: u8,
+    pub kdf: String,
+    pub salt_b64: String,
+    pub nonce_b64: String,
+    pub ciphertext_b64: String,
+}
+
+#[derive(Clone)]
+pub struct MasterKey([u8; 32]);
+
+impl MasterKey {
+    pub fn from_bytes(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+
+    pub fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+}
+
+impl Drop for MasterKey {
+    fn drop(&mut self) {
+        self.0.zeroize();
+    }
+}
+
+pub fn generate_salt() -> Result<[u8; SALT_LEN], CoreError> {
+    let mut salt = [0u8; SALT_LEN];
+    getrandom::fill(&mut salt).map_err(|e| CoreError::Crypto(format!("rng failed: {e}")))?;
+    Ok(salt)
+}
+
+pub fn derive_key_from_password(
+    password: &str,
+    salt: &[u8; SALT_LEN],
+) -> Result<MasterKey, CoreError> {
+    let params = Params::new(19 * 1024, 2, 1, Some(32))
+        .map_err(|e| CoreError::Crypto(format!("argon2 params failed: {e}")))?;
+    let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
+    let mut out = [0u8; 32];
+    argon2
+        .hash_password_into(password.as_bytes(), salt, &mut out)
+        .map_err(|e| CoreError::Crypto(format!("argon2 derive failed: {e}")))?;
+    Ok(MasterKey(out))
+}
+
+pub fn encrypt_secret(key: &MasterKey, plaintext: &[u8]) -> Result<VaultEnvelope, CoreError> {
+    encrypt_secret_with_meta(key, plaintext, "direct", [0u8; SALT_LEN])
+}
+
+pub fn decrypt_secret(key: &MasterKey, env: &VaultEnvelope) -> Result<Vec<u8>, CoreError> {
+    if env.version != VAULT_VERSION {
+        return Err(CoreError::Crypto(format!(
+            "unsupported vault version: {}",
+            env.version
+        )));
+    }
+    let nonce_bytes = BASE64
+        .decode(&env.nonce_b64)
+        .map_err(|e| CoreError::Crypto(format!("invalid nonce base64: {e}")))?;
+    let nonce_arr: [u8; NONCE_LEN] = nonce_bytes
+        .try_into()
+        .map_err(|_| CoreError::Crypto("invalid nonce length".into()))?;
+    let ciphertext = BASE64
+        .decode(&env.ciphertext_b64)
+        .map_err(|e| CoreError::Crypto(format!("invalid ciphertext base64: {e}")))?;
+
+    let cipher = Aes256Gcm::new(&Key::<Aes256Gcm>::from(*key.as_bytes()));
+    let nonce = Nonce::from(nonce_arr);
+    cipher
+        .decrypt(&nonce, ciphertext.as_slice())
+        .map_err(|_| CoreError::Crypto("decryption authentication failed".into()))
+}
+
+pub fn encrypt_with_password(password: &str, plaintext: &[u8]) -> Result<VaultEnvelope, CoreError> {
+    let salt = generate_salt()?;
+    let key = derive_key_from_password(password, &salt)?;
+    encrypt_secret_with_meta(&key, plaintext, "argon2id-v19", salt)
+}
+
+pub fn decrypt_with_password(password: &str, env: &VaultEnvelope) -> Result<Vec<u8>, CoreError> {
+    let salt_bytes = BASE64
+        .decode(&env.salt_b64)
+        .map_err(|e| CoreError::Crypto(format!("invalid salt base64: {e}")))?;
+    let salt: [u8; SALT_LEN] = salt_bytes
+        .try_into()
+        .map_err(|_| CoreError::Crypto("invalid salt length".into()))?;
+    let key = derive_key_from_password(password, &salt)?;
+    decrypt_secret(&key, env)
+}
+
+fn encrypt_secret_with_meta(
+    key: &MasterKey,
+    plaintext: &[u8],
+    kdf: &str,
+    salt: [u8; SALT_LEN],
+) -> Result<VaultEnvelope, CoreError> {
+    let mut nonce_bytes = [0u8; NONCE_LEN];
+    getrandom::fill(&mut nonce_bytes).map_err(|e| CoreError::Crypto(format!("rng failed: {e}")))?;
+    let cipher = Aes256Gcm::new(&Key::<Aes256Gcm>::from(*key.as_bytes()));
+    let nonce = Nonce::from(nonce_bytes);
+    let ciphertext = cipher
+        .encrypt(&nonce, plaintext)
+        .map_err(|_| CoreError::Crypto("encryption failed".into()))?;
+    Ok(VaultEnvelope {
+        version: VAULT_VERSION,
+        kdf: kdf.to_owned(),
+        salt_b64: BASE64.encode(salt),
+        nonce_b64: BASE64.encode(nonce_bytes),
+        ciphertext_b64: BASE64.encode(ciphertext),
+    })
+}
+
+/// Abstracts OS credential storage (Windows Credential Manager / macOS Keychain)
+/// that optionally wraps the vault master key.
+pub trait KeyStoreBackend: Send + Sync {
+    fn load_master_key(&self, account: &str) -> Result<Option<MasterKey>, CoreError>;
+    fn save_master_key(&self, account: &str, key: &MasterKey) -> Result<(), CoreError>;
+    fn delete_master_key(&self, account: &str) -> Result<(), CoreError>;
+}
+
+#[derive(Default)]
+pub struct MemoryKeyStore {
+    inner: std::sync::Mutex<std::collections::HashMap<String, [u8; 32]>>,
+}
+
+impl KeyStoreBackend for MemoryKeyStore {
+    fn load_master_key(&self, account: &str) -> Result<Option<MasterKey>, CoreError> {
+        let map = self
+            .inner
+            .lock()
+            .map_err(|_| CoreError::Crypto("keystore lock poisoned".into()))?;
+        Ok(map.get(account).copied().map(MasterKey))
+    }
+
+    fn save_master_key(&self, account: &str, key: &MasterKey) -> Result<(), CoreError> {
+        let mut map = self
+            .inner
+            .lock()
+            .map_err(|_| CoreError::Crypto("keystore lock poisoned".into()))?;
+        map.insert(account.to_owned(), *key.as_bytes());
+        Ok(())
+    }
+
+    fn delete_master_key(&self, account: &str) -> Result<(), CoreError> {
+        let mut map = self
+            .inner
+            .lock()
+            .map_err(|_| CoreError::Crypto("keystore lock poisoned".into()))?;
+        map.remove(account);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn password_and_master_key_roundtrip() {
+        let env = encrypt_with_password("strong-pass-123", b"imap-auth-code").unwrap();
+        assert_eq!(
+            decrypt_with_password("strong-pass-123", &env).unwrap(),
+            b"imap-auth-code"
+        );
+        assert!(decrypt_with_password("wrong-password", &env).is_err());
+
+        let key = MasterKey::from_bytes([7u8; 32]);
+        let direct = encrypt_secret(&key, b"oauth-refresh-token").unwrap();
+        assert_eq!(
+            decrypt_secret(&key, &direct).unwrap(),
+            b"oauth-refresh-token"
+        );
+
+        let mut tampered_ct = direct.clone();
+        let mut bytes = BASE64.decode(&tampered_ct.ciphertext_b64).unwrap();
+        bytes[0] ^= 0xff;
+        tampered_ct.ciphertext_b64 = BASE64.encode(bytes);
+        assert!(decrypt_secret(&key, &tampered_ct).is_err());
+
+        let mut tampered_nonce = direct;
+        let mut nonce = BASE64.decode(&tampered_nonce.nonce_b64).unwrap();
+        nonce[0] ^= 0x01;
+        tampered_nonce.nonce_b64 = BASE64.encode(nonce);
+        assert!(decrypt_secret(&key, &tampered_nonce).is_err());
+    }
+
+    #[test]
+    fn memory_keystore_saves_loads_and_deletes() {
+        let ks = MemoryKeyStore::default();
+        assert!(ks.load_master_key("default").unwrap().is_none());
+        let key = MasterKey::from_bytes([42u8; 32]);
+        ks.save_master_key("default", &key).unwrap();
+        assert_eq!(
+            ks.load_master_key("default").unwrap().unwrap().as_bytes(),
+            &[42u8; 32]
+        );
+        ks.delete_master_key("default").unwrap();
+        assert!(ks.load_master_key("default").unwrap().is_none());
+    }
+}
