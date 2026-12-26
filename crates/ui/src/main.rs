@@ -176,7 +176,7 @@ fn logical_work_area_from_displays(displays: &[rune::Display]) -> Option<(f32, f
     let mut work_h = (work_h_px as f64 / scale) as f32;
     // Platforms without a work-area API (e.g. Wayland) return full display size; reserve bar height.
     if (work_w_px, work_h_px) == d.size {
-        work_h = (work_h - 48.0).max(MIN_WINDOW_SIZE.1 + NATIVE_CHROME_RESERVE.1);
+        work_h = (work_h - 48.0).max(360.0).min(work_h);
     }
     (work_w.is_finite() && work_h.is_finite() && work_w > 0.0 && work_h > 0.0)
         .then_some((work_w, work_h))
@@ -264,6 +264,11 @@ fn on_window_placement(s: &mut AppState, placement: rune::WindowPlacement, tx: &
             if cw > limit_w + 2.0 || ch > limit_h + 2.0 {
                 let fitted = (cw.min(limit_w).round(), ch.min(limit_h).round());
                 s.window_normal_size = fitted;
+                s.window_last_saved = Some((
+                    fitted.0.round() as u32,
+                    fitted.1.round() as u32,
+                    placement.maximized,
+                ));
                 tx.resize_window_instant(fitted);
                 tx.center_window();
                 fitted_now = true;
@@ -273,7 +278,7 @@ fn on_window_placement(s: &mut AppState, placement: rune::WindowPlacement, tx: &
     if !fitted_now {
         if !placement.maximized && !placement.full_screen {
             let (cw, ch) = placement.logical_content_size();
-            if cw >= 400.0 && ch >= 300.0 {
+            if (400.0..=16384.0).contains(&cw) && (300.0..=16384.0).contains(&ch) {
                 s.window_normal_size = (cw, ch);
             }
         } else if let Some((_, (rw, rh))) = placement.restore
@@ -286,12 +291,12 @@ fn on_window_placement(s: &mut AppState, placement: rune::WindowPlacement, tx: &
                 1.0
             };
             let (lw, lh) = ((rw as f64 / scale) as f32, (rh as f64 / scale) as f32);
-            if lw >= 400.0 && lh >= 300.0 {
+            if (400.0..=16384.0).contains(&lw) && (300.0..=16384.0).contains(&lh) {
                 s.window_normal_size = (lw, lh);
             }
         }
     }
-    if s.persistent_mode {
+    if s.persistent_mode && !fitted_now {
         let snapshot = (
             s.window_normal_size.0.round() as u32,
             s.window_normal_size.1.round() as u32,
@@ -1586,6 +1591,17 @@ mod tests {
             Some((1280.0, 752.0))
         );
 
+        let short_wayland = rune::Display {
+            id: None,
+            name: None,
+            position: (0, 0),
+            size: (800, 480),
+            scale: 1.0,
+            primary: true,
+        };
+        let (_, short_h) = logical_work_area_from_displays(&[short_wayland]).unwrap();
+        assert!((360.0..=480.0).contains(&short_h));
+
         // Portable bundle saved from 4K desktop clamps safely onto 1280x672 laptop.
         let saved_large = parse_saved_window_state("1680,1040,0").unwrap();
         let restored = resolve_initial_window_plan(Some((1280.0, 672.0)), Some(saved_large), false);
@@ -1632,5 +1648,64 @@ mod tests {
             assert_eq!(rt.state.acct_wizard_step, 3);
             assert!(rt.find("acct/save").is_some());
         }
+    }
+
+    #[test]
+    fn editing_existing_oauth_account_preserves_saved_credentials() {
+        let mut s = AppState::new_demo();
+        let oauth_cfg = rustmail_core::model::AccountConfig {
+            protocol: rustmail_core::model::AccountProtocol::Imap,
+            imap_host: "imap.gmail.com".into(),
+            imap_port: 993,
+            imap_tls: rustmail_core::model::TlsSecurity::ImplicitTls,
+            pop3_host: String::new(),
+            pop3_port: 995,
+            pop3_tls: rustmail_core::model::TlsSecurity::ImplicitTls,
+            smtp_host: "smtp.gmail.com".into(),
+            smtp_port: 465,
+            smtp_tls: rustmail_core::model::TlsSecurity::ImplicitTls,
+            username: "alex@gmail.com".into(),
+            auth_mode: rustmail_core::model::AccountAuthMode::OAuth2,
+            keep_on_server: true,
+            oauth_provider: Some("gmail".into()),
+            oauth_client_id: Some("client-123".into()),
+        };
+        s.db.save_account_full(
+            "acc-oauth",
+            "Gmail",
+            "alex@gmail.com",
+            &oauth_cfg,
+            Some("enc:dummy-blob"),
+            true,
+            0,
+        )
+        .unwrap();
+
+        // Editing an existing OAuth2 account keeps stored tokens even after in-memory clear.
+        s.open_edit_account_dialog("acc-oauth");
+        assert!(s.acct_oauth_access_token.is_none());
+        s.acct_name.replace_text("Gmail Work");
+        let (_, secret) = s.build_account_config().unwrap();
+        assert!(secret.oauth_access_token.is_none());
+
+        // Switching an existing password account to OAuth2 still requires browser auth first.
+        let mut pw_cfg = oauth_cfg;
+        pw_cfg.auth_mode = rustmail_core::model::AccountAuthMode::Password;
+        pw_cfg.oauth_provider = None;
+        pw_cfg.oauth_client_id = None;
+        s.db.save_account_full(
+            "acc-pw",
+            "QQ",
+            "user@qq.com",
+            &pw_cfg,
+            Some("enc:pw-blob"),
+            true,
+            0,
+        )
+        .unwrap();
+        s.open_edit_account_dialog("acc-pw");
+        s.acct_auth_mode = rustmail_core::model::AccountAuthMode::OAuth2;
+        s.acct_oauth_client_id.replace_text("client-456");
+        assert!(s.build_account_config().is_err());
     }
 }

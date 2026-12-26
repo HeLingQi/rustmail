@@ -1782,12 +1782,21 @@ impl AppState {
                 let access = self
                     .acct_oauth_access_token
                     .clone()
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(|| "请先完成浏览器 OAuth2 授权".to_owned())?;
+                    .filter(|s| !s.is_empty());
+                let keeps_existing_oauth = self
+                    .acct_editing_id
+                    .as_deref()
+                    .and_then(|id| self.db.get_account_full(id).ok().flatten())
+                    .is_some_and(|(_, cfg, cred)| {
+                        cfg.auth_mode == AccountAuthMode::OAuth2 && cred.is_some()
+                    });
+                if access.is_none() && !keeps_existing_oauth {
+                    return Err("请先完成浏览器 OAuth2 授权".into());
+                }
                 (
                     AccountSecret {
                         password: None,
-                        oauth_access_token: Some(access),
+                        oauth_access_token: access,
                         oauth_refresh_token: self.acct_oauth_refresh_token.clone(),
                         oauth_expires_at: self.acct_oauth_expires_at,
                         oauth_client_secret: {
