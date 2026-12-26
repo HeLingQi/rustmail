@@ -1,4 +1,4 @@
-# RustMail · 畅邮
+# RustMail
 
 纯 Rust 跨平台桌面邮箱客户端，面向 Windows 与 macOS 保持一致的四层工作区布局骨架（左导航轨 + 多标签栏 + 三栏主工作区 + 富文本写邮件），零 OpenSSL C 动态依赖。
 

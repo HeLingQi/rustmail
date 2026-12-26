@@ -614,6 +614,10 @@ impl WorkerHandle {
         }
     }
 
+    pub fn take_waker(&self) -> Option<Waker> {
+        self.waker.lock().ok().and_then(|mut guard| guard.take())
+    }
+
     pub fn is_enabled(&self) -> bool {
         self.cmd_tx.is_some()
     }

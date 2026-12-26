@@ -5,7 +5,9 @@ use std::path::{Path, PathBuf};
 use chrono::Utc;
 use rune::{Mark, TextEdit};
 use rustmail_ai::assistant::{AiAssistKind, offline_assist};
-use rustmail_core::backup::{create_backup_zip, restore_backup_zip};
+use rustmail_core::backup::{
+    PortableKeyInclusion, create_backup_zip, create_portable_bundle_zip, restore_backup_zip,
+};
 use rustmail_core::blob::BlobStore;
 use rustmail_core::campaign::{
     AccountPoolScheduler, AcquireOutcome, Campaign, CampaignConfig, CampaignMode,
@@ -104,6 +106,7 @@ pub struct AppState {
     pub compose_account_id: Option<String>,
     pub list_page_offset: usize,
     pub data_dir_display: String,
+    pub is_portable_storage: bool,
     pub storage_paths: Option<AppPaths>,
     pub dark: bool,
     pub active_rail: RailModule,
@@ -346,6 +349,7 @@ impl AppState {
             compose_account_id: None,
             list_page_offset: 0,
             data_dir_display,
+            is_portable_storage: storage_paths.as_ref().is_some_and(AppPaths::is_portable),
             storage_paths,
             dark: false,
             active_rail: RailModule::Mail,
@@ -1571,7 +1575,7 @@ impl AppState {
             AuthKind::OAuth2 => {
                 self.acct_auth_mode = AccountAuthMode::OAuth2;
                 self.acct_oauth_provider = preset.id.to_owned();
-                "已切换到 OAuth2 模式，填写 Client ID 后可浏览器授权（也可切回密码/授权码）"
+                "已切换 OAuth2 模式，填 Client ID 后可浏览器授权，也可切回密码/授权码"
             }
         };
         self.acct_preset_hint = Some(format!("已自动匹配：{}（{auth_tip}）", preset.label));
@@ -2549,18 +2553,103 @@ impl AppState {
         }
     }
 
+    pub fn create_portable_bundle(&mut self) {
+        let mut path_s = self.backup_zip_path.text.trim().to_owned();
+        if path_s.is_empty() {
+            let base = self
+                .storage_paths
+                .as_ref()
+                .and_then(|p| p.data_dir.parent())
+                .map(PathBuf::from)
+                .unwrap_or_else(std::env::temp_dir);
+            let default_path = base.join("rustmail-portable.zip");
+            path_s = default_path.display().to_string();
+            self.backup_zip_path.replace_text(path_s.clone());
+        }
+        let exe_path = match std::env::current_exe() {
+            Ok(p) => p,
+            Err(e) => {
+                self.status_notice = Some(format!("便携打包失败：无法定位当前程序：{e}"));
+                return;
+            }
+        };
+        let blobs_dir = self.resolved_blobs_dir();
+        let enc_key_path = self
+            .storage_paths
+            .as_ref()
+            .map(|p| p.enc_key_path.as_path())
+            .filter(|p| p.is_file());
+        match create_portable_bundle_zip(
+            &self.db,
+            &blobs_dir,
+            &exe_path,
+            enc_key_path,
+            self.master_key.as_ref(),
+            Path::new(&path_s),
+            self.now_ts(),
+        ) {
+            Ok(report) => {
+                let key_tip = match report.key_included {
+                    PortableKeyInclusion::EncryptedMasterKey => "主密码加密密钥",
+                    PortableKeyInclusion::PlainPortableKey => "便携随身密钥",
+                    PortableKeyInclusion::None => "演示无密钥",
+                };
+                self.status_notice = Some(format!(
+                    "便携包已生成：{}（含 {} + {} 个 Blob + {key_tip}）",
+                    path_s, report.executable_included, report.manifest.blob_count
+                ));
+            }
+            Err(e) => self.status_notice = Some(format!("便携打包失败：{e}")),
+        }
+    }
+
     pub fn restore_backup(&mut self) {
         let Some(paths) = self.storage_paths.clone() else {
             self.status_notice = Some("演示模式不支持原地还原，请正常启动".into());
             return;
         };
         let path_s = self.backup_zip_path.text.trim().to_owned();
+        if path_s.is_empty() {
+            self.status_notice = Some("请输入备份 ZIP 路径".into());
+            return;
+        }
         match restore_backup_zip(Path::new(&path_s), &paths) {
             Ok(m) => {
                 if let Ok(reopened) = MailDb::open(&paths.db_path) {
                     self.db = reopened;
-                    self.refresh_counts();
                 }
+                let prev_waker = self.worker.take_waker();
+                match load_platform_master_key(&paths) {
+                    Ok(MasterKeyLoadState::Unlocked { key, mode }) => {
+                        let new_worker = WorkerHandle::spawn(paths.clone(), *key.as_bytes());
+                        if let Some(w) = prev_waker {
+                            new_worker.set_waker(w);
+                        }
+                        self.worker = new_worker;
+                        self.master_key = Some(key);
+                        self.key_store_mode = mode;
+                        self.vault_locked = false;
+                    }
+                    Ok(MasterKeyLoadState::LockedByPassword) => {
+                        let new_worker = WorkerHandle::disabled();
+                        if let Some(w) = prev_waker {
+                            new_worker.set_waker(w);
+                        }
+                        self.worker = new_worker;
+                        self.master_key = None;
+                        self.key_store_mode = KeyStoreMode::ManualMasterPassword;
+                        self.vault_locked = true;
+                    }
+                    Err(_) => {
+                        if let Some(w) = prev_waker {
+                            self.worker.set_waker(w);
+                        }
+                    }
+                }
+                self.selected_msg_id = None;
+                self.selected_detail = None;
+                self.checked_msg_ids.clear();
+                self.refresh_counts();
                 self.status_notice = Some(format!("还原成功（{} 个 Blob）", m.blob_count));
             }
             Err(e) => self.status_notice = Some(format!("还原失败：{e}")),
@@ -3208,7 +3297,12 @@ impl AppState {
         match unlock_with_master_password(&paths, &pw) {
             Ok(key) => {
                 self.vault_unlock_password.replace_text("");
-                self.worker = WorkerHandle::spawn(paths, *key.as_bytes());
+                let prev_waker = self.worker.take_waker();
+                let new_worker = WorkerHandle::spawn(paths, *key.as_bytes());
+                if let Some(w) = prev_waker {
+                    new_worker.set_waker(w);
+                }
+                self.worker = new_worker;
                 self.master_key = Some(key);
                 self.key_store_mode = KeyStoreMode::ManualMasterPassword;
                 self.vault_locked = false;

@@ -1,3 +1,4 @@
+use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -7,6 +8,8 @@ use crate::vault::{
 };
 
 const DEFAULT_KEY_ACCOUNT: &str = "default";
+pub const PORTABLE_MARKER_FILE: &str = ".portable";
+const PORTABLE_FLAG_FILE: &str = "portable.flag";
 #[cfg(any(target_os = "windows", target_os = "macos"))]
 const KEYRING_SERVICE: &str = "com.rustmail.desktop";
 
@@ -14,6 +17,7 @@ const KEYRING_SERVICE: &str = "com.rustmail.desktop";
 pub enum KeyStoreMode {
     OsKeyring,
     LocalFile0600,
+    PortableFile,
     ManualMasterPassword,
 }
 
@@ -22,6 +26,7 @@ impl KeyStoreMode {
         match self {
             Self::OsKeyring => "系统原生凭据库（Credential Manager / Keychain）",
             Self::LocalFile0600 => "本地受限密钥文件（Unix 0600）",
+            Self::PortableFile => "便携随身密钥（data/master.key，随程序目录迁移）",
             Self::ManualMasterPassword => "手动主密码解锁（Argon2id + AES-256-GCM）",
         }
     }
@@ -42,20 +47,77 @@ pub struct AppPaths {
 }
 
 impl AppPaths {
-    /// Resolves persistent storage paths from `RUSTMAIL_DATA_DIR` or the OS data directory.
+    /// Resolves persistent storage paths from `RUSTMAIL_DATA_DIR`, portable `./data` next to the
+    /// executable (or macOS `.app` bundle), or the OS data directory.
     pub fn resolve() -> Result<Self, CoreError> {
-        let base = if let Ok(custom) = std::env::var("RUSTMAIL_DATA_DIR")
-            && !custom.trim().is_empty()
+        let exe = std::env::current_exe().ok();
+        let env_dir = std::env::var("RUSTMAIL_DATA_DIR").ok();
+        Self::resolve_with_exe(exe.as_deref(), env_dir.as_deref())
+    }
+
+    pub fn resolve_with_exe(
+        exe_path: Option<&Path>,
+        env_data_dir: Option<&str>,
+    ) -> Result<Self, CoreError> {
+        if let Some(custom) = env_data_dir.map(str::trim).filter(|s| !s.is_empty()) {
+            return Self::from_data_dir(PathBuf::from(custom));
+        }
+        if let Some(exe) = exe_path
+            && let Some(p_data) = Self::portable_data_dir_for_exe(exe)
         {
-            PathBuf::from(custom)
-        } else {
-            dirs::data_dir()
-                .ok_or_else(|| {
-                    CoreError::Io(std::io::Error::other("OS data directory unavailable"))
-                })?
-                .join("rustmail")
-        };
+            let base_dir = p_data.parent().unwrap_or(exe);
+            let explicit_marker = p_data.join(PORTABLE_MARKER_FILE).exists()
+                || base_dir.join(PORTABLE_FLAG_FILE).exists()
+                || p_data.join("rustmail.db").exists();
+            let auto_dir = p_data.is_dir() && !Self::is_cargo_build_dir(base_dir);
+            if explicit_marker || auto_dir {
+                return Self::from_portable_dir(p_data);
+            }
+        }
+        let base = dirs::data_dir()
+            .ok_or_else(|| CoreError::Io(std::io::Error::other("OS data directory unavailable")))?
+            .join("rustmail");
         Self::from_data_dir(base)
+    }
+
+    pub fn portable_data_dir_for_exe(exe_path: &Path) -> Option<PathBuf> {
+        let exe_dir = exe_path.parent()?;
+        if exe_dir.file_name() == Some(OsStr::new("MacOS"))
+            && let Some(contents) = exe_dir.parent()
+            && contents.file_name() == Some(OsStr::new("Contents"))
+            && let Some(app_dir) = contents.parent()
+            && app_dir.extension() == Some(OsStr::new("app"))
+        {
+            let bundle_parent = app_dir.parent()?;
+            if bundle_parent != Path::new("/Applications")
+                || bundle_parent
+                    .join("data")
+                    .join(PORTABLE_MARKER_FILE)
+                    .exists()
+            {
+                return Some(bundle_parent.join("data"));
+            }
+            return None;
+        }
+        Some(exe_dir.join("data"))
+    }
+
+    fn is_cargo_build_dir(dir: &Path) -> bool {
+        dir.join(".cargo-lock").exists()
+            || (dir.join("deps").is_dir() && dir.join("build").is_dir())
+    }
+
+    pub fn is_portable(&self) -> bool {
+        self.data_dir.join(PORTABLE_MARKER_FILE).exists()
+    }
+
+    pub fn from_portable_dir(data_dir: impl Into<PathBuf>) -> Result<Self, CoreError> {
+        let paths = Self::from_data_dir(data_dir)?;
+        let marker = paths.data_dir.join(PORTABLE_MARKER_FILE);
+        if !marker.exists() {
+            fs::write(&marker, b"rustmail-portable-v1\n")?;
+        }
+        Ok(paths)
     }
 
     pub fn from_data_dir(data_dir: impl Into<PathBuf>) -> Result<Self, CoreError> {
@@ -208,6 +270,13 @@ pub fn load_platform_master_key(paths: &AppPaths) -> Result<MasterKeyLoadState, 
     if is_password_locked(paths) {
         return Ok(MasterKeyLoadState::LockedByPassword);
     }
+    if paths.is_portable() {
+        let key = load_or_create_master_key(&FileKeyStore::new(&paths.key_path))?;
+        return Ok(MasterKeyLoadState::Unlocked {
+            key,
+            mode: KeyStoreMode::PortableFile,
+        });
+    }
     #[cfg(any(target_os = "windows", target_os = "macos"))]
     {
         let os_ks = OsKeyStore;
@@ -273,9 +342,28 @@ pub fn enable_master_password(
         let _ = fs::remove_file(&tmp);
         return Err(err.into());
     }
-    // Remove plaintext local key & OS keyring entry once wrapped by master password.
+    // Remove plaintext local key & (outside portable mode) OS keyring entry once wrapped by master password.
     let _ = FileKeyStore::new(&paths.key_path).delete_master_key(DEFAULT_KEY_ACCOUNT);
-    let _ = OsKeyStore.delete_master_key(DEFAULT_KEY_ACCOUNT);
+    if !paths.is_portable() {
+        let _ = OsKeyStore.delete_master_key(DEFAULT_KEY_ACCOUNT);
+    }
+    Ok(())
+}
+
+pub fn apply_restored_encrypted_key(paths: &AppPaths, enc_json: &[u8]) -> Result<(), CoreError> {
+    let _: VaultEnvelope = serde_json::from_slice(enc_json).map_err(|e| {
+        CoreError::InvalidInput(format!("invalid encrypted master key in backup: {e}"))
+    })?;
+    let tmp = paths.enc_key_path.with_extension("enc.restore.tmp");
+    write_restricted_file(&tmp, enc_json)?;
+    if let Err(err) = fs::rename(&tmp, &paths.enc_key_path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err.into());
+    }
+    let _ = FileKeyStore::new(&paths.key_path).delete_master_key(DEFAULT_KEY_ACCOUNT);
+    if !paths.is_portable() {
+        let _ = OsKeyStore.delete_master_key(DEFAULT_KEY_ACCOUNT);
+    }
     Ok(())
 }
 
@@ -283,17 +371,24 @@ pub fn disable_master_password(
     paths: &AppPaths,
     key: &MasterKey,
 ) -> Result<KeyStoreMode, CoreError> {
-    #[cfg(any(target_os = "windows", target_os = "macos"))]
-    let mode = if OsKeyStore.save_master_key(DEFAULT_KEY_ACCOUNT, key).is_ok() {
-        KeyStoreMode::OsKeyring
+    let mode = if paths.is_portable() {
+        FileKeyStore::new(&paths.key_path).save_master_key(DEFAULT_KEY_ACCOUNT, key)?;
+        KeyStoreMode::PortableFile
     } else {
-        FileKeyStore::new(&paths.key_path).save_master_key(DEFAULT_KEY_ACCOUNT, key)?;
-        KeyStoreMode::LocalFile0600
-    };
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-    let mode = {
-        FileKeyStore::new(&paths.key_path).save_master_key(DEFAULT_KEY_ACCOUNT, key)?;
-        KeyStoreMode::LocalFile0600
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
+        {
+            if OsKeyStore.save_master_key(DEFAULT_KEY_ACCOUNT, key).is_ok() {
+                KeyStoreMode::OsKeyring
+            } else {
+                FileKeyStore::new(&paths.key_path).save_master_key(DEFAULT_KEY_ACCOUNT, key)?;
+                KeyStoreMode::LocalFile0600
+            }
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        {
+            FileKeyStore::new(&paths.key_path).save_master_key(DEFAULT_KEY_ACCOUNT, key)?;
+            KeyStoreMode::LocalFile0600
+        }
     };
     if paths.enc_key_path.exists() {
         fs::remove_file(&paths.enc_key_path)?;
@@ -382,5 +477,59 @@ mod tests {
         ));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn portable_resolution_and_key_isolation() {
+        let root = std::env::temp_dir().join(format!("rustmail-port-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+
+        // Explicit env var wins over portable marker.
+        let env_dir = root.join("override");
+        let app_dir = root.join("portable-win");
+        fs::create_dir_all(app_dir.join("data")).unwrap();
+        fs::write(app_dir.join("data").join(PORTABLE_MARKER_FILE), b"v1").unwrap();
+        let exe = app_dir.join("rustmail-ui.exe");
+        let p_env =
+            AppPaths::resolve_with_exe(Some(&exe), Some(env_dir.to_str().unwrap())).unwrap();
+        assert_eq!(p_env.data_dir, env_dir);
+        assert!(!p_env.is_portable());
+
+        // Portable ./data next to executable is detected and keeps master.key inside data/.
+        let p_win = AppPaths::resolve_with_exe(Some(&exe), None).unwrap();
+        assert_eq!(p_win.data_dir, app_dir.join("data"));
+        assert!(p_win.is_portable());
+        match load_platform_master_key(&p_win).unwrap() {
+            MasterKeyLoadState::Unlocked { key, mode } => {
+                assert_eq!(mode, KeyStoreMode::PortableFile);
+                assert!(p_win.key_path.is_file());
+                enable_master_password(&p_win, &key, "port-pw-123").unwrap();
+                let restored = disable_master_password(&p_win, &key).unwrap();
+                assert_eq!(restored, KeyStoreMode::PortableFile);
+                assert!(p_win.key_path.is_file());
+            }
+            MasterKeyLoadState::LockedByPassword => panic!("expected unlocked portable key"),
+        }
+
+        // macOS .app bundle resolves data/ next to RustMail.app (not inside MacOS/).
+        let mac_root = root.join("mac-usb");
+        let mac_exe = mac_root.join("RustMail.app/Contents/MacOS/rustmail-ui");
+        fs::create_dir_all(mac_root.join("data")).unwrap();
+        assert_eq!(
+            AppPaths::portable_data_dir_for_exe(&mac_exe).as_deref(),
+            Some(mac_root.join("data").as_path())
+        );
+
+        // Cargo target/debug with deps/ + build/ must not auto-trigger portable mode on ./data.
+        let cargo_dir = root.join("target/debug");
+        fs::create_dir_all(cargo_dir.join("deps")).unwrap();
+        fs::create_dir_all(cargo_dir.join("build")).unwrap();
+        fs::create_dir_all(cargo_dir.join("data")).unwrap();
+        assert!(AppPaths::is_cargo_build_dir(&cargo_dir));
+        let p_cargo =
+            AppPaths::resolve_with_exe(Some(&cargo_dir.join("rustmail-ui")), None).unwrap();
+        assert_ne!(p_cargo.data_dir, cargo_dir.join("data"));
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

@@ -1,3 +1,4 @@
+use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
@@ -10,7 +11,8 @@ use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
 use crate::db::MailDb;
 use crate::error::CoreError;
-use crate::storage::AppPaths;
+use crate::storage::{AppPaths, PORTABLE_MARKER_FILE};
+use crate::vault::MasterKey;
 
 const BACKUP_VERSION: u8 = 1;
 const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
@@ -47,56 +49,282 @@ pub struct BackupManifest {
     pub blob_count: usize,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PortableKeyInclusion {
+    EncryptedMasterKey,
+    PlainPortableKey,
+    None,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PortableBundleReport {
+    pub manifest: BackupManifest,
+    pub executable_included: String,
+    pub key_included: PortableKeyInclusion,
+}
+
+fn validate_dest_zip(dest_zip: &Path, blobs_dir: &Path) -> Result<(), CoreError> {
+    if dest_zip.file_name().is_none_or(|n| n.is_empty()) {
+        return Err(CoreError::InvalidInput("无效的目标 ZIP 文件名".into()));
+    }
+    if dest_zip.is_dir() {
+        return Err(CoreError::InvalidInput("目标路径不能是目录".into()));
+    }
+    if let Some(parent) = dest_zip.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+        if blobs_dir.exists()
+            && let (Ok(canon_parent), Ok(canon_blobs)) =
+                (fs::canonicalize(parent), fs::canonicalize(blobs_dir))
+            && canon_parent.starts_with(&canon_blobs)
+        {
+            return Err(CoreError::InvalidInput(
+                "目标 ZIP 不能保存在 blobs 附件目录内部".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn open_restricted_new_file(path: &Path) -> Result<File, CoreError> {
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    Ok(opts.open(path)?)
+}
+
+fn write_atomic_restricted_zip<T, F>(dest_zip: &Path, f: F) -> Result<T, CoreError>
+where
+    F: FnOnce(&mut ZipWriter<File>) -> Result<T, CoreError>,
+{
+    let staging_zip = dest_zip.with_extension(format!("part-{}", Uuid::new_v4()));
+    let write_res = (|| -> Result<T, CoreError> {
+        let file = open_restricted_new_file(&staging_zip)?;
+        let mut zip = ZipWriter::new(file);
+        let value = f(&mut zip)?;
+        zip.finish()
+            .map_err(|e| CoreError::Io(std::io::Error::other(e.to_string())))?;
+        Ok(value)
+    })();
+    match write_res {
+        Ok(value) => {
+            if let Err(e) = fs::rename(&staging_zip, dest_zip) {
+                let _ = fs::remove_file(&staging_zip);
+                return Err(e.into());
+            }
+            Ok(value)
+        }
+        Err(e) => {
+            let _ = fs::remove_file(&staging_zip);
+            Err(e)
+        }
+    }
+}
+
 pub fn create_backup_zip(
     db: &MailDb,
     blobs_dir: &Path,
     dest_zip: &Path,
     created_at: i64,
 ) -> Result<BackupManifest, CoreError> {
-    if let Some(parent) = dest_zip.parent() {
-        fs::create_dir_all(parent)?;
-    }
+    validate_dest_zip(dest_zip, blobs_dir)?;
     let tmp_dir = create_private_temp_dir("rustmail-backup")?;
     let tmp_db = tmp_dir.0.join("rustmail.db");
     db.backup_to_path(&tmp_db)?;
     let db_sha256 = sha256_file(&tmp_db)?;
 
-    let file = File::create(dest_zip)?;
-    let mut zip = ZipWriter::new(file);
-    let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Zstd);
-    let stored = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+    write_atomic_restricted_zip(dest_zip, |zip| {
+        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Zstd);
+        let stored = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
 
-    zip.start_file("rustmail.db", opts)
-        .map_err(|e| CoreError::Io(std::io::Error::other(e.to_string())))?;
-    let mut db_reader = File::open(&tmp_db)?;
-    std::io::copy(&mut db_reader, &mut zip)?;
-
-    let mut blob_files = Vec::new();
-    if blobs_dir.exists() {
-        collect_files(blobs_dir, blobs_dir, &mut blob_files)?;
-    }
-    for (rel, full) in &blob_files {
-        let entry_name = format!("blobs/{rel}");
-        zip.start_file(entry_name, stored)
+        zip.start_file("rustmail.db", opts)
             .map_err(|e| CoreError::Io(std::io::Error::other(e.to_string())))?;
-        let mut blob_reader = File::open(full)?;
-        std::io::copy(&mut blob_reader, &mut zip)?;
+        let mut db_reader = File::open(&tmp_db)?;
+        std::io::copy(&mut db_reader, zip)?;
+
+        let mut blob_files = Vec::new();
+        if blobs_dir.exists() {
+            collect_files(blobs_dir, blobs_dir, &mut blob_files)?;
+        }
+        for (rel, full) in &blob_files {
+            let entry_name = format!("blobs/{rel}");
+            zip.start_file(entry_name, stored)
+                .map_err(|e| CoreError::Io(std::io::Error::other(e.to_string())))?;
+            let mut blob_reader = File::open(full)?;
+            std::io::copy(&mut blob_reader, zip)?;
+        }
+
+        let manifest = BackupManifest {
+            version: BACKUP_VERSION,
+            created_at,
+            db_sha256,
+            blob_count: blob_files.len(),
+        };
+        let manifest_json = serde_json::to_vec_pretty(&manifest)
+            .map_err(|e| CoreError::InvalidInput(e.to_string()))?;
+        zip.start_file("manifest.json", opts)
+            .map_err(|e| CoreError::Io(std::io::Error::other(e.to_string())))?;
+        zip.write_all(&manifest_json)?;
+        Ok(manifest)
+    })
+}
+
+/// Packages the executable (or macOS `.app` bundle), portable marker, online SQLite snapshot,
+/// deduplicated blobs, and master key (wrapped `master.key.enc` when password-locked, else
+/// portable `master.key`) into one self-contained ZIP ready for cross-computer migration.
+#[allow(clippy::too_many_arguments)]
+pub fn create_portable_bundle_zip(
+    db: &MailDb,
+    blobs_dir: &Path,
+    exe_path: &Path,
+    enc_key_path: Option<&Path>,
+    active_master_key: Option<&MasterKey>,
+    dest_zip: &Path,
+    created_at: i64,
+) -> Result<PortableBundleReport, CoreError> {
+    if !exe_path.is_file() {
+        return Err(CoreError::InvalidInput(format!(
+            "executable not found: {}",
+            exe_path.display()
+        )));
+    }
+    validate_dest_zip(dest_zip, blobs_dir)?;
+    if dest_zip.exists()
+        && let (Ok(c_dest), Ok(c_exe)) = (fs::canonicalize(dest_zip), fs::canonicalize(exe_path))
+        && c_dest == c_exe
+    {
+        return Err(CoreError::InvalidInput(
+            "目标 ZIP 不能覆盖当前可执行程序".into(),
+        ));
     }
 
-    let manifest = BackupManifest {
-        version: BACKUP_VERSION,
-        created_at,
-        db_sha256,
-        blob_count: blob_files.len(),
-    };
-    let manifest_json =
-        serde_json::to_vec_pretty(&manifest).map_err(|e| CoreError::InvalidInput(e.to_string()))?;
-    zip.start_file("manifest.json", opts)
-        .map_err(|e| CoreError::Io(std::io::Error::other(e.to_string())))?;
-    zip.write_all(&manifest_json)?;
-    zip.finish()
-        .map_err(|e| CoreError::Io(std::io::Error::other(e.to_string())))?;
-    Ok(manifest)
+    let macos_app_dir = exe_path.parent().and_then(|exe_dir| {
+        if exe_dir.file_name() == Some(OsStr::new("MacOS"))
+            && let Some(contents) = exe_dir.parent()
+            && contents.file_name() == Some(OsStr::new("Contents"))
+            && let Some(app_dir) = contents.parent()
+            && app_dir.extension() == Some(OsStr::new("app"))
+            && app_dir.is_dir()
+        {
+            Some(app_dir.to_path_buf())
+        } else {
+            None
+        }
+    });
+    if let Some(app_dir) = macos_app_dir.as_deref()
+        && let Some(parent) = dest_zip.parent()
+        && !parent.as_os_str().is_empty()
+        && let (Ok(c_parent), Ok(c_app)) = (fs::canonicalize(parent), fs::canonicalize(app_dir))
+        && c_parent.starts_with(&c_app)
+    {
+        return Err(CoreError::InvalidInput(
+            "目标 ZIP 不能保存在 .app 包目录内部".into(),
+        ));
+    }
+
+    let tmp_dir = create_private_temp_dir("rustmail-portable")?;
+    let tmp_db = tmp_dir.0.join("rustmail.db");
+    db.backup_to_path(&tmp_db)?;
+    let db_sha256 = sha256_file(&tmp_db)?;
+
+    write_atomic_restricted_zip(dest_zip, |zip| {
+        let zstd_opts = SimpleFileOptions::default().compression_method(CompressionMethod::Zstd);
+        let zstd_exec = zstd_opts.unix_permissions(0o755);
+        let zstd_600 = zstd_opts.unix_permissions(0o600);
+        let stored_opts =
+            SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+        let stored_600 = stored_opts.unix_permissions(0o600);
+
+        let executable_included = if let Some(app_dir) = macos_app_dir.as_deref() {
+            let app_name = app_dir
+                .file_name()
+                .and_then(|n| n.to_str())
+                .ok_or_else(|| CoreError::InvalidInput("invalid .app bundle name".into()))?;
+            let mut app_files = Vec::new();
+            collect_files(app_dir, app_dir, &mut app_files)?;
+            for (rel, full) in &app_files {
+                let entry_name = format!("{app_name}/{rel}");
+                let opts = if rel.starts_with("Contents/MacOS/") {
+                    zstd_exec
+                } else {
+                    zstd_opts.unix_permissions(0o644)
+                };
+                zip.start_file(entry_name, opts)
+                    .map_err(|e| CoreError::Io(std::io::Error::other(e.to_string())))?;
+                let mut r = File::open(full)?;
+                std::io::copy(&mut r, zip)?;
+            }
+            app_name.to_owned()
+        } else {
+            let exe_name = exe_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .ok_or_else(|| CoreError::InvalidInput("invalid executable filename".into()))?;
+            zip.start_file(exe_name, zstd_exec)
+                .map_err(|e| CoreError::Io(std::io::Error::other(e.to_string())))?;
+            let mut r = File::open(exe_path)?;
+            std::io::copy(&mut r, zip)?;
+            exe_name.to_owned()
+        };
+
+        zip.start_file(format!("data/{PORTABLE_MARKER_FILE}"), stored_opts)
+            .map_err(|e| CoreError::Io(std::io::Error::other(e.to_string())))?;
+        zip.write_all(b"rustmail-portable-v1\n")?;
+
+        zip.start_file("data/rustmail.db", zstd_600)
+            .map_err(|e| CoreError::Io(std::io::Error::other(e.to_string())))?;
+        let mut db_reader = File::open(&tmp_db)?;
+        std::io::copy(&mut db_reader, zip)?;
+
+        let mut blob_files = Vec::new();
+        if blobs_dir.exists() {
+            collect_files(blobs_dir, blobs_dir, &mut blob_files)?;
+        }
+        for (rel, full) in &blob_files {
+            zip.start_file(format!("data/blobs/{rel}"), stored_opts)
+                .map_err(|e| CoreError::Io(std::io::Error::other(e.to_string())))?;
+            let mut blob_reader = File::open(full)?;
+            std::io::copy(&mut blob_reader, zip)?;
+        }
+
+        let key_included = if let Some(enc_path) = enc_key_path.filter(|p| p.is_file()) {
+            zip.start_file("data/master.key.enc", stored_600)
+                .map_err(|e| CoreError::Io(std::io::Error::other(e.to_string())))?;
+            let mut kr = File::open(enc_path)?;
+            std::io::copy(&mut kr, zip)?;
+            PortableKeyInclusion::EncryptedMasterKey
+        } else if let Some(mk) = active_master_key {
+            zip.start_file("data/master.key", stored_600)
+                .map_err(|e| CoreError::Io(std::io::Error::other(e.to_string())))?;
+            zip.write_all(mk.as_bytes())?;
+            PortableKeyInclusion::PlainPortableKey
+        } else {
+            PortableKeyInclusion::None
+        };
+
+        let manifest = BackupManifest {
+            version: BACKUP_VERSION,
+            created_at,
+            db_sha256,
+            blob_count: blob_files.len(),
+        };
+        let manifest_json = serde_json::to_vec_pretty(&manifest)
+            .map_err(|e| CoreError::InvalidInput(e.to_string()))?;
+        zip.start_file("data/manifest.json", zstd_opts)
+            .map_err(|e| CoreError::Io(std::io::Error::other(e.to_string())))?;
+        zip.write_all(&manifest_json)?;
+
+        Ok(PortableBundleReport {
+            manifest,
+            executable_included,
+            key_included,
+        })
+    })
 }
 
 pub fn restore_backup_zip(src_zip: &Path, target: &AppPaths) -> Result<BackupManifest, CoreError> {
@@ -120,7 +348,21 @@ pub fn restore_backup_zip(src_zip: &Path, target: &AppPaths) -> Result<BackupMan
         }
     }
 
-    let manifest_bytes = read_entry_bounded(&mut archive, "manifest.json", MAX_MANIFEST_BYTES)?;
+    // Support both plain backup ZIPs (root layout) and portable bundles (`data/` layout).
+    let prefix = if archive.by_name("manifest.json").is_ok() {
+        ""
+    } else if archive.by_name("data/manifest.json").is_ok() {
+        "data/"
+    } else {
+        ""
+    };
+    let manifest_name = format!("{prefix}manifest.json");
+    let db_name = format!("{prefix}rustmail.db");
+    let blobs_prefix = format!("{prefix}blobs/");
+    let enc_key_name = format!("{prefix}master.key.enc");
+    let plain_key_name = format!("{prefix}master.key");
+
+    let manifest_bytes = read_entry_bounded(&mut archive, &manifest_name, MAX_MANIFEST_BYTES)?;
     let manifest: BackupManifest = serde_json::from_slice(&manifest_bytes)
         .map_err(|e| CoreError::InvalidInput(format!("invalid backup manifest: {e}")))?;
     if manifest.version != BACKUP_VERSION {
@@ -129,6 +371,28 @@ pub fn restore_backup_zip(src_zip: &Path, target: &AppPaths) -> Result<BackupMan
             manifest.version
         )));
     }
+
+    enum PendingRestoredKey {
+        Encrypted(Vec<u8>),
+        Plain([u8; 32]),
+        None,
+    }
+    let pending_key = if archive.by_name(&enc_key_name).is_ok() {
+        let bytes = read_entry_bounded(&mut archive, &enc_key_name, 64 * 1024)?;
+        let _: crate::vault::VaultEnvelope = serde_json::from_slice(&bytes).map_err(|e| {
+            CoreError::InvalidInput(format!("invalid encrypted master key in backup: {e}"))
+        })?;
+        PendingRestoredKey::Encrypted(bytes)
+    } else if archive.by_name(&plain_key_name).is_ok() {
+        let bytes = read_entry_bounded(&mut archive, &plain_key_name, 64)?;
+        let arr: [u8; 32] = bytes
+            .as_slice()
+            .try_into()
+            .map_err(|_| CoreError::InvalidInput("invalid master.key length in backup".into()))?;
+        PendingRestoredKey::Plain(arr)
+    } else {
+        PendingRestoredKey::None
+    };
 
     // Stage and validate the restored DB before touching the live DB or its WAL/SHM sidecars.
     if let Some(parent) = target.db_path.parent() {
@@ -139,9 +403,9 @@ pub fn restore_backup_zip(src_zip: &Path, target: &AppPaths) -> Result<BackupMan
     let mut total_bytes = manifest_bytes.len() as u64;
 
     let actual_sha = (|| -> Result<String, CoreError> {
-        let mut entry = archive.by_name("rustmail.db").map_err(|e| {
-            CoreError::InvalidInput(format!("missing backup entry rustmail.db: {e}"))
-        })?;
+        let mut entry = archive
+            .by_name(&db_name)
+            .map_err(|e| CoreError::InvalidInput(format!("missing backup entry {db_name}: {e}")))?;
         let mut out = File::create(&staging_db)?;
         let (written, sha) = copy_bounded_sha256(&mut entry, &mut out, MAX_DB_BYTES)?;
         out.sync_all()?;
@@ -177,7 +441,7 @@ pub fn restore_backup_zip(src_zip: &Path, target: &AppPaths) -> Result<BackupMan
             .name()
             .map_err(|e| CoreError::InvalidInput(format!("invalid zip entry name: {e}")))?
             .into_owned();
-        if let Some(rel_blob) = name.strip_prefix("blobs/")
+        if let Some(rel_blob) = name.strip_prefix(&blobs_prefix)
             && !entry.is_dir()
         {
             let remaining = MAX_TOTAL_RESTORE_BYTES.saturating_sub(total_bytes);
@@ -215,6 +479,15 @@ pub fn restore_backup_zip(src_zip: &Path, target: &AppPaths) -> Result<BackupMan
         }
     }
     fs::rename(&staging_db, &target.db_path)?;
+    match pending_key {
+        PendingRestoredKey::Encrypted(bytes) => {
+            crate::storage::apply_restored_encrypted_key(target, &bytes)?;
+        }
+        PendingRestoredKey::Plain(arr) => {
+            let _ = crate::storage::disable_master_password(target, &MasterKey::from_bytes(arr))?;
+        }
+        PendingRestoredKey::None => {}
+    }
     Ok(manifest)
 }
 
@@ -396,6 +669,167 @@ mod tests {
             Err(CoreError::InvalidInput(_))
         ));
         assert!(!is_safe_rel_path(""));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn portable_bundle_cross_machine_roundtrip_and_validation() {
+        use crate::model::{
+            AccountAuthMode, AccountConfig, AccountProtocol, AccountSecret, TlsSecurity,
+        };
+        use crate::storage::{KeyStoreMode, MasterKeyLoadState, load_platform_master_key};
+        use crate::vault::{KeyStoreBackend, encrypt_secret};
+
+        let root = std::env::temp_dir().join(format!("rustmail-pbundle-{}", Uuid::new_v4()));
+        let src_paths = AppPaths::from_data_dir(root.join("machine-a")).unwrap();
+        let mut db = MailDb::open(&src_paths.db_path).unwrap();
+        db.seed_demo_data().unwrap();
+        let key = MasterKey::from_bytes([0x5Au8; 32]);
+        let secret = AccountSecret {
+            password: Some("secret-auth-code".into()),
+            oauth_access_token: None,
+            oauth_refresh_token: None,
+            oauth_expires_at: None,
+            oauth_client_secret: None,
+        };
+        let env = encrypt_secret(&key, &serde_json::to_vec(&secret).unwrap()).unwrap();
+        let cred_json = serde_json::to_string(&env).unwrap();
+        db.save_account_full(
+            "acc-port",
+            "便携邮箱",
+            "port@example.com",
+            &AccountConfig {
+                protocol: AccountProtocol::Imap,
+                imap_host: "imap.example.com".into(),
+                imap_port: 993,
+                imap_tls: TlsSecurity::ImplicitTls,
+                pop3_host: String::new(),
+                pop3_port: 995,
+                pop3_tls: TlsSecurity::ImplicitTls,
+                smtp_host: "smtp.example.com".into(),
+                smtp_port: 465,
+                smtp_tls: TlsSecurity::ImplicitTls,
+                username: "port@example.com".into(),
+                auth_mode: AccountAuthMode::Password,
+                keep_on_server: true,
+                oauth_provider: None,
+                oauth_client_id: None,
+            },
+            Some(&cred_json),
+            true,
+            1_773_304_680,
+        )
+        .unwrap();
+
+        let blobs = BlobStore::new(&src_paths.blobs_dir).unwrap();
+        let h = blobs.put(b"portable attachment payload").unwrap();
+        let fake_exe = root.join("rustmail-ui");
+        fs::write(&fake_exe, b"fake-binary").unwrap();
+
+        // Reject directory destination and missing executable.
+        let bad_dir = root.join("already-dir");
+        fs::create_dir_all(&bad_dir).unwrap();
+        assert!(
+            create_portable_bundle_zip(
+                &db,
+                &src_paths.blobs_dir,
+                &fake_exe,
+                None,
+                Some(&key),
+                &bad_dir,
+                1_773_304_680,
+            )
+            .is_err()
+        );
+        let bundle_zip = root.join("rustmail-portable.zip");
+        assert!(
+            create_portable_bundle_zip(
+                &db,
+                &src_paths.blobs_dir,
+                &root.join("missing-bin"),
+                None,
+                Some(&key),
+                &bundle_zip,
+                1_773_304_680,
+            )
+            .is_err()
+        );
+
+        // Pack portable bundle and simulate extracting onto a fresh computer ("machine-b").
+        let report = create_portable_bundle_zip(
+            &db,
+            &src_paths.blobs_dir,
+            &fake_exe,
+            None,
+            Some(&key),
+            &bundle_zip,
+            1_773_304_680,
+        )
+        .unwrap();
+        assert_eq!(report.executable_included, "rustmail-ui");
+        assert_eq!(report.key_included, PortableKeyInclusion::PlainPortableKey);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&bundle_zip).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        let machine_b = root.join("machine-b");
+        fs::create_dir_all(&machine_b).unwrap();
+        let mut archive = ZipArchive::new(File::open(&bundle_zip).unwrap()).unwrap();
+        for i in 0..archive.len() {
+            let mut entry = archive.by_index(i).unwrap();
+            let name = entry.name().unwrap().into_owned();
+            assert!(is_safe_rel_path(&name));
+            let dest = machine_b.join(&name);
+            if let Some(parent) = dest.parent() {
+                fs::create_dir_all(parent).unwrap();
+            }
+            let mut out = File::create(&dest).unwrap();
+            std::io::copy(&mut entry, &mut out).unwrap();
+        }
+
+        let b_exe = machine_b.join("rustmail-ui");
+        assert_eq!(fs::read(&b_exe).unwrap(), b"fake-binary");
+        let b_paths = AppPaths::resolve_with_exe(Some(&b_exe), None).unwrap();
+        assert!(b_paths.is_portable());
+        let b_key = match load_platform_master_key(&b_paths).unwrap() {
+            MasterKeyLoadState::Unlocked { key, mode } => {
+                assert_eq!(mode, KeyStoreMode::PortableFile);
+                key
+            }
+            MasterKeyLoadState::LockedByPassword => panic!("expected portable key"),
+        };
+        assert_eq!(b_key.as_bytes(), key.as_bytes());
+        let b_db = MailDb::open(&b_paths.db_path).unwrap();
+        let (_, _, b_cred) = b_db.get_account_full("acc-port").unwrap().unwrap();
+        let b_env: crate::vault::VaultEnvelope = serde_json::from_str(&b_cred.unwrap()).unwrap();
+        let pt = crate::vault::decrypt_secret(&b_key, &b_env).unwrap();
+        let parsed: AccountSecret = serde_json::from_slice(&pt).unwrap();
+        assert_eq!(parsed.password.as_deref(), Some("secret-auth-code"));
+        let b_blobs = BlobStore::new(&b_paths.blobs_dir).unwrap();
+        assert_eq!(b_blobs.get(&h).unwrap(), b"portable attachment payload");
+
+        // restore_backup_zip also accepts a portable bundle ZIP (`data/` prefix) and restores its key.
+        let restored_dir = AppPaths::from_data_dir(root.join("restored")).unwrap();
+        crate::storage::FileKeyStore::new(&restored_dir.key_path)
+            .save_master_key("default", &MasterKey::from_bytes([0x11u8; 32]))
+            .unwrap();
+        let restored = restore_backup_zip(&bundle_zip, &restored_dir).unwrap();
+        assert_eq!(restored.db_sha256, report.manifest.db_sha256);
+        let r_key = match load_platform_master_key(&restored_dir).unwrap() {
+            MasterKeyLoadState::Unlocked { key, .. } => key,
+            MasterKeyLoadState::LockedByPassword => panic!("expected restored plain key"),
+        };
+        assert_eq!(r_key.as_bytes(), key.as_bytes());
+        let r_db = MailDb::open(&restored_dir.db_path).unwrap();
+        let (_, _, r_cred) = r_db.get_account_full("acc-port").unwrap().unwrap();
+        let r_env: crate::vault::VaultEnvelope = serde_json::from_str(&r_cred.unwrap()).unwrap();
+        let r_pt = crate::vault::decrypt_secret(&r_key, &r_env).unwrap();
+        let r_parsed: AccountSecret = serde_json::from_slice(&r_pt).unwrap();
+        assert_eq!(r_parsed.password.as_deref(), Some("secret-auth-code"));
 
         let _ = fs::remove_dir_all(&root);
     }

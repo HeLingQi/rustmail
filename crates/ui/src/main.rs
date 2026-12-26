@@ -167,7 +167,7 @@ fn main() {
                 s.run_ai_assist_on_selected(rustmail_ai::assistant::AiAssistKind::Summarize);
             }),
         ],
-        ..AppSpec::new("RustMail · 畅邮", (1280.0, 740.0), init_state, view::view)
+        ..AppSpec::new("RustMail", (1280.0, 740.0), init_state, view::view)
     });
 }
 
@@ -1155,5 +1155,45 @@ mod tests {
                 .as_deref(),
             Some("9.9.9")
         );
+    }
+
+    #[test]
+    fn active_module_tab_rail_theme_and_portable_bundle_button() {
+        let env = Env {
+            system_dark: false,
+            scale: 1.0,
+        };
+        let mut rt = Runtime::new(AppState::new_demo(), view::view, (1280.0, 740.0), env);
+        rt.frame(0.0);
+
+        // Mail view has no extra module tab chip; non-Mail rail shows active module tab chip.
+        assert!(rt.find("tab/active-module").is_none());
+        tap(&mut rt, "rail/contacts");
+        assert!(rt.find("tab/active-module").is_some());
+
+        // Left rail moon/sun button toggles dark theme.
+        assert!(!rt.state.dark);
+        tap(&mut rt, "rail/theme");
+        assert!(rt.state.dark);
+        tap(&mut rt, "rail/theme");
+        assert!(!rt.state.dark);
+
+        // Settings portable pack button creates a valid portable ZIP and cleans up.
+        let tmp_zip =
+            std::env::temp_dir().join(format!("rustmail-ui-portable-{}.zip", uuid::Uuid::new_v4()));
+        rt.state
+            .backup_zip_path
+            .replace_text(tmp_zip.display().to_string());
+        tap(&mut rt, "rail/settings");
+        assert!(rt.find("tab/active-module").is_some());
+        rt.state.create_portable_bundle();
+        assert!(tmp_zip.is_file());
+        assert!(
+            rt.state
+                .status_notice
+                .as_deref()
+                .is_some_and(|m| m.contains("便携包已生成"))
+        );
+        let _ = std::fs::remove_file(&tmp_zip);
     }
 }

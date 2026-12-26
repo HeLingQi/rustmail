@@ -47,7 +47,7 @@ pub fn render_l1_html(
     show_l2_bar: bool,
     p: &MailPalette,
 ) -> El {
-    let mut wrap = col().key("reader/l1-html").w_full().gap(10.0);
+    let mut wrap = col().key("reader/l1-html").w_full().gap(8.0);
 
     if sanitized.blocked_remote_images > 0 || show_remote_images {
         let banner_text = if show_remote_images {
@@ -63,7 +63,7 @@ pub fn render_l1_html(
                 .key("reader/remote-img-banner")
                 .w_full()
                 .px(12.0)
-                .py(7.0)
+                .py(5.0)
                 .gap(8.0)
                 .center_y()
                 .radius(5.0)
@@ -135,8 +135,9 @@ pub fn render_l1_html(
                         col()
                             .key(format!("l1/h1/{idx}"))
                             .w_full()
-                            .padding(20.0)
-                            .gap(6.0)
+                            .px(16.0)
+                            .py(12.0)
+                            .gap(4.0)
                             .radius(8.0)
                             .fill(p.hero_top)
                             .child(
@@ -283,7 +284,7 @@ pub fn render_l1_html(
                         .key(format!("l1/img/{idx}"))
                         .w_full()
                         .px(12.0)
-                        .py(9.0)
+                        .py(6.0)
                         .gap(8.0)
                         .center_y()
                         .radius(6.0)

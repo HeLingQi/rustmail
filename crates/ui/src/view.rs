@@ -54,7 +54,17 @@ static ICON_ATTACH: Icon = Icon {
 static ICON_SETTINGS: Icon = Icon {
     name: "dm-settings",
     view: 24.0,
-    body: r#"<circle cx="12" cy="12" r="3.2" stroke="currentColor" stroke-width="1.8" fill="none"/><path d="M12 2.5v3M12 18.5v3M2.5 12h3M18.5 12h3M5.3 5.3l2.1 2.1M16.6 16.6l2.1 2.1M18.7 5.3l-2.1 2.1M7.4 16.6l-2.1 2.1" stroke="currentColor" stroke-width="1.8" fill="none"/>"#,
+    body: r#"<circle cx="12" cy="12" r="3" stroke="currentColor" stroke-width="1.8" fill="none"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" fill="none"/>"#,
+};
+static ICON_MOON: Icon = Icon {
+    name: "dm-moon",
+    view: 24.0,
+    body: r#"<path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8Z" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" fill="none"/>"#,
+};
+static ICON_SUN: Icon = Icon {
+    name: "dm-sun",
+    view: 24.0,
+    body: r#"<circle cx="12" cy="12" r="4" stroke="currentColor" stroke-width="1.8" fill="none"/><path d="M12 2.5v2.5M12 19v2.5M2.5 12H5M19 12h2.5M5.3 5.3 7 7M17 17l1.7 1.7M18.7 5.3 17 7M7 17l-1.7 1.7" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" fill="none"/>"#,
 };
 static ICON_FLAG: Icon = Icon {
     name: "dm-flag",
@@ -168,10 +178,6 @@ fn left_rail(s: &AppState, p: &MailPalette) -> El {
         (RailModule::Tracking, "tracking", &ICON_TRACK, "追踪"),
         (RailModule::Ai, "ai", &ICON_AI, "AI"),
     ];
-    let bottom_items: &[(RailModule, &'static str, &'static Icon, &'static str)] = &[
-        (RailModule::Attachments, "attachments", &ICON_ATTACH, "附件"),
-        (RailModule::Settings, "settings", &ICON_SETTINGS, "设置"),
-    ];
 
     let initial = s
         .active_account()
@@ -199,17 +205,37 @@ fn left_rail(s: &AppState, p: &MailPalette) -> El {
         ));
     }
 
+    let theme_rail_btn = el()
+        .key("rail/theme")
+        .size(38.0, 38.0)
+        .radius(6.0)
+        .center()
+        .label(if s.dark {
+            "切换浅色主题"
+        } else {
+            "切换深色主题"
+        })
+        .on_press(|s: &mut AppState| s.toggle_dark_theme())
+        .child(icon(if s.dark { &ICON_SUN } else { &ICON_MOON }, 18.0).color(p.rail_muted));
+
     let mut bottom = col().gap(6.0).center_y();
-    for &(module, slug, ic, label) in bottom_items {
-        bottom = bottom.child(rail_button(
-            module,
-            slug,
-            ic,
-            label,
-            s.active_rail == module,
-            p,
-        ));
-    }
+    bottom = bottom.child(rail_button(
+        RailModule::Attachments,
+        "attachments",
+        &ICON_ATTACH,
+        "附件",
+        s.active_rail == RailModule::Attachments,
+        p,
+    ));
+    bottom = bottom.child(theme_rail_btn);
+    bottom = bottom.child(rail_button(
+        RailModule::Settings,
+        "settings",
+        &ICON_SETTINGS,
+        "设置",
+        s.active_rail == RailModule::Settings,
+        p,
+    ));
 
     col()
         .key("left-rail")
@@ -299,6 +325,34 @@ fn tab_bar(s: &AppState, p: &MailPalette) -> El {
             );
         }
         tabs_row = tabs_row.child(chip);
+    }
+    if s.active_rail != RailModule::Mail {
+        let mod_title = match s.active_rail {
+            RailModule::Todo => "待办邮件",
+            RailModule::Contacts => "客户管理",
+            RailModule::Campaigns => "客户群发",
+            RailModule::Tracking => "邮件追踪",
+            RailModule::Ai => "AI 助手",
+            RailModule::Attachments => "附件中心",
+            RailModule::Settings => "系统设置",
+            RailModule::Mail => "邮箱",
+        };
+        tabs_row = tabs_row.child(
+            row()
+                .key("tab/active-module")
+                .h(28.0)
+                .px(10.0)
+                .gap(6.0)
+                .center_y()
+                .radius(5.0)
+                .fill(p.tab_active_bg)
+                .child(
+                    text(mod_title)
+                        .font(p.ui_bold)
+                        .color(p.text_primary)
+                        .single_line(),
+                ),
+        );
     }
 
     let notice = s.status_notice.as_deref().map(|msg| {
@@ -1004,7 +1058,14 @@ fn message_list_pane(s: &AppState, p: &MailPalette) -> El {
         for (msg, thread_count) in &messages {
             let selected = s.selected_msg_id.as_deref() == Some(msg.id.as_str());
             let checked = s.checked_msg_ids.contains(&msg.id);
-            list_col = list_col.child(message_row(msg, selected, checked, *thread_count, p));
+            list_col = list_col.child(message_row(
+                msg,
+                selected,
+                checked,
+                *thread_count,
+                s.now_ts(),
+                p,
+            ));
         }
     }
 
@@ -1108,6 +1169,7 @@ fn message_row(
     selected: bool,
     checked: bool,
     thread_count: usize,
+    now_ts: i64,
     p: &MailPalette,
 ) -> El {
     let id = msg.id.clone();
@@ -1152,7 +1214,7 @@ fn message_row(
                 .truncate_fade(),
         )
         .child(
-            text(format_date_short(msg.sent_at))
+            text(format_date_compact(msg.sent_at, now_ts))
                 .font(p.tiny_font)
                 .color(meta_color)
                 .single_line(),
@@ -1462,8 +1524,9 @@ fn reader_pane(s: &AppState, p: &MailPalette) -> El {
         .grow(1.0)
         .w_full()
         .min_h(0.0)
-        .padding(16.0)
-        .gap(12.0)
+        .px(16.0)
+        .py(10.0)
+        .gap(8.0)
         .scroll(ScrollSpec {
             stick_bottom: false,
         });
@@ -1540,22 +1603,25 @@ fn reader_pane(s: &AppState, p: &MailPalette) -> El {
         );
     }
     if s.thread_messages.len() >= 2 {
+        let now_ts = s.now_ts();
         let mut tbar = col()
             .key("reader/thread-bar")
             .w_full()
-            .px(12.0)
-            .py(7.0)
-            .gap(6.0)
+            .px(10.0)
+            .py(5.0)
+            .gap(4.0)
             .radius(5.0)
             .fill(p.surface_alt)
-            .border(1.0, p.divider)
-            .child(
-                text(format!("同一会话（{} 封）", s.thread_messages.len()))
-                    .font(p.tiny_font)
-                    .color(p.text_muted),
-            );
-        for chunk in s.thread_messages.chunks(4) {
+            .border(1.0, p.divider);
+        for (chunk_idx, chunk) in s.thread_messages.chunks(4).enumerate() {
             let mut trow = row().w_full().gap(6.0).center_y();
+            if chunk_idx == 0 {
+                trow = trow.child(
+                    text(format!("同一会话（{} 封）", s.thread_messages.len()))
+                        .font(p.tiny_font)
+                        .color(p.text_muted),
+                );
+            }
             for tm in chunk {
                 let tid = tm.id.clone();
                 let active = tm.id == detail.summary.id;
@@ -1567,15 +1633,23 @@ fn reader_pane(s: &AppState, p: &MailPalette) -> El {
                 trow = trow.child(
                     el().key(format!("reader/thread-msg/{}", tm.id))
                         .px(8.0)
-                        .py(3.0)
+                        .py(2.0)
                         .radius(4.0)
                         .fill(if active { p.badge_bg } else { p.surface })
                         .border(1.0, p.divider)
                         .on_press(move |s: &mut AppState| s.open_message(&tid))
                         .child(
-                            text(format!("{} · {}", who, format_date_short(tm.sent_at)))
-                                .font(if active { p.ui_bold } else { p.tiny_font })
-                                .color(if active { p.badge_fg } else { p.text_primary }),
+                            text(format!(
+                                "{} · {}",
+                                who,
+                                format_date_compact(tm.sent_at, now_ts)
+                            ))
+                            .font(if active { p.ui_bold } else { p.tiny_font })
+                            .color(if active {
+                                p.badge_fg
+                            } else {
+                                p.text_primary
+                            }),
                         ),
                 );
             }
@@ -1673,8 +1747,8 @@ fn reader_header(detail: &MessageDetail, p: &MailPalette) -> El {
 
     col()
         .w_full()
-        .pb(12.0)
-        .gap(5.0)
+        .pb(8.0)
+        .gap(3.0)
         .border_sides([0.0, 0.0, 1.0, 0.0], p.divider)
         .child(tag_row)
         .child(
@@ -1718,7 +1792,7 @@ fn tracking_section(detail: &MessageDetail, expanded: bool, p: &MailPalette) -> 
         .key("reader/tracking-toggle")
         .w_full()
         .px(12.0)
-        .py(8.0)
+        .py(6.0)
         .gap(8.0)
         .center_y()
         .radius(6.0)
@@ -1999,7 +2073,7 @@ fn correspondence_drawer(s: &AppState, detail: &MessageDetail, p: &MailPalette) 
     let mut drawer_rows = col()
         .key("reader/correspondence-list")
         .w_full()
-        .max_h(160.0)
+        .max_h(132.0)
         .scroll(ScrollSpec {
             stick_bottom: false,
         })
@@ -2011,7 +2085,7 @@ fn correspondence_drawer(s: &AppState, detail: &MessageDetail, p: &MailPalette) 
                 .key(format!("corr/{}", m.id))
                 .w_full()
                 .px(14.0)
-                .py(7.0)
+                .py(5.0)
                 .gap(10.0)
                 .center_y()
                 .border_sides([1.0, 0.0, 0.0, 0.0], p.divider)
@@ -2759,7 +2833,7 @@ fn build_account_dialog(s: &AppState, p: &MailPalette, overlays: &mut Vec<El>) {
                     .gap(8.0)
                     .center_y()
                     .child(
-                        text("Secret(选)")
+                        text("Secret")
                             .font(p.ui_bold)
                             .color(p.text_secondary)
                             .w(78.0),
@@ -2911,9 +2985,13 @@ fn secondary_module_view(s: &AppState, p: &MailPalette) -> El {
                     .border(1.0, p.divider)
                     .child(text("数据目录、凭据加密与自动同步").font(p.ui_bold).color(p.text_primary))
                     .child(
-                        text(format!("存储路径：{}", s.data_dir_display))
-                            .font(p.small_font)
-                            .color(p.text_secondary),
+                        text(if s.is_portable_storage {
+                            format!("存储路径：{}（绿色便携模式 · 随程序目录迁移）", s.data_dir_display)
+                        } else {
+                            format!("存储路径：{}", s.data_dir_display)
+                        })
+                        .font(p.small_font)
+                        .color(p.text_secondary),
                     )
                     .child(
                         text(format!("密钥模式：{}", s.key_store_mode.label_zh()))
@@ -3562,7 +3640,7 @@ fn secondary_module_view(s: &AppState, p: &MailPalette) -> El {
                 .fill(p.surface_alt)
                 .border(1.0, p.divider)
                 .child(
-                    text("导入导出与一键备份还原")
+                    text("导入导出、便携打包与备份还原")
                         .font(p.ui_bold)
                         .color(p.text_primary),
                 )
@@ -3606,7 +3684,7 @@ fn secondary_module_view(s: &AppState, p: &MailPalette) -> El {
                         .child(
                             el().grow(1.0).min_w(160.0).child(
                                 TextInput::new(&s.backup_zip_path)
-                                    .placeholder("备份 ZIP 路径（SQLite VACUUM + Blob 去重打包）")
+                                    .placeholder("目标 ZIP 路径（留空打包到程序目录/rustmail-portable.zip）")
                                     .width(None)
                                     .on_edit(|s: &mut AppState| &mut s.backup_zip_path)
                                     .build(&p.kit)
@@ -3614,9 +3692,17 @@ fn secondary_module_view(s: &AppState, p: &MailPalette) -> El {
                             ),
                         )
                         .child(
-                            Button::new("创建备份")
+                            Button::new("打包程序+数据")
                                 .control_size(ControlSize::Regular)
                                 .variant(ButtonVariant::Contrast)
+                                .on_press(|s: &mut AppState| s.create_portable_bundle())
+                                .build(&p.kit)
+                                .key("settings/portable-pack"),
+                        )
+                        .child(
+                            Button::new("仅备份数据")
+                                .control_size(ControlSize::Regular)
+                                .variant(ButtonVariant::Outline)
                                 .on_press(|s: &mut AppState| s.create_backup())
                                 .build(&p.kit)
                                 .key("settings/backup-create"),
@@ -3629,6 +3715,12 @@ fn secondary_module_view(s: &AppState, p: &MailPalette) -> El {
                                 .build(&p.kit)
                                 .key("settings/backup-restore"),
                         ),
+                )
+                .child(
+                    text("提示：程序旁存在 data/ 目录或 data/.portable 时自动启用绿色便携模式，换电脑直接解压整个目录即可保留邮件、附件与账号。")
+                        .font(p.tiny_font)
+                        .color(p.text_muted)
+                        .wrap(),
                 );
             content = content.child(io_card);
         }
@@ -4184,28 +4276,44 @@ fn crm_module_view(s: &AppState, p: &MailPalette) -> El {
                     grp_col
                 })
                 .child(
-                    row()
+                    col()
                         .w_full()
+                        .pt(6.0)
                         .gap(6.0)
+                        .border_sides([1.0, 0.0, 0.0, 0.0], p.divider)
                         .child(
-                            el().grow(1.0).child(
-                                TextInput::new(&s.new_contact_name)
-                                    .placeholder("姓名")
-                                    .width(None)
-                                    .on_edit(|s: &mut AppState| &mut s.new_contact_name)
-                                    .build(&p.kit)
-                                    .key("crm/new-name"),
-                            ),
+                            text(if s.crm_editing_contact_id.is_some() {
+                                "编辑客户资料"
+                            } else {
+                                "快速新增客户"
+                            })
+                            .font(p.tiny_font)
+                            .color(p.text_muted),
                         )
                         .child(
-                            el().grow(1.0).child(
-                                TextInput::new(&s.new_contact_email)
-                                    .placeholder("邮箱")
-                                    .width(None)
-                                    .on_edit(|s: &mut AppState| &mut s.new_contact_email)
-                                    .build(&p.kit)
-                                    .key("crm/new-email"),
-                            ),
+                            row()
+                                .w_full()
+                                .gap(6.0)
+                                .child(
+                                    el().grow(1.0).child(
+                                        TextInput::new(&s.new_contact_name)
+                                            .placeholder("姓名")
+                                            .width(None)
+                                            .on_edit(|s: &mut AppState| &mut s.new_contact_name)
+                                            .build(&p.kit)
+                                            .key("crm/new-name"),
+                                    ),
+                                )
+                                .child(
+                                    el().grow(1.0).child(
+                                        TextInput::new(&s.new_contact_email)
+                                            .placeholder("邮箱")
+                                            .width(None)
+                                            .on_edit(|s: &mut AppState| &mut s.new_contact_email)
+                                            .build(&p.kit)
+                                            .key("crm/new-email"),
+                                    ),
+                                ),
                         ),
                 )
                 .child(
@@ -5206,50 +5314,61 @@ fn tracking_module_view(s: &AppState, p: &MailPalette) -> El {
                 ),
         )
         .child(
-            row()
+            col()
                 .w_full()
                 .gap(8.0)
-                .center_y()
                 .child(
-                    el().grow(1.0).min_w(180.0).child(
-                        TextInput::new(&s.tracker_base_url)
-                            .placeholder("追踪域名，如 https://track.example.com")
-                            .width(None)
-                            .on_edit(|s: &mut AppState| &mut s.tracker_base_url)
-                            .build(&p.kit)
-                            .key("track/base-url"),
-                    ),
+                    row()
+                        .w_full()
+                        .gap(8.0)
+                        .center_y()
+                        .child(
+                            el().grow(1.0).min_w(160.0).child(
+                                TextInput::new(&s.tracker_base_url)
+                                    .placeholder("追踪域名，如 https://track.example.com")
+                                    .width(None)
+                                    .on_edit(|s: &mut AppState| &mut s.tracker_base_url)
+                                    .build(&p.kit)
+                                    .key("track/base-url"),
+                            ),
+                        )
+                        .child(text("自打开忽略(秒)").font(p.tiny_font).color(p.text_muted))
+                        .child(
+                            el().w(64.0).child(
+                                TextInput::new(&s.tracker_grace_secs)
+                                    .placeholder("10")
+                                    .width(None)
+                                    .on_edit(|s: &mut AppState| &mut s.tracker_grace_secs)
+                                    .build(&p.kit)
+                                    .key("track/grace"),
+                            ),
+                        ),
                 )
                 .child(
-                    el().w(180.0).child(
-                        TextInput::new(&s.tracker_api_token)
-                            .placeholder("API Bearer Token")
-                            .width(None)
-                            .on_edit(|s: &mut AppState| &mut s.tracker_api_token)
-                            .build(&p.kit)
-                            .key("track/api-token"),
-                    ),
-                )
-                .child(
-                    el().w(180.0).child(
-                        TextInput::new(&s.tracker_secret)
-                            .placeholder("HMAC 签名密钥")
-                            .width(None)
-                            .on_edit(|s: &mut AppState| &mut s.tracker_secret)
-                            .build(&p.kit)
-                            .key("track/secret"),
-                    ),
-                )
-                .child(text("自读忽略(秒)").font(p.tiny_font).color(p.text_muted))
-                .child(
-                    el().w(62.0).child(
-                        TextInput::new(&s.tracker_grace_secs)
-                            .placeholder("10")
-                            .width(None)
-                            .on_edit(|s: &mut AppState| &mut s.tracker_grace_secs)
-                            .build(&p.kit)
-                            .key("track/grace"),
-                    ),
+                    row()
+                        .w_full()
+                        .gap(8.0)
+                        .center_y()
+                        .child(
+                            el().grow(1.0).min_w(140.0).child(
+                                TextInput::new(&s.tracker_api_token)
+                                    .placeholder("API Bearer Token")
+                                    .width(None)
+                                    .on_edit(|s: &mut AppState| &mut s.tracker_api_token)
+                                    .build(&p.kit)
+                                    .key("track/api-token"),
+                            ),
+                        )
+                        .child(
+                            el().grow(1.0).min_w(140.0).child(
+                                TextInput::new(&s.tracker_secret)
+                                    .placeholder("HMAC 签名密钥")
+                                    .width(None)
+                                    .on_edit(|s: &mut AppState| &mut s.tracker_secret)
+                                    .build(&p.kit)
+                                    .key("track/secret"),
+                            ),
+                        ),
                 ),
         );
 
@@ -5470,7 +5589,7 @@ fn ai_module_view(s: &AppState, p: &MailPalette) -> El {
                 .gap(8.0)
                 .center_y()
                 .child(
-                    text("外部 AI 接入（MCP Server · 仅限 127.0.0.1 环回）")
+                    text("本地 MCP 服务（仅限 127.0.0.1 环回）")
                         .font(p.ui_bold)
                         .color(p.text_primary)
                         .grow(1.0),
@@ -5850,7 +5969,7 @@ fn ai_module_view(s: &AppState, p: &MailPalette) -> El {
             stick_bottom: false,
         })
         .child(
-            text("外部 AI 接入（MCP）")
+            text("AI 邮件助手与外部接入（MCP）")
                 .font(p.title_font)
                 .color(p.text_primary),
         )
@@ -5893,6 +6012,17 @@ fn weekday_zh(w: Weekday) -> &'static str {
         Weekday::Fri => "周五",
         Weekday::Sat => "周六",
         Weekday::Sun => "周日",
+    }
+}
+
+fn format_date_compact(ts: i64, now_ts: i64) -> String {
+    match (cst_datetime(ts), cst_datetime(now_ts)) {
+        (Some(dt), Some(now)) if dt.date_naive() == now.date_naive() => {
+            dt.format("%H:%M").to_string()
+        }
+        (Some(dt), Some(now)) if dt.year() == now.year() => dt.format("%m-%d").to_string(),
+        (Some(dt), _) => dt.format("%Y-%m-%d").to_string(),
+        _ => "-".into(),
     }
 }
 

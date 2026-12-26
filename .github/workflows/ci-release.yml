@@ -60,8 +60,10 @@ jobs:
       - name: Package Windows archive
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force -Path dist/release | Out-Null
-          Compress-Archive -Force -Path target/release/rustmail-ui.exe, packaging/windows/rustmail.manifest -DestinationPath dist/release/rustmail-windows-x86_64.zip
+          New-Item -ItemType Directory -Force -Path dist/win-portable/data, dist/release | Out-Null
+          Copy-Item target/release/rustmail-ui.exe, packaging/windows/rustmail.manifest -Destination dist/win-portable/ -Force
+          Set-Content -Path dist/win-portable/data/.portable -Value "rustmail-portable-v1" -Encoding Ascii
+          Compress-Archive -Force -Path dist/win-portable/* -DestinationPath dist/release/rustmail-windows-x86_64.zip
       - uses: actions/upload-artifact@v4
         with:
           name: rustmail-windows-x64
