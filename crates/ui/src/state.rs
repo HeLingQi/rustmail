@@ -38,7 +38,7 @@ use rustmail_core::storage::{
     AppPaths, KeyStoreMode, MasterKeyLoadState, disable_master_password, enable_master_password,
     load_platform_master_key, unlock_with_master_password,
 };
-use rustmail_proto::{AuthKind, TlsMode, match_preset_for_email};
+use rustmail_proto::{AuthKind, ProviderPreset, TlsMode, match_preset_for_email, preset_by_id};
 use rustmail_tracking::TrackerConfig;
 use uuid::Uuid;
 
@@ -158,6 +158,8 @@ pub struct AppState {
     pub acct_preset_hint: Option<String>,
     pub acct_test_status: Option<(bool, String)>,
     pub acct_busy: bool,
+    pub acct_wizard_step: u8,
+    pub acct_selected_provider: Option<String>,
     // Rich compose state.
     pub compose_to: TextEdit,
     pub compose_cc: TextEdit,
@@ -240,6 +242,9 @@ pub struct AppState {
     pub sig_new_name: rune::TextEdit,
     pub sig_new_body: rune::TextEdit,
     pub tag_new_name: rune::TextEdit,
+    pub window_normal_size: (f32, f32),
+    pub window_last_saved: Option<(u32, u32, bool)>,
+    pub window_initial_fit_checked: bool,
 }
 
 impl AppState {
@@ -405,6 +410,8 @@ impl AppState {
             acct_preset_hint: None,
             acct_test_status: None,
             acct_busy: false,
+            acct_wizard_step: 1,
+            acct_selected_provider: None,
             compose_to: TextEdit::new(""),
             compose_cc: TextEdit::new(""),
             compose_bcc: TextEdit::new(""),
@@ -484,6 +491,9 @@ impl AppState {
             sig_new_name: rune::TextEdit::new(""),
             sig_new_body: rune::TextEdit::new(""),
             tag_new_name: rune::TextEdit::new(""),
+            window_normal_size: (1280.0, 740.0),
+            window_last_saved: None,
+            window_initial_fit_checked: false,
         };
         if state.persistent_mode {
             state.dark = state.db.get_dark_theme().unwrap_or(false);
@@ -1492,15 +1502,37 @@ impl AppState {
     pub fn open_account_dialog(&mut self) {
         self.acct_editing_id = None;
         self.account_dialog_open = true;
+        self.acct_wizard_step = 1;
+        self.acct_selected_provider = None;
+        self.acct_name.replace_text("");
+        self.acct_email.replace_text("");
+        self.acct_password.replace_text("");
+        self.acct_protocol = AccountProtocol::Imap;
+        self.acct_tls = TlsSecurity::ImplicitTls;
+        self.acct_auth_mode = AccountAuthMode::Password;
+        self.acct_in_host.replace_text("");
+        self.acct_in_port.replace_text("993");
+        self.acct_smtp_host.replace_text("");
+        self.acct_smtp_port.replace_text("465");
+        self.acct_oauth_provider = "gmail".into();
+        self.acct_oauth_client_id.replace_text("");
         self.acct_oauth_client_secret.replace_text("");
+        self.acct_oauth_access_token = None;
+        self.acct_oauth_refresh_token = None;
+        self.acct_oauth_expires_at = None;
+        self.acct_preset_hint = None;
         self.acct_test_status = None;
         self.acct_busy = false;
     }
 
     pub fn open_edit_account_dialog(&mut self, account_id: &str) {
         self.acct_editing_id = Some(account_id.to_owned());
+        self.acct_wizard_step = 2;
         self.acct_password.replace_text("");
         self.acct_oauth_client_secret.replace_text("");
+        self.acct_oauth_access_token = None;
+        self.acct_oauth_refresh_token = None;
+        self.acct_oauth_expires_at = None;
         self.acct_test_status = None;
         self.acct_busy = false;
         if let Ok(Some((acc, cfg, _))) = self.db.get_account_full(account_id) {
@@ -1532,6 +1564,9 @@ impl AppState {
             self.acct_email.replace_text(&acc.email);
             self.apply_preset_from_email();
         }
+        self.acct_selected_provider = match_preset_for_email(&self.acct_email.text)
+            .map(|p| p.id.to_owned())
+            .or_else(|| Some("custom".into()));
         self.account_dialog_open = true;
     }
 
@@ -1540,12 +1575,29 @@ impl AppState {
         self.acct_busy = false;
     }
 
-    pub fn apply_preset_from_email(&mut self) {
-        let email = self.acct_email.text.trim();
-        let Some(preset) = match_preset_for_email(email) else {
-            self.acct_preset_hint = Some("未匹配到内置预设，请手动填写服务器与端口".into());
-            return;
-        };
+    pub fn effective_account_provider(&self) -> Option<&str> {
+        if let Some(p) = match_preset_for_email(&self.acct_email.text) {
+            Some(p.id)
+        } else {
+            self.acct_selected_provider.as_deref()
+        }
+    }
+
+    pub fn select_account_provider(&mut self, provider_id: &str) {
+        self.acct_selected_provider = Some(provider_id.to_owned());
+        self.acct_test_status = None;
+        if provider_id == "custom" {
+            self.acct_in_host.replace_text("");
+            self.acct_smtp_host.replace_text("");
+            self.acct_auth_mode = AccountAuthMode::Password;
+            self.acct_preset_hint =
+                Some("已选择自定义服务器：下一步填写密码后配置 IMAP/POP3 与 SMTP 地址".into());
+        } else if let Some(preset) = preset_by_id(provider_id) {
+            self.apply_preset(preset);
+        }
+    }
+
+    fn apply_preset(&mut self, preset: &ProviderPreset) {
         match self.acct_protocol {
             AccountProtocol::Imap => {
                 self.acct_in_host.replace_text(preset.imap_host);
@@ -1579,6 +1631,84 @@ impl AppState {
             }
         };
         self.acct_preset_hint = Some(format!("已自动匹配：{}（{auth_tip}）", preset.label));
+    }
+
+    pub fn apply_preset_from_email(&mut self) {
+        let email = self.acct_email.text.trim();
+        if let Some(preset) = match_preset_for_email(email) {
+            self.acct_selected_provider = Some(preset.id.to_owned());
+            self.apply_preset(preset);
+        } else if let Some(sel) = self.acct_selected_provider.clone()
+            && sel != "custom"
+            && let Some(preset) = preset_by_id(&sel)
+        {
+            self.apply_preset(preset);
+        } else {
+            // Clear stale built-in preset hosts when switching to an unrecognized domain.
+            if self.acct_editing_id.is_none()
+                && self.acct_selected_provider.as_deref() != Some("custom")
+            {
+                self.acct_in_host.replace_text("");
+                self.acct_smtp_host.replace_text("");
+                self.acct_auth_mode = AccountAuthMode::Password;
+            }
+            self.acct_selected_provider = Some("custom".into());
+            self.acct_preset_hint =
+                Some("未匹配到内置预设，将在第 3 步手动填写收发服务器与端口".into());
+        }
+    }
+
+    pub fn set_account_protocol(&mut self, protocol: AccountProtocol) {
+        self.acct_protocol = protocol;
+        if self.acct_selected_provider.as_deref() == Some("custom")
+            && match_preset_for_email(&self.acct_email.text).is_none()
+        {
+            let default_port = match (protocol, self.acct_tls) {
+                (AccountProtocol::Imap, TlsSecurity::ImplicitTls) => "993",
+                (AccountProtocol::Imap, _) => "143",
+                (AccountProtocol::Pop3, TlsSecurity::ImplicitTls) => "995",
+                (AccountProtocol::Pop3, _) => "110",
+            };
+            self.acct_in_port.replace_text(default_port);
+        } else {
+            self.apply_preset_from_email();
+        }
+    }
+
+    fn is_valid_account_email(email: &str) -> bool {
+        email
+            .trim()
+            .rsplit_once('@')
+            .is_some_and(|(local, domain)| !local.is_empty() && !domain.is_empty())
+    }
+
+    pub fn advance_account_wizard_step1(&mut self) {
+        if !Self::is_valid_account_email(&self.acct_email.text) {
+            self.acct_test_status =
+                Some((false, "请先输入完整的邮箱地址（如 name@qq.com）".into()));
+            return;
+        }
+        self.acct_test_status = None;
+        self.apply_preset_from_email();
+        self.acct_wizard_step = 2;
+    }
+
+    pub fn set_account_wizard_step(&mut self, step: u8) {
+        if step <= 1 {
+            self.acct_wizard_step = 1;
+            self.acct_test_status = None;
+            return;
+        }
+        if self.acct_editing_id.is_none() && !Self::is_valid_account_email(&self.acct_email.text) {
+            self.acct_test_status = Some((false, "请先输入完整的邮箱地址".into()));
+            self.acct_wizard_step = 1;
+            return;
+        }
+        if self.acct_wizard_step == 1 && self.acct_editing_id.is_none() {
+            self.apply_preset_from_email();
+        }
+        self.acct_test_status = None;
+        self.acct_wizard_step = step.clamp(1, 3);
     }
 
     pub fn start_oauth_login(&mut self) {

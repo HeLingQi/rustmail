@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod l2_webview;
 mod renderer;
@@ -40,6 +41,10 @@ fn poll(s: &mut AppState, _dt: f64, tx: &mut Tx) -> bool {
 
 fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if s.account_dialog_open {
+        if matches!(ev.key, Key::Enter) && s.acct_wizard_step == 1 {
+            s.advance_account_wizard_step1();
+            return true;
+        }
         return false;
     }
     let in_mailbox =
@@ -94,80 +99,334 @@ fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
 }
 
+const APP_ICON_PNG: &[u8] = include_bytes!("../../../packaging/icons/icon-256.png");
+const DEFAULT_HEADLESS_SIZE: (f32, f32) = (1280.0, 740.0);
+const MIN_WINDOW_SIZE: (f32, f32) = (900.0, 500.0);
+const MAX_DEFAULT_WINDOW_SIZE: (f32, f32) = (1680.0, 1040.0);
+// Reserve native titlebar/frame border and outer breathing margin so the full frame fits in work area.
+const NATIVE_CHROME_RESERVE: (f32, f32) = (32.0, 52.0);
+const WINDOW_STATE_SETTING_KEY: &str = "ui.window_state";
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct SavedWindowState {
+    width: f32,
+    height: f32,
+    maximized: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct InitialWindowPlan {
+    size: (f32, f32),
+    maximized: bool,
+}
+
+fn parse_saved_window_state(raw: &str) -> Option<SavedWindowState> {
+    let mut parts = raw.trim().split(',');
+    let width: f32 = parts.next()?.trim().parse().ok()?;
+    let height: f32 = parts.next()?.trim().parse().ok()?;
+    let max_raw = parts.next()?.trim();
+    if parts.next().is_some() {
+        return None;
+    }
+    if !width.is_finite() || !height.is_finite() || width < 400.0 || height < 300.0 {
+        return None;
+    }
+    let maximized = match max_raw {
+        "1" | "true" => true,
+        "0" | "false" => false,
+        _ => return None,
+    };
+    Some(SavedWindowState {
+        width,
+        height,
+        maximized,
+    })
+}
+
+fn format_saved_window_state(w: u32, h: u32, maximized: bool) -> String {
+    format!("{w},{h},{}", u8::from(maximized))
+}
+
+fn load_saved_window_state(s: &AppState) -> Option<SavedWindowState> {
+    if !s.persistent_mode {
+        return None;
+    }
+    s.db.get_setting(WINDOW_STATE_SETTING_KEY)
+        .ok()
+        .flatten()
+        .as_deref()
+        .and_then(parse_saved_window_state)
+}
+
+fn logical_work_area_from_displays(displays: &[rune::Display]) -> Option<(f32, f32)> {
+    let d = displays
+        .iter()
+        .find(|d| d.primary)
+        .or_else(|| displays.first())?;
+    let scale = if d.scale.is_finite() && d.scale > 0.0 {
+        d.scale
+    } else {
+        1.0
+    };
+    let (_, (work_w_px, work_h_px)) = d.work_area();
+    if work_w_px == 0 || work_h_px == 0 {
+        return None;
+    }
+    let work_w = (work_w_px as f64 / scale) as f32;
+    let mut work_h = (work_h_px as f64 / scale) as f32;
+    // Platforms without a work-area API (e.g. Wayland) return full display size; reserve bar height.
+    if (work_w_px, work_h_px) == d.size {
+        work_h = (work_h - 48.0).max(MIN_WINDOW_SIZE.1 + NATIVE_CHROME_RESERVE.1);
+    }
+    (work_w.is_finite() && work_h.is_finite() && work_w > 0.0 && work_h > 0.0)
+        .then_some((work_w, work_h))
+}
+
+fn work_area_max_fit((work_w, work_h): (f32, f32)) -> (f32, f32) {
+    (
+        (work_w - NATIVE_CHROME_RESERVE.0).max(640.0),
+        (work_h - NATIVE_CHROME_RESERVE.1).max(420.0),
+    )
+}
+
+fn resolve_initial_window_plan(
+    work_area: Option<(f32, f32)>,
+    saved: Option<SavedWindowState>,
+    headless: bool,
+) -> InitialWindowPlan {
+    if headless {
+        return InitialWindowPlan {
+            size: DEFAULT_HEADLESS_SIZE,
+            maximized: false,
+        };
+    }
+    let Some((work_w, work_h)) = work_area else {
+        return match saved {
+            Some(sv) => InitialWindowPlan {
+                size: (
+                    sv.width.round().clamp(MIN_WINDOW_SIZE.0, 3840.0),
+                    sv.height.round().clamp(MIN_WINDOW_SIZE.1, 2160.0),
+                ),
+                maximized: sv.maximized,
+            },
+            None => InitialWindowPlan {
+                size: DEFAULT_HEADLESS_SIZE,
+                maximized: false,
+            },
+        };
+    };
+    let (max_fit_w, max_fit_h) = work_area_max_fit((work_w, work_h));
+    let floor_w = MIN_WINDOW_SIZE.0.min(max_fit_w);
+    let floor_h = MIN_WINDOW_SIZE.1.min(max_fit_h);
+    if let Some(sv) = saved {
+        return InitialWindowPlan {
+            size: (
+                sv.width.round().clamp(floor_w, max_fit_w),
+                sv.height.round().clamp(floor_h, max_fit_h),
+            ),
+            maximized: sv.maximized,
+        };
+    }
+    let auto_maximize = work_w < 1160.0 || work_h < 600.0;
+    let (raw_w, raw_h) = if work_w <= 1380.0 || work_h <= 740.0 {
+        (work_w * 0.90, max_fit_h * 0.95)
+    } else if work_w <= 1720.0 {
+        (work_w * 0.85, work_h * 0.86)
+    } else {
+        (work_w * 0.78, work_h * 0.82)
+    };
+    let cap_w = MAX_DEFAULT_WINDOW_SIZE.0.min(max_fit_w).max(floor_w);
+    let cap_h = MAX_DEFAULT_WINDOW_SIZE.1.min(max_fit_h).max(floor_h);
+    InitialWindowPlan {
+        size: (
+            raw_w.round().clamp(floor_w, cap_w),
+            raw_h.round().clamp(floor_h, cap_h),
+        ),
+        maximized: auto_maximize,
+    }
+}
+
+fn on_window_placement(s: &mut AppState, placement: rune::WindowPlacement, tx: &mut Tx) -> bool {
+    if placement.minimized {
+        return false;
+    }
+    let mut fitted_now = false;
+    if !s.window_initial_fit_checked {
+        s.window_initial_fit_checked = true;
+        if !placement.maximized
+            && !placement.full_screen
+            && let Some((_, (lw, lh))) = placement.logical_work_area()
+            && lw > 0.0
+            && lh > 0.0
+        {
+            let (cw, ch) = placement.logical_content_size();
+            let (limit_w, limit_h) = work_area_max_fit((lw, lh));
+            if cw > limit_w + 2.0 || ch > limit_h + 2.0 {
+                let fitted = (cw.min(limit_w).round(), ch.min(limit_h).round());
+                s.window_normal_size = fitted;
+                tx.resize_window_instant(fitted);
+                tx.center_window();
+                fitted_now = true;
+            }
+        }
+    }
+    if !fitted_now {
+        if !placement.maximized && !placement.full_screen {
+            let (cw, ch) = placement.logical_content_size();
+            if cw >= 400.0 && ch >= 300.0 {
+                s.window_normal_size = (cw, ch);
+            }
+        } else if let Some((_, (rw, rh))) = placement.restore
+            && rw > 0
+            && rh > 0
+        {
+            let scale = if placement.scale.is_finite() && placement.scale > 0.0 {
+                placement.scale
+            } else {
+                1.0
+            };
+            let (lw, lh) = ((rw as f64 / scale) as f32, (rh as f64 / scale) as f32);
+            if lw >= 400.0 && lh >= 300.0 {
+                s.window_normal_size = (lw, lh);
+            }
+        }
+    }
+    if s.persistent_mode {
+        let snapshot = (
+            s.window_normal_size.0.round() as u32,
+            s.window_normal_size.1.round() as u32,
+            placement.maximized,
+        );
+        if snapshot.0 >= 400 && snapshot.1 >= 300 && s.window_last_saved != Some(snapshot) {
+            let _ = s.db.set_setting(
+                WINDOW_STATE_SETTING_KEY,
+                &format_saved_window_state(snapshot.0, snapshot.1, snapshot.2),
+            );
+            s.window_last_saved = Some(snapshot);
+        }
+    }
+    false
+}
+
+type SceneEntry = (&'static str, fn(&mut AppState));
+
+const SCENES: &[SceneEntry] = &[
+    ("default", |_| {}),
+    ("dark", |s| s.dark = true),
+    ("tracking", |s| s.show_tracking = true),
+    ("correspondence", |s| s.show_correspondence = true),
+    ("account_dialog", |s| {
+        s.open_account_dialog();
+        s.select_account_provider("qq");
+        s.acct_email.replace_text("sales@qq.com");
+    }),
+    ("account_step2", |s| {
+        s.open_account_dialog();
+        s.acct_name.replace_text("工作 QQ 邮箱");
+        s.acct_email.replace_text("sales@qq.com");
+        s.advance_account_wizard_step1();
+    }),
+    ("oauth_dialog", |s| {
+        s.open_account_dialog();
+        s.acct_name.replace_text("Gmail 外贸邮箱");
+        s.acct_email.replace_text("alex@gmail.com");
+        s.advance_account_wizard_step1();
+        s.acct_oauth_client_id
+            .replace_text("1234567890-demo.apps.googleusercontent.com");
+    }),
+    ("account_step3", |s| {
+        s.open_account_dialog();
+        s.acct_email.replace_text("sales@qq.com");
+        s.advance_account_wizard_step1();
+        s.set_account_wizard_step(3);
+    }),
+    ("compose", |s| {
+        s.open_compose_tab("sales@example.com", "回复：春季选品会邀请");
+        s.compose_body
+            .replace_text("沈禾，您好！\n\n已确认周四下午 2 点到场，请协助预留春季新品报价单。\n");
+        s.apply_selected_signature("sig-cn");
+    }),
+    ("crm", |s| {
+        s.active_rail = state::RailModule::Contacts;
+        s.reload_contacts();
+    }),
+    ("rules_settings", |s| {
+        s.active_rail = state::RailModule::Settings;
+    }),
+    ("campaigns", |s| {
+        s.active_rail = state::RailModule::Campaigns;
+        s.load_campaign_from_crm();
+        s.campaign_name.replace_text("华东春季报价精准分发");
+    }),
+    ("tracking_center", |s| {
+        s.active_rail = state::RailModule::Tracking;
+        s.tracker_enabled = true;
+        s.tracker_base_url.replace_text("https://track.example.com");
+        s.tracker_api_token.replace_text("demo-bearer-token");
+        let _ = s.db.upsert_track_event(&rustmail_tracking::TrackEvent {
+            id: "demo-mpp-open".into(),
+            track_id: "trk-spring-01".into(),
+            kind: rustmail_tracking::TrackEventKind::Opened,
+            occurred_at: state::DEMO_NOW_TS - 120,
+            ip: Some("17.58.1.9".into()),
+            location: Some("Apple 隐私代理".into()),
+            user_agent: Some("Apple-MPP".into()),
+            detail: Some("通过 Apple MPP 预加载".into()),
+            is_privacy_proxy: true,
+        });
+    }),
+    ("todo_center", |s| {
+        s.active_rail = state::RailModule::Todo;
+    }),
+    ("l2_sandbox", |s| {
+        s.toggle_l2_embedded();
+    }),
+    ("ai_center", |s| {
+        s.active_rail = state::RailModule::Ai;
+        s.mcp_bearer_token.replace_text("local-mcp-demo-token");
+        s.run_ai_assist_on_selected(rustmail_ai::assistant::AiAssistKind::Summarize);
+    }),
+];
+
 fn main() {
-    rune::run(AppSpec::<AppState> {
-        min_size: Some((960.0, 560.0)),
-        setup: Some(setup),
-        poll: Some(poll),
-        on_key: Some(on_key),
-        scenes: &[
-            ("default", |_| {}),
-            ("dark", |s| s.dark = true),
-            ("tracking", |s| s.show_tracking = true),
-            ("correspondence", |s| s.show_correspondence = true),
-            ("account_dialog", |s| {
-                s.open_account_dialog();
-                s.acct_name.replace_text("工作 QQ 邮箱");
-                s.acct_email.replace_text("sales@qq.com");
-                s.apply_preset_from_email();
-            }),
-            ("oauth_dialog", |s| {
-                s.open_account_dialog();
-                s.acct_name.replace_text("Gmail 外贸邮箱");
-                s.acct_email.replace_text("alex@gmail.com");
-                s.apply_preset_from_email();
-                s.acct_oauth_client_id
-                    .replace_text("1234567890-demo.apps.googleusercontent.com");
-            }),
-            ("compose", |s| {
-                s.open_compose_tab("sales@example.com", "回复：春季选品会邀请");
-                s.compose_body.replace_text(
-                    "沈禾，您好！\n\n已确认周四下午 2 点到场，请协助预留春季新品报价单。\n",
-                );
-                s.apply_selected_signature("sig-cn");
-            }),
-            ("crm", |s| {
-                s.active_rail = state::RailModule::Contacts;
-                s.reload_contacts();
-            }),
-            ("rules_settings", |s| {
-                s.active_rail = state::RailModule::Settings;
-            }),
-            ("campaigns", |s| {
-                s.active_rail = state::RailModule::Campaigns;
-                s.load_campaign_from_crm();
-                s.campaign_name.replace_text("华东春季报价精准分发");
-            }),
-            ("tracking_center", |s| {
-                s.active_rail = state::RailModule::Tracking;
-                s.tracker_enabled = true;
-                s.tracker_base_url.replace_text("https://track.example.com");
-                s.tracker_api_token.replace_text("demo-bearer-token");
-                let _ = s.db.upsert_track_event(&rustmail_tracking::TrackEvent {
-                    id: "demo-mpp-open".into(),
-                    track_id: "trk-spring-01".into(),
-                    kind: rustmail_tracking::TrackEventKind::Opened,
-                    occurred_at: state::DEMO_NOW_TS - 120,
-                    ip: Some("17.58.1.9".into()),
-                    location: Some("Apple 隐私代理".into()),
-                    user_agent: Some("Apple-MPP".into()),
-                    detail: Some("通过 Apple MPP 预加载".into()),
-                    is_privacy_proxy: true,
-                });
-            }),
-            ("todo_center", |s| {
-                s.active_rail = state::RailModule::Todo;
-            }),
-            ("l2_sandbox", |s| {
-                s.toggle_l2_embedded();
-            }),
-            ("ai_center", |s| {
-                s.active_rail = state::RailModule::Ai;
-                s.mcp_bearer_token.replace_text("local-mcp-demo-token");
-                s.run_ai_assist_on_selected(rustmail_ai::assistant::AiAssistKind::Summarize);
-            }),
-        ],
-        ..AppSpec::new("RustMail", (1280.0, 740.0), init_state, view::view)
+    let _ = rune::set_app_icon(APP_ICON_PNG);
+    rune::run_windows(|displays| {
+        if rune::is_headless() {
+            let spec = AppSpec {
+                min_size: Some(MIN_WINDOW_SIZE),
+                setup: Some(setup),
+                poll: Some(poll),
+                on_key: Some(on_key),
+                scenes: SCENES,
+                ..AppSpec::new("RustMail", DEFAULT_HEADLESS_SIZE, init_state, view::view)
+            };
+            return vec![rune::WindowSpec::new("main", spec)];
+        }
+        let mut initial_state = init_state();
+        let saved = load_saved_window_state(&initial_state);
+        let work_area = logical_work_area_from_displays(displays);
+        let plan = resolve_initial_window_plan(work_area, saved, false);
+        initial_state.window_normal_size = plan.size;
+        // Seed baseline so unchanged adaptive launches skip writing ui.window_state and stay adaptive across monitors.
+        initial_state.window_last_saved = Some((
+            plan.size.0.round() as u32,
+            plan.size.1.round() as u32,
+            plan.maximized,
+        ));
+        let spec = AppSpec {
+            min_size: Some(MIN_WINDOW_SIZE),
+            setup: Some(setup),
+            poll: Some(poll),
+            on_key: Some(on_key),
+            scenes: SCENES,
+            ..AppSpec::new("RustMail", plan.size, init_state, view::view)
+        };
+        let app = rune::App::new(spec)
+            .init(move || initial_state)
+            .centered()
+            .maximized(plan.maximized)
+            .on_placement(on_window_placement);
+        vec![rune::WindowSpec::from_app("main", app)]
     });
 }
 
@@ -1195,5 +1454,183 @@ mod tests {
                 .is_some_and(|m| m.contains("便携包已生成"))
         );
         let _ = std::fs::remove_file(&tmp_zip);
+    }
+
+    #[test]
+    fn embedded_app_icon_is_valid_png_and_loads() {
+        assert!(APP_ICON_PNG.starts_with(b"\x89PNG\r\n\x1a\n"));
+        assert!(rune::set_app_icon(APP_ICON_PNG).is_ok());
+    }
+
+    #[test]
+    fn account_wizard_step_by_step_and_enterprise_custom_domain() {
+        let env = Env {
+            system_dark: false,
+            scale: 1.0,
+        };
+        let mut rt = Runtime::new(AppState::new_demo(), view::view, (1280.0, 740.0), env);
+        rt.frame(0.0);
+
+        tap(&mut rt, "sidebar/add-account");
+        assert_eq!(rt.state.acct_wizard_step, 1);
+        assert!(rt.find("acct/provider/tencent_exmail").is_some());
+        assert!(rt.find("acct/password").is_none());
+
+        // Empty email stays on Step 1 with validation banner.
+        tap(&mut rt, "acct/autofill");
+        assert_eq!(rt.state.acct_wizard_step, 1);
+        assert!(
+            rt.state
+                .acct_test_status
+                .as_ref()
+                .is_some_and(|(ok, _)| !ok)
+        );
+
+        // Selecting Tencent Exmail preserves corporate preset for custom domains.
+        tap(&mut rt, "acct/provider/tencent_exmail");
+        rt.state.acct_email.replace_text("ceo@mycompany.cn");
+        rt.frame(1.0 / 60.0);
+        tap(&mut rt, "acct/autofill");
+        assert_eq!(rt.state.acct_wizard_step, 2);
+        assert_eq!(rt.state.acct_in_host.text, "imap.exmail.qq.com");
+        assert_eq!(rt.state.acct_smtp_host.text, "smtp.exmail.qq.com");
+        assert!(rt.find("acct/guide-box").is_some());
+        assert!(rt.find("acct/password").is_some());
+
+        // Navigate to Step 3 and back to Step 2.
+        tap(&mut rt, "acct/to-step3");
+        assert_eq!(rt.state.acct_wizard_step, 3);
+        assert!(rt.find("acct/in-host").is_some());
+        tap(&mut rt, "acct/prev");
+        assert_eq!(rt.state.acct_wizard_step, 2);
+
+        // Re-opening dialog clears stale servers and OAuth2 tokens so custom accounts never inherit them.
+        rt.state.acct_oauth_client_id.replace_text("stale-client");
+        rt.state.start_oauth_login();
+        assert!(rt.state.acct_oauth_access_token.is_some());
+        rt.state.open_account_dialog();
+        assert!(rt.state.acct_in_host.text.is_empty());
+        assert!(rt.state.acct_smtp_host.text.is_empty());
+        assert!(rt.state.acct_oauth_access_token.is_none());
+        assert!(rt.state.acct_oauth_refresh_token.is_none());
+
+        // Top stepper rejects malformed "@" and refreshes preset when email domain changes.
+        rt.state.select_account_provider("qq");
+        rt.state.acct_email.replace_text("@");
+        rt.state.set_account_wizard_step(2);
+        assert_eq!(rt.state.acct_wizard_step, 1);
+
+        rt.state.acct_email.replace_text("alex@gmail.com");
+        rt.state.set_account_wizard_step(2);
+        assert_eq!(rt.state.acct_wizard_step, 2);
+        assert_eq!(rt.state.acct_in_host.text, "imap.gmail.com");
+
+        // Switching to a custom domain clears stale preset hosts; toggling protocol in Step 3 keeps custom host.
+        rt.state.open_account_dialog();
+        rt.state.acct_email.replace_text("ops@mycorp.io");
+        rt.state.advance_account_wizard_step1();
+        assert_eq!(rt.state.acct_wizard_step, 2);
+        assert!(rt.state.acct_in_host.text.is_empty());
+        rt.state.set_account_wizard_step(3);
+        rt.state.acct_in_host.replace_text("mail.mycorp.io");
+        rt.state
+            .set_account_protocol(rustmail_core::model::AccountProtocol::Pop3);
+        assert_eq!(rt.state.acct_in_host.text, "mail.mycorp.io");
+        assert_eq!(rt.state.acct_in_port.text, "995");
+    }
+
+    #[test]
+    fn adaptive_window_plan_covers_laptop_hidpi_desktop_and_clamps_saved_bounds() {
+        // 1920x1080 @ 150% Windows laptop with 48pt taskbar => logical work area 1280x672.
+        let win1080_150 = resolve_initial_window_plan(Some((1280.0, 672.0)), None, false);
+        assert_eq!(win1080_150.size, (1152.0, 589.0));
+        assert!(!win1080_150.maximized);
+        assert!(win1080_150.size.0 + NATIVE_CHROME_RESERVE.0 <= 1280.0);
+        assert!(win1080_150.size.1 + NATIVE_CHROME_RESERVE.1 <= 672.0);
+
+        // 1366x768 @ 125% compact laptop => auto-maximize with safe restore bounds.
+        let compact = resolve_initial_window_plan(Some((1092.0, 566.0)), None, false);
+        assert!(compact.maximized);
+        assert!(compact.size.0 <= 1060.0 && compact.size.0 >= 900.0);
+        assert!(compact.size.1 <= 514.0 && compact.size.1 >= 500.0);
+
+        // 1920x1080 @ 125% => 1536x816 work area.
+        let win1080_125 = resolve_initial_window_plan(Some((1536.0, 816.0)), None, false);
+        assert_eq!(win1080_125.size, (1306.0, 702.0));
+        assert!(!win1080_125.maximized);
+
+        // 1920x1080 @ 100% => 1920x1032 work area.
+        let win1080_100 = resolve_initial_window_plan(Some((1920.0, 1032.0)), None, false);
+        assert_eq!(win1080_100.size, (1498.0, 846.0));
+        assert!(!win1080_100.maximized);
+
+        // 2K / 4K cap at MAX_DEFAULT_WINDOW_SIZE.
+        let qhd = resolve_initial_window_plan(Some((2560.0, 1392.0)), None, false);
+        assert_eq!(qhd.size, (1680.0, 1040.0));
+        assert!(!qhd.maximized);
+        let uhd = resolve_initial_window_plan(Some((3840.0, 2112.0)), None, false);
+        assert_eq!(uhd.size, (1680.0, 1040.0));
+        assert!(!uhd.maximized);
+
+        // Wayland display without OS work-area inset deducts 48pt panel reserve.
+        let wayland_display = rune::Display {
+            id: None,
+            name: None,
+            position: (0, 0),
+            size: (2560, 1600),
+            scale: 2.0,
+            primary: true,
+        };
+        assert_eq!(
+            logical_work_area_from_displays(&[wayland_display]),
+            Some((1280.0, 752.0))
+        );
+
+        // Portable bundle saved from 4K desktop clamps safely onto 1280x672 laptop.
+        let saved_large = parse_saved_window_state("1680,1040,0").unwrap();
+        let restored = resolve_initial_window_plan(Some((1280.0, 672.0)), Some(saved_large), false);
+        assert_eq!(restored.size, (1248.0, 620.0));
+        assert!(!restored.maximized);
+
+        let saved_max = parse_saved_window_state("1200,700,1").unwrap();
+        let restored_max =
+            resolve_initial_window_plan(Some((1280.0, 672.0)), Some(saved_max), false);
+        assert_eq!(restored_max.size, (1200.0, 620.0));
+        assert!(restored_max.maximized);
+
+        // Invalid strings rejected; headless stays deterministic.
+        assert!(parse_saved_window_state("bad").is_none());
+        assert!(parse_saved_window_state("100,100,0").is_none());
+        assert!(parse_saved_window_state("1200,700,maybe").is_none());
+        assert!(parse_saved_window_state("1200,700,0,extra").is_none());
+        assert_eq!(format_saved_window_state(1152, 589, false), "1152,589,0");
+        let headless = resolve_initial_window_plan(Some((1280.0, 672.0)), Some(saved_max), true);
+        assert_eq!(headless.size, DEFAULT_HEADLESS_SIZE);
+        assert!(!headless.maximized);
+    }
+
+    #[test]
+    fn minimum_and_compact_laptop_viewports_render_mailbox_and_wizard() {
+        for size in [(900.0, 500.0), (1152.0, 589.0)] {
+            let env = Env {
+                system_dark: false,
+                scale: 1.0,
+            };
+            let mut rt = Runtime::new(AppState::new_demo(), view::view, size, env);
+            rt.frame(0.0);
+            assert!(rt.find("split/left-main").is_some());
+            assert!(rt.find("split/mid-right").is_some());
+
+            tap(&mut rt, "sidebar/add-account");
+            assert!(rt.find("acct/autofill").is_some());
+            rt.state.acct_email.replace_text("user@qq.com");
+            rt.frame(1.0 / 60.0);
+            tap(&mut rt, "acct/autofill");
+            assert_eq!(rt.state.acct_wizard_step, 2);
+            assert!(rt.find("acct/to-step3").is_some());
+            tap(&mut rt, "acct/to-step3");
+            assert_eq!(rt.state.acct_wizard_step, 3);
+            assert!(rt.find("acct/save").is_some());
+        }
     }
 }

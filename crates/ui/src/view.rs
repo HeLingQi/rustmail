@@ -433,7 +433,7 @@ fn mailbox_split_view(s: &AppState, p: &MailPalette) -> El {
     )
     .key("split/mid-right")
     .handle_key("split/mid-right/handle")
-    .min_sizes(280.0, 380.0)
+    .min_sizes(260.0, 350.0)
     .divider_width(1.0)
     .divider_color(p.divider)
     .hover_color(p.accent)
@@ -443,7 +443,7 @@ fn mailbox_split_view(s: &AppState, p: &MailPalette) -> El {
     let outer = SplitPane::horizontal(s.split_left_ratio, folder_sidebar(s, p), inner)
         .key("split/left-main")
         .handle_key("split/left-main/handle")
-        .min_sizes(205.0, 660.0)
+        .min_sizes(190.0, 610.0)
         .divider_width(1.0)
         .divider_color(p.divider)
         .hover_color(p.accent)
@@ -2493,338 +2493,161 @@ fn build_account_dialog(s: &AppState, p: &MailPalette, overlays: &mut Vec<El>) {
         return;
     }
 
-    let email_row = row()
-        .w_full()
-        .gap(8.0)
-        .center_y()
-        .child(
-            text("邮箱地址")
-                .font(p.ui_bold)
-                .color(p.text_secondary)
-                .w(78.0),
-        )
-        .child(
-            el().grow(1.0).child(
-                TextInput::new(&s.acct_email)
-                    .placeholder("name@qq.com / 163.com / gmail.com")
-                    .width(None)
-                    .on_edit(|s: &mut AppState| &mut s.acct_email)
-                    .build(&p.kit)
-                    .key("acct/email"),
-            ),
-        )
-        .child(
-            Button::new("自动填充")
-                .control_size(ControlSize::Regular)
-                .variant(ButtonVariant::Outline)
-                .on_press(|s: &mut AppState| s.apply_preset_from_email())
-                .build(&p.kit)
-                .key("acct/autofill"),
-        );
+    let step = s.acct_wizard_step.clamp(1, 3);
+    let effective_provider = s.effective_account_provider();
+    let is_editing = s.acct_editing_id.is_some();
 
-    let proto_row = row()
-        .w_full()
-        .gap(8.0)
-        .center_y()
-        .child(
-            text("收信协议")
-                .font(p.ui_bold)
-                .color(p.text_secondary)
-                .w(78.0),
-        )
-        .child(
-            Button::new("IMAP")
-                .control_size(ControlSize::Regular)
-                .variant(if s.acct_protocol == AccountProtocol::Imap {
-                    ButtonVariant::Contrast
+    let stepper_items: &[(u8, &'static str, &'static str)] = &[
+        (1, "1. 选择邮箱", "acct/step-1"),
+        (2, "2. 登录验证", "acct/step-2"),
+        (3, "3. 服务器设置", "acct/step-3"),
+    ];
+    let mut stepper = row().key("acct/stepper").w_full().gap(6.0).center_y();
+    for &(st, label, key) in stepper_items {
+        let active = st == step;
+        let done = st < step;
+        let disp = if done {
+            format!("✓ {label}")
+        } else {
+            label.to_owned()
+        };
+        stepper = stepper.child(
+            el().key(key)
+                .grow(1.0)
+                .h(30.0)
+                .px(8.0)
+                .radius(5.0)
+                .center()
+                .fill(if active {
+                    p.accent
+                } else if done {
+                    p.badge_bg
                 } else {
-                    ButtonVariant::Outline
+                    p.surface
                 })
-                .on_press(|s: &mut AppState| {
-                    s.acct_protocol = AccountProtocol::Imap;
-                    s.apply_preset_from_email();
-                })
-                .build(&p.kit)
-                .key("acct/proto-imap"),
-        )
-        .child(
-            Button::new("POP3")
-                .control_size(ControlSize::Regular)
-                .variant(if s.acct_protocol == AccountProtocol::Pop3 {
-                    ButtonVariant::Contrast
-                } else {
-                    ButtonVariant::Outline
-                })
-                .on_press(|s: &mut AppState| {
-                    s.acct_protocol = AccountProtocol::Pop3;
-                    s.apply_preset_from_email();
-                })
-                .build(&p.kit)
-                .key("acct/proto-pop3"),
-        )
-        .child(el().grow(1.0))
-        .child(
-            Button::new(match s.acct_tls {
-                TlsSecurity::ImplicitTls => "SSL/TLS",
-                TlsSecurity::StartTls => "STARTTLS",
-                TlsSecurity::Plain => "明文(测试)",
-            })
-            .control_size(ControlSize::Regular)
-            .variant(ButtonVariant::Outline)
-            .on_press(|s: &mut AppState| {
-                s.acct_tls = match s.acct_tls {
-                    TlsSecurity::ImplicitTls => TlsSecurity::StartTls,
-                    TlsSecurity::StartTls => TlsSecurity::ImplicitTls,
-                    TlsSecurity::Plain => TlsSecurity::ImplicitTls,
-                };
-            })
-            .build(&p.kit)
-            .key("acct/tls-toggle"),
-        );
-
-    let in_server_row = row()
-        .w_full()
-        .gap(8.0)
-        .center_y()
-        .child(
-            text(if s.acct_protocol == AccountProtocol::Imap {
-                "IMAP 服务器"
-            } else {
-                "POP3 服务器"
-            })
-            .font(p.ui_bold)
-            .color(p.text_secondary)
-            .w(78.0),
-        )
-        .child(
-            el().grow(1.0).child(
-                TextInput::new(&s.acct_in_host)
-                    .placeholder("imap.qq.com")
-                    .width(None)
-                    .on_edit(|s: &mut AppState| &mut s.acct_in_host)
-                    .build(&p.kit)
-                    .key("acct/in-host"),
-            ),
-        )
-        .child(
-            el().w(80.0).child(
-                TextInput::new(&s.acct_in_port)
-                    .placeholder("993")
-                    .width(None)
-                    .on_edit(|s: &mut AppState| &mut s.acct_in_port)
-                    .build(&p.kit)
-                    .key("acct/in-port"),
-            ),
-        );
-
-    let smtp_row = row()
-        .w_full()
-        .gap(8.0)
-        .center_y()
-        .child(
-            text("SMTP 服务器")
-                .font(p.ui_bold)
-                .color(p.text_secondary)
-                .w(78.0),
-        )
-        .child(
-            el().grow(1.0).child(
-                TextInput::new(&s.acct_smtp_host)
-                    .placeholder("smtp.qq.com")
-                    .width(None)
-                    .on_edit(|s: &mut AppState| &mut s.acct_smtp_host)
-                    .build(&p.kit)
-                    .key("acct/smtp-host"),
-            ),
-        )
-        .child(
-            el().w(80.0).child(
-                TextInput::new(&s.acct_smtp_port)
-                    .placeholder("465")
-                    .width(None)
-                    .on_edit(|s: &mut AppState| &mut s.acct_smtp_port)
-                    .build(&p.kit)
-                    .key("acct/smtp-port"),
-            ),
-        );
-
-    let mut form = col()
-        .w_full()
-        .padding(16.0)
-        .gap(10.0)
-        .child(
-            row()
-                .w_full()
-                .gap(8.0)
-                .center_y()
+                .border(1.0, if active { p.accent } else { p.divider })
+                .on_press(move |s: &mut AppState| s.set_account_wizard_step(st))
                 .child(
-                    text("显示名称")
-                        .font(p.ui_bold)
-                        .color(p.text_secondary)
-                        .w(78.0),
-                )
-                .child(
-                    el().grow(1.0).child(
-                        TextInput::new(&s.acct_name)
-                            .placeholder("例如：工作邮箱")
-                            .width(None)
-                            .on_edit(|s: &mut AppState| &mut s.acct_name)
-                            .build(&p.kit)
-                            .key("acct/name"),
-                    ),
-                ),
-        )
-        .child(email_row);
-
-    if let Some(hint) = s.acct_preset_hint.as_deref() {
-        form = form.child(text(hint).font(p.tiny_font).color(p.unread_fg).wrap());
-    }
-
-    let auth_row = row()
-        .w_full()
-        .gap(8.0)
-        .center_y()
-        .child(
-            text("认证方式")
-                .font(p.ui_bold)
-                .color(p.text_secondary)
-                .w(78.0),
-        )
-        .child(
-            Button::new("密码 / 授权码")
-                .control_size(ControlSize::Regular)
-                .variant(if s.acct_auth_mode == AccountAuthMode::Password {
-                    ButtonVariant::Contrast
-                } else {
-                    ButtonVariant::Outline
-                })
-                .on_press(|s: &mut AppState| s.acct_auth_mode = AccountAuthMode::Password)
-                .build(&p.kit)
-                .key("acct/auth-password"),
-        )
-        .child(
-            Button::new("OAuth2")
-                .control_size(ControlSize::Regular)
-                .variant(if s.acct_auth_mode == AccountAuthMode::OAuth2 {
-                    ButtonVariant::Contrast
-                } else {
-                    ButtonVariant::Outline
-                })
-                .on_press(|s: &mut AppState| s.acct_auth_mode = AccountAuthMode::OAuth2)
-                .build(&p.kit)
-                .key("acct/auth-oauth2"),
-        );
-
-    form = form.child(auth_row);
-
-    if s.acct_auth_mode == AccountAuthMode::Password {
-        form = form.child(
-            row()
-                .w_full()
-                .gap(8.0)
-                .center_y()
-                .child(
-                    text("密码/授权码")
-                        .font(p.ui_bold)
-                        .color(p.text_secondary)
-                        .w(78.0),
-                )
-                .child(
-                    el().grow(1.0).child(
-                        TextInput::new(&s.acct_password)
-                            .placeholder("客户端授权码或密码（AES-256-GCM 加密存储）")
-                            .width(None)
-                            .on_edit(|s: &mut AppState| &mut s.acct_password)
-                            .build(&p.kit)
-                            .key("acct/password"),
-                    ),
-                ),
-        );
-    } else {
-        let authorized = s
-            .acct_oauth_access_token
-            .as_deref()
-            .is_some_and(|t| !t.is_empty());
-        form = form
-            .child(
-                row()
-                    .w_full()
-                    .gap(8.0)
-                    .center_y()
-                    .child(
-                        text("提供商")
-                            .font(p.ui_bold)
-                            .color(p.text_secondary)
-                            .w(78.0),
-                    )
-                    .child(
-                        Button::new("Gmail")
-                            .control_size(ControlSize::Regular)
-                            .variant(if s.acct_oauth_provider == "gmail" {
-                                ButtonVariant::Contrast
-                            } else {
-                                ButtonVariant::Outline
-                            })
-                            .on_press(|s: &mut AppState| s.acct_oauth_provider = "gmail".into())
-                            .build(&p.kit)
-                            .key("acct/oauth-gmail"),
-                    )
-                    .child(
-                        Button::new("Outlook")
-                            .control_size(ControlSize::Regular)
-                            .variant(if s.acct_oauth_provider == "outlook" {
-                                ButtonVariant::Contrast
-                            } else {
-                                ButtonVariant::Outline
-                            })
-                            .on_press(|s: &mut AppState| s.acct_oauth_provider = "outlook".into())
-                            .build(&p.kit)
-                            .key("acct/oauth-outlook"),
-                    )
-                    .child(el().grow(1.0))
-                    .child(
-                        text(if authorized {
-                            "已获取令牌"
-                        } else {
-                            "待授权"
-                        })
-                        .font(p.tiny_font)
-                        .color(if authorized {
-                            p.track_fg
+                    text(disp)
+                        .font(if active { p.ui_bold } else { p.small_font })
+                        .color(if active {
+                            Color::srgb(0xFFFFFF)
+                        } else if done {
+                            p.badge_fg
                         } else {
                             p.text_muted
-                        }),
-                    ),
-            )
+                        })
+                        .single_line(),
+                ),
+        );
+    }
+
+    let status_banner = s.acct_test_status.as_ref().map(|(ok, msg)| {
+        el().w_full()
+            .px(10.0)
+            .py(7.0)
+            .radius(5.0)
+            .fill(if *ok { p.track_bg } else { p.warn_bg })
+            .border(1.0, if *ok { p.track_border } else { p.warn_border })
             .child(
-                row()
-                    .w_full()
-                    .gap(8.0)
-                    .center_y()
-                    .child(
-                        text("Client ID")
-                            .font(p.ui_bold)
-                            .color(p.text_secondary)
-                            .w(78.0),
-                    )
-                    .child(
-                        el().grow(1.0).min_w(0.0).child(
-                            TextInput::new(&s.acct_oauth_client_id)
-                                .placeholder("OAuth2 Desktop Client ID")
-                                .width(None)
-                                .on_edit(|s: &mut AppState| &mut s.acct_oauth_client_id)
-                                .build(&p.kit)
-                                .key("acct/oauth-client-id"),
+                text(msg.clone())
+                    .font(p.small_font)
+                    .color(if *ok { p.track_fg } else { p.warn_fg })
+                    .wrap(),
+            )
+    });
+
+    let mut form = col().w_full().padding(14.0).gap(8.0).child(stepper);
+
+    if step == 1 {
+        let providers: &[&[(&'static str, &'static str, &'static str)]] = &[
+            &[
+                ("qq", "QQ 邮箱", "@qq / foxmail"),
+                ("netease_163", "网易邮箱", "@163 / 126 / yeah"),
+                ("gmail", "Gmail", "Google 邮箱"),
+                ("outlook", "Outlook", "Hotmail / 365"),
+            ],
+            &[
+                ("tencent_exmail", "腾讯企业邮", "支持企业自有域名"),
+                ("aliyun_mail", "阿里企业邮", "支持企业自有域名"),
+                ("netease_qiye", "网易企业邮", "支持企业自有域名"),
+                ("custom", "其他 / 自建", "手动 IMAP/SMTP"),
+            ],
+        ];
+        let mut grid = col().w_full().gap(6.0).child(
+            text("选择邮箱类型（企业自有域名请直接点选对应企业邮服务商）")
+                .font(p.tiny_font)
+                .color(p.text_muted),
+        );
+        for items in providers {
+            let mut prow = row().w_full().gap(6.0);
+            for &(pid, title, sub) in *items {
+                let selected = effective_provider == Some(pid);
+                prow = prow.child(
+                    col()
+                        .key(format!("acct/provider/{pid}"))
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .px(8.0)
+                        .py(8.0)
+                        .gap(2.0)
+                        .radius(6.0)
+                        .fill(if selected { p.badge_bg } else { p.surface_alt })
+                        .border(
+                            if selected { 1.5 } else { 1.0 },
+                            if selected { p.accent } else { p.divider },
+                        )
+                        .on_press(move |s: &mut AppState| s.select_account_provider(pid))
+                        .child(
+                            text(title)
+                                .font(p.ui_bold)
+                                .color(if selected { p.badge_fg } else { p.text_primary })
+                                .single_line(),
+                        )
+                        .child(
+                            text(sub)
+                                .font(p.tiny_font)
+                                .color(if selected { p.badge_fg } else { p.text_muted })
+                                .single_line()
+                                .truncate_fade(),
                         ),
+                );
+            }
+            grid = grid.child(prow);
+        }
+
+        let email_placeholder = match effective_provider {
+            Some("qq") => "例如：123456@qq.com",
+            Some("netease_163") => "例如：name@163.com",
+            Some("gmail") => "例如：name@gmail.com",
+            Some("outlook") => "例如：name@outlook.com",
+            Some("tencent_exmail" | "aliyun_mail" | "netease_qiye") => "例如：name@yourcompany.com",
+            _ => "name@qq.com / 163.com / 企业域名",
+        };
+
+        form = form
+            .child(grid)
+            .child(
+                row()
+                    .w_full()
+                    .pt(4.0)
+                    .gap(8.0)
+                    .center_y()
+                    .child(
+                        text("邮箱地址")
+                            .font(p.ui_bold)
+                            .color(p.text_secondary)
+                            .w(78.0),
                     )
                     .child(
-                        Button::new("浏览器授权")
-                            .control_size(ControlSize::Regular)
-                            .variant(ButtonVariant::Outline)
-                            .disabled(s.acct_busy)
-                            .on_press(|s: &mut AppState| s.start_oauth_login())
-                            .build(&p.kit)
-                            .key("acct/oauth-start"),
+                        el().grow(1.0).child(
+                            TextInput::new(&s.acct_email)
+                                .placeholder(email_placeholder)
+                                .width(None)
+                                .on_edit(|s: &mut AppState| &mut s.acct_email)
+                                .build(&p.kit)
+                                .key("acct/email"),
+                        ),
                     ),
             )
             .child(
@@ -2833,86 +2656,576 @@ fn build_account_dialog(s: &AppState, p: &MailPalette, overlays: &mut Vec<El>) {
                     .gap(8.0)
                     .center_y()
                     .child(
-                        text("Secret")
+                        text("显示名称")
                             .font(p.ui_bold)
                             .color(p.text_secondary)
                             .w(78.0),
                     )
                     .child(
-                        el().grow(1.0).min_w(0.0).child(
-                            TextInput::new(&s.acct_oauth_client_secret)
-                                .placeholder("桌面应用可选 Client Secret（AES-256-GCM 加密）")
+                        el().grow(1.0).child(
+                            TextInput::new(&s.acct_name)
+                                .placeholder("选填，例如：工作邮箱（留空默认使用邮箱地址）")
                                 .width(None)
-                                .on_edit(|s: &mut AppState| &mut s.acct_oauth_client_secret)
+                                .on_edit(|s: &mut AppState| &mut s.acct_name)
                                 .build(&p.kit)
-                                .key("acct/oauth-client-secret"),
+                                .key("acct/name"),
                         ),
                     ),
             );
-    }
-
-    form = form.child(proto_row).child(in_server_row).child(smtp_row);
-
-    if let Some((ok, msg)) = s.acct_test_status.as_ref() {
+        if let Some(banner) = status_banner {
+            form = form.child(banner);
+        }
         form = form.child(
-            el().w_full()
-                .px(10.0)
-                .py(7.0)
-                .radius(5.0)
-                .fill(if *ok { p.track_bg } else { p.warn_bg })
-                .border(1.0, if *ok { p.track_border } else { p.warn_border })
+            row()
+                .w_full()
+                .pt(6.0)
+                .gap(8.0)
+                .center_y()
+                .child(el().grow(1.0))
                 .child(
-                    text(msg.clone())
-                        .font(p.small_font)
-                        .color(if *ok { p.track_fg } else { p.warn_fg })
-                        .wrap(),
+                    Button::new("取消")
+                        .control_size(ControlSize::Regular)
+                        .variant(ButtonVariant::Ghost)
+                        .on_press(|s: &mut AppState| s.close_account_dialog())
+                        .build(&p.kit)
+                        .key("acct/cancel"),
+                )
+                .child(
+                    Button::new("下一步 →")
+                        .control_size(ControlSize::Regular)
+                        .variant(ButtonVariant::Contrast)
+                        .on_press(|s: &mut AppState| s.advance_account_wizard_step1())
+                        .build(&p.kit)
+                        .key("acct/autofill"),
+                ),
+        );
+    } else if step == 2 {
+        let server_summary = if !s.acct_in_host.text.trim().is_empty() {
+            format!(
+                "{} {} / SMTP {}",
+                if s.acct_protocol == AccountProtocol::Imap {
+                    "IMAP"
+                } else {
+                    "POP3"
+                },
+                s.acct_in_port.text.trim(),
+                s.acct_smtp_port.text.trim()
+            )
+        } else {
+            "待第 3 步配置服务器".to_owned()
+        };
+        let summary_strip = row()
+            .w_full()
+            .px(10.0)
+            .py(6.0)
+            .gap(8.0)
+            .center_y()
+            .radius(5.0)
+            .fill(p.surface_alt)
+            .border(1.0, p.divider)
+            .child(
+                text(format!("{} · {server_summary}", s.acct_email.text.trim()))
+                    .font(p.small_font)
+                    .color(p.text_primary)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .single_line()
+                    .truncate_fade(),
+            )
+            .child(
+                Button::new("修改邮箱")
+                    .control_size(ControlSize::Regular)
+                    .variant(ButtonVariant::GhostMuted)
+                    .on_press(|s: &mut AppState| s.set_account_wizard_step(1))
+                    .build(&p.kit)
+                    .key("acct/change-email"),
+            );
+
+        let guide_lines: &[&'static str] = match effective_provider {
+            Some("qq") => &[
+                "1. 网页登录 mail.qq.com → 进入「设置 - 账号」",
+                "2. 开启「IMAP/SMTP 服务」",
+                "3. 按提示生成 16 位「授权码」填入下方（非 QQ 登录密码）",
+            ],
+            Some("netease_163") => &[
+                "1. 网页登录 mail.163.com →「设置 - POP3/SMTP/IMAP」",
+                "2. 开启「IMAP/SMTP 服务」并新增授权密码",
+                "3. 将 16 位授权码填入下方（非网页登录密码）",
+            ],
+            Some("tencent_exmail" | "aliyun_mail" | "netease_qiye") => &[
+                "• 若企业开启了安全登录/客户端专用密码，请在网页端「设置 - 客户端设置」生成专用密码。",
+                "• 未开启客户端专用密码则直接输入邮箱登录密码。",
+            ],
+            Some("gmail") => &[
+                "• 方式 A（OAuth2）：填写桌面端 Client ID 后点击「浏览器授权」。",
+                "• 方式 B（授权码）：切到「密码 / 授权码」，填入两步验证生成的 16 位「应用专用密码」。",
+            ],
+            Some("outlook") => &[
+                "• 推荐使用 OAuth2 Client ID 完成浏览器授权；或切到密码模式填入微软账号「应用密码」。",
+            ],
+            _ => {
+                &["• 请输入邮箱登录密码或授权码，下一步将填写收发服务器（IMAP/POP3 与 SMTP）地址。"]
+            }
+        };
+        let mut guide_box = col()
+            .key("acct/guide-box")
+            .w_full()
+            .px(12.0)
+            .py(9.0)
+            .gap(4.0)
+            .radius(6.0)
+            .fill(p.badge_bg)
+            .border(1.0, p.divider)
+            .child(text("授权码 / 登录引导").font(p.ui_bold).color(p.badge_fg));
+        for line in guide_lines {
+            guide_box =
+                guide_box.child(text(*line).font(p.small_font).color(p.text_primary).wrap());
+        }
+
+        let auth_row = row()
+            .w_full()
+            .gap(8.0)
+            .center_y()
+            .child(
+                text("认证方式")
+                    .font(p.ui_bold)
+                    .color(p.text_secondary)
+                    .w(78.0),
+            )
+            .child(
+                Button::new("密码 / 授权码")
+                    .control_size(ControlSize::Regular)
+                    .variant(if s.acct_auth_mode == AccountAuthMode::Password {
+                        ButtonVariant::Contrast
+                    } else {
+                        ButtonVariant::Outline
+                    })
+                    .on_press(|s: &mut AppState| s.acct_auth_mode = AccountAuthMode::Password)
+                    .build(&p.kit)
+                    .key("acct/auth-password"),
+            )
+            .child(
+                Button::new("OAuth2")
+                    .control_size(ControlSize::Regular)
+                    .variant(if s.acct_auth_mode == AccountAuthMode::OAuth2 {
+                        ButtonVariant::Contrast
+                    } else {
+                        ButtonVariant::Outline
+                    })
+                    .on_press(|s: &mut AppState| s.acct_auth_mode = AccountAuthMode::OAuth2)
+                    .build(&p.kit)
+                    .key("acct/auth-oauth2"),
+            );
+
+        form = form.child(summary_strip).child(guide_box).child(auth_row);
+
+        if s.acct_auth_mode == AccountAuthMode::Password {
+            form = form.child(
+                row()
+                    .w_full()
+                    .gap(8.0)
+                    .center_y()
+                    .child(
+                        text("密码/授权码")
+                            .font(p.ui_bold)
+                            .color(p.text_secondary)
+                            .w(78.0),
+                    )
+                    .child(
+                        el().grow(1.0).child(
+                            TextInput::new(&s.acct_password)
+                                .placeholder("客户端授权码或密码（AES-256-GCM 加密存储）")
+                                .width(None)
+                                .on_edit(|s: &mut AppState| &mut s.acct_password)
+                                .build(&p.kit)
+                                .key("acct/password"),
+                        ),
+                    ),
+            );
+        } else {
+            let authorized = s
+                .acct_oauth_access_token
+                .as_deref()
+                .is_some_and(|t| !t.is_empty());
+            form = form
+                .child(
+                    row()
+                        .w_full()
+                        .gap(8.0)
+                        .center_y()
+                        .child(
+                            text("提供商")
+                                .font(p.ui_bold)
+                                .color(p.text_secondary)
+                                .w(78.0),
+                        )
+                        .child(
+                            Button::new("Gmail")
+                                .control_size(ControlSize::Regular)
+                                .variant(if s.acct_oauth_provider == "gmail" {
+                                    ButtonVariant::Contrast
+                                } else {
+                                    ButtonVariant::Outline
+                                })
+                                .on_press(|s: &mut AppState| s.acct_oauth_provider = "gmail".into())
+                                .build(&p.kit)
+                                .key("acct/oauth-gmail"),
+                        )
+                        .child(
+                            Button::new("Outlook")
+                                .control_size(ControlSize::Regular)
+                                .variant(if s.acct_oauth_provider == "outlook" {
+                                    ButtonVariant::Contrast
+                                } else {
+                                    ButtonVariant::Outline
+                                })
+                                .on_press(|s: &mut AppState| {
+                                    s.acct_oauth_provider = "outlook".into()
+                                })
+                                .build(&p.kit)
+                                .key("acct/oauth-outlook"),
+                        )
+                        .child(el().grow(1.0))
+                        .child(
+                            text(if authorized {
+                                "已获取令牌"
+                            } else {
+                                "待授权"
+                            })
+                            .font(p.tiny_font)
+                            .color(if authorized {
+                                p.track_fg
+                            } else {
+                                p.text_muted
+                            }),
+                        ),
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .gap(8.0)
+                        .center_y()
+                        .child(
+                            text("Client ID")
+                                .font(p.ui_bold)
+                                .color(p.text_secondary)
+                                .w(78.0),
+                        )
+                        .child(
+                            el().grow(1.0).min_w(0.0).child(
+                                TextInput::new(&s.acct_oauth_client_id)
+                                    .placeholder("OAuth2 Desktop Client ID")
+                                    .width(None)
+                                    .on_edit(|s: &mut AppState| &mut s.acct_oauth_client_id)
+                                    .build(&p.kit)
+                                    .key("acct/oauth-client-id"),
+                            ),
+                        )
+                        .child(
+                            Button::new("浏览器授权")
+                                .control_size(ControlSize::Regular)
+                                .variant(ButtonVariant::Outline)
+                                .disabled(s.acct_busy)
+                                .on_press(|s: &mut AppState| s.start_oauth_login())
+                                .build(&p.kit)
+                                .key("acct/oauth-start"),
+                        ),
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .gap(8.0)
+                        .center_y()
+                        .child(
+                            text("Secret")
+                                .font(p.ui_bold)
+                                .color(p.text_secondary)
+                                .w(78.0),
+                        )
+                        .child(
+                            el().grow(1.0).min_w(0.0).child(
+                                TextInput::new(&s.acct_oauth_client_secret)
+                                    .placeholder("桌面应用可选 Client Secret（AES-256-GCM 加密）")
+                                    .width(None)
+                                    .on_edit(|s: &mut AppState| &mut s.acct_oauth_client_secret)
+                                    .build(&p.kit)
+                                    .key("acct/oauth-client-secret"),
+                            ),
+                        ),
+                );
+        }
+
+        if let Some(banner) = status_banner {
+            form = form.child(banner);
+        }
+
+        let has_servers = !s.acct_in_host.text.trim().is_empty();
+        let mut actions = row().w_full().pt(6.0).gap(6.0).center_y().child(
+            Button::new("← 上一步")
+                .control_size(ControlSize::Regular)
+                .variant(ButtonVariant::Outline)
+                .on_press(|s: &mut AppState| s.set_account_wizard_step(1))
+                .build(&p.kit)
+                .key("acct/prev"),
+        );
+        if has_servers {
+            actions = actions
+                .child(
+                    Button::new("服务器设置")
+                        .control_size(ControlSize::Regular)
+                        .variant(ButtonVariant::GhostMuted)
+                        .on_press(|s: &mut AppState| s.set_account_wizard_step(3))
+                        .build(&p.kit)
+                        .key("acct/to-step3"),
+                )
+                .child(el().grow(1.0))
+                .child(
+                    Button::new("测试连接")
+                        .control_size(ControlSize::Regular)
+                        .variant(ButtonVariant::Outline)
+                        .disabled(s.acct_busy)
+                        .on_press(|s: &mut AppState| s.submit_test_connection())
+                        .build(&p.kit)
+                        .key("acct/test"),
+                )
+                .child(
+                    Button::new("取消")
+                        .control_size(ControlSize::Regular)
+                        .variant(ButtonVariant::Ghost)
+                        .on_press(|s: &mut AppState| s.close_account_dialog())
+                        .build(&p.kit)
+                        .key("acct/cancel"),
+                )
+                .child(
+                    Button::new(if is_editing {
+                        "保存修改"
+                    } else {
+                        "完成添加"
+                    })
+                    .control_size(ControlSize::Regular)
+                    .variant(ButtonVariant::Contrast)
+                    .disabled(s.acct_busy)
+                    .on_press(|s: &mut AppState| s.submit_save_account())
+                    .build(&p.kit)
+                    .key("acct/save"),
+                );
+        } else {
+            actions = actions
+                .child(el().grow(1.0))
+                .child(
+                    Button::new("取消")
+                        .control_size(ControlSize::Regular)
+                        .variant(ButtonVariant::Ghost)
+                        .on_press(|s: &mut AppState| s.close_account_dialog())
+                        .build(&p.kit)
+                        .key("acct/cancel"),
+                )
+                .child(
+                    Button::new("下一步：服务器设置 →")
+                        .control_size(ControlSize::Regular)
+                        .variant(ButtonVariant::Contrast)
+                        .on_press(|s: &mut AppState| s.set_account_wizard_step(3))
+                        .build(&p.kit)
+                        .key("acct/to-step3"),
+                );
+        }
+        form = form.child(actions);
+    } else {
+        let proto_row = row()
+            .w_full()
+            .gap(8.0)
+            .center_y()
+            .child(
+                text("收信协议")
+                    .font(p.ui_bold)
+                    .color(p.text_secondary)
+                    .w(78.0),
+            )
+            .child(
+                Button::new("IMAP")
+                    .control_size(ControlSize::Regular)
+                    .variant(if s.acct_protocol == AccountProtocol::Imap {
+                        ButtonVariant::Contrast
+                    } else {
+                        ButtonVariant::Outline
+                    })
+                    .on_press(|s: &mut AppState| {
+                        s.set_account_protocol(AccountProtocol::Imap);
+                    })
+                    .build(&p.kit)
+                    .key("acct/proto-imap"),
+            )
+            .child(
+                Button::new("POP3")
+                    .control_size(ControlSize::Regular)
+                    .variant(if s.acct_protocol == AccountProtocol::Pop3 {
+                        ButtonVariant::Contrast
+                    } else {
+                        ButtonVariant::Outline
+                    })
+                    .on_press(|s: &mut AppState| {
+                        s.set_account_protocol(AccountProtocol::Pop3);
+                    })
+                    .build(&p.kit)
+                    .key("acct/proto-pop3"),
+            )
+            .child(el().grow(1.0))
+            .child(
+                Button::new(match s.acct_tls {
+                    TlsSecurity::ImplicitTls => "SSL/TLS",
+                    TlsSecurity::StartTls => "STARTTLS",
+                    TlsSecurity::Plain => "明文(测试)",
+                })
+                .control_size(ControlSize::Regular)
+                .variant(ButtonVariant::Outline)
+                .on_press(|s: &mut AppState| {
+                    s.acct_tls = match s.acct_tls {
+                        TlsSecurity::ImplicitTls => TlsSecurity::StartTls,
+                        TlsSecurity::StartTls => TlsSecurity::ImplicitTls,
+                        TlsSecurity::Plain => TlsSecurity::ImplicitTls,
+                    };
+                })
+                .build(&p.kit)
+                .key("acct/tls-toggle"),
+            );
+
+        let in_server_row = row()
+            .w_full()
+            .gap(8.0)
+            .center_y()
+            .child(
+                text(if s.acct_protocol == AccountProtocol::Imap {
+                    "IMAP 服务器"
+                } else {
+                    "POP3 服务器"
+                })
+                .font(p.ui_bold)
+                .color(p.text_secondary)
+                .w(78.0),
+            )
+            .child(
+                el().grow(1.0).child(
+                    TextInput::new(&s.acct_in_host)
+                        .placeholder("imap.qq.com")
+                        .width(None)
+                        .on_edit(|s: &mut AppState| &mut s.acct_in_host)
+                        .build(&p.kit)
+                        .key("acct/in-host"),
+                ),
+            )
+            .child(
+                el().w(80.0).child(
+                    TextInput::new(&s.acct_in_port)
+                        .placeholder("993")
+                        .width(None)
+                        .on_edit(|s: &mut AppState| &mut s.acct_in_port)
+                        .build(&p.kit)
+                        .key("acct/in-port"),
+                ),
+            );
+
+        let smtp_row = row()
+            .w_full()
+            .gap(8.0)
+            .center_y()
+            .child(
+                text("SMTP 服务器")
+                    .font(p.ui_bold)
+                    .color(p.text_secondary)
+                    .w(78.0),
+            )
+            .child(
+                el().grow(1.0).child(
+                    TextInput::new(&s.acct_smtp_host)
+                        .placeholder("smtp.qq.com")
+                        .width(None)
+                        .on_edit(|s: &mut AppState| &mut s.acct_smtp_host)
+                        .build(&p.kit)
+                        .key("acct/smtp-host"),
+                ),
+            )
+            .child(
+                el().w(80.0).child(
+                    TextInput::new(&s.acct_smtp_port)
+                        .placeholder("465")
+                        .width(None)
+                        .on_edit(|s: &mut AppState| &mut s.acct_smtp_port)
+                        .build(&p.kit)
+                        .key("acct/smtp-port"),
+                ),
+            );
+
+        form = form
+            .child(
+                text(format!(
+                    "邮箱：{} · 收发服务器与加密端口",
+                    s.acct_email.text.trim()
+                ))
+                .font(p.small_font)
+                .color(p.text_secondary),
+            )
+            .child(proto_row)
+            .child(in_server_row)
+            .child(smtp_row);
+        if let Some(banner) = status_banner {
+            form = form.child(banner);
+        }
+        form = form.child(
+            row()
+                .w_full()
+                .pt(6.0)
+                .gap(8.0)
+                .center_y()
+                .child(
+                    Button::new("← 上一步")
+                        .control_size(ControlSize::Regular)
+                        .variant(ButtonVariant::Outline)
+                        .on_press(|s: &mut AppState| s.set_account_wizard_step(2))
+                        .build(&p.kit)
+                        .key("acct/prev"),
+                )
+                .child(el().grow(1.0))
+                .child(
+                    Button::new("测试连接")
+                        .control_size(ControlSize::Regular)
+                        .variant(ButtonVariant::Outline)
+                        .disabled(s.acct_busy)
+                        .on_press(|s: &mut AppState| s.submit_test_connection())
+                        .build(&p.kit)
+                        .key("acct/test"),
+                )
+                .child(
+                    Button::new("取消")
+                        .control_size(ControlSize::Regular)
+                        .variant(ButtonVariant::Ghost)
+                        .on_press(|s: &mut AppState| s.close_account_dialog())
+                        .build(&p.kit)
+                        .key("acct/cancel"),
+                )
+                .child(
+                    Button::new(if is_editing {
+                        "保存修改"
+                    } else {
+                        "完成添加"
+                    })
+                    .control_size(ControlSize::Regular)
+                    .variant(ButtonVariant::Contrast)
+                    .disabled(s.acct_busy)
+                    .on_press(|s: &mut AppState| s.submit_save_account())
+                    .build(&p.kit)
+                    .key("acct/save"),
                 ),
         );
     }
 
-    let actions = row()
-        .w_full()
-        .pt(6.0)
-        .gap(8.0)
-        .center_y()
-        .child(
-            Button::new("测试连接")
-                .control_size(ControlSize::Regular)
-                .variant(ButtonVariant::Outline)
-                .disabled(s.acct_busy)
-                .on_press(|s: &mut AppState| s.submit_test_connection())
-                .build(&p.kit)
-                .key("acct/test"),
-        )
-        .child(el().grow(1.0))
-        .child(
-            Button::new("取消")
-                .control_size(ControlSize::Regular)
-                .variant(ButtonVariant::Ghost)
-                .on_press(|s: &mut AppState| s.close_account_dialog())
-                .build(&p.kit)
-                .key("acct/cancel"),
-        )
-        .child(
-            Button::new("保存账号")
-                .control_size(ControlSize::Regular)
-                .variant(ButtonVariant::Contrast)
-                .disabled(s.acct_busy)
-                .on_press(|s: &mut AppState| s.submit_save_account())
-                .build(&p.kit)
-                .key("acct/save"),
-        );
-
-    form = form.child(actions);
-
-    let dlg_title = if s.acct_editing_id.is_some() {
+    let dlg_title = if is_editing {
         "编辑邮箱账号"
     } else {
         "添加邮箱账号"
     };
     Dialog::new("add-account", dlg_title)
-        .description("自动匹配 QQ、网易 163、腾讯/网易/阿里企业邮、Gmail 与 Outlook 服务器配置。")
-        .width(540.0)
+        .description("按向导选择服务商并完成授权，常见邮箱免填服务器参数。")
+        .width(560.0)
         .fit()
         .open(true)
         .on_close(|s: &mut AppState| s.close_account_dialog())

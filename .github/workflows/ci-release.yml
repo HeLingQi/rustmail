@@ -61,7 +61,7 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path dist/win-portable/data, dist/release | Out-Null
-          Copy-Item target/release/rustmail-ui.exe, packaging/windows/rustmail.manifest -Destination dist/win-portable/ -Force
+          Copy-Item target/release/rustmail-ui.exe -Destination dist/win-portable/ -Force
           Set-Content -Path dist/win-portable/data/.portable -Value "rustmail-portable-v1" -Encoding Ascii
           Compress-Archive -Force -Path dist/win-portable/* -DestinationPath dist/release/rustmail-windows-x86_64.zip
       - uses: actions/upload-artifact@v4
@@ -80,9 +80,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo build --release -p rustmail-ui
       - run: |
-          mkdir -p dist/RustMail.app/Contents/MacOS dist/release
+          mkdir -p dist/RustMail.app/Contents/MacOS dist/RustMail.app/Contents/Resources dist/release
           cp target/release/rustmail-ui dist/RustMail.app/Contents/MacOS/
           cp packaging/macos/Info.plist dist/RustMail.app/Contents/Info.plist
+          cp packaging/macos/AppIcon.icns dist/RustMail.app/Contents/Resources/AppIcon.icns
           tar -C dist -czf dist/release/rustmail-macos-app.tar.gz RustMail.app
       - uses: actions/upload-artifact@v4
         with:

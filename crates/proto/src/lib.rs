@@ -174,6 +174,11 @@ pub fn match_preset_for_email(email: &str) -> Option<&'static ProviderPreset> {
         .find(|p| p.domains.iter().any(|d| *d == domain))
 }
 
+/// Looks up a built-in provider preset by stable identifier (used for enterprise custom domains).
+pub fn preset_by_id(id: &str) -> Option<&'static ProviderPreset> {
+    PROVIDER_PRESETS.iter().find(|p| p.id == id)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SyncedFolder {
     pub remote_name: String,
