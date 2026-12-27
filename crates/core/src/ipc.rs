@@ -20,6 +20,7 @@ pub enum MessageSort {
 #[derive(Debug, Clone)]
 pub enum UiCommand {
     TestConnection {
+        account_id: Option<String>,
         config: Box<AccountConfig>,
         secret: Box<AccountSecret>,
     },

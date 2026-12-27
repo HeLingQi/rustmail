@@ -1688,6 +1688,11 @@ mod tests {
         let (_, secret) = s.build_account_config().unwrap();
         assert!(secret.oauth_access_token.is_none());
 
+        // Switching an existing OAuth2 account to password mode with empty password must fail.
+        s.acct_auth_mode = rustmail_core::model::AccountAuthMode::Password;
+        s.acct_password.replace_text("");
+        assert!(s.build_account_config().is_err());
+
         // Switching an existing password account to OAuth2 still requires browser auth first.
         let mut pw_cfg = oauth_cfg;
         pw_cfg.auth_mode = rustmail_core::model::AccountAuthMode::Password;

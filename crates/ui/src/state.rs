@@ -1737,6 +1737,13 @@ impl AppState {
         });
     }
 
+    fn has_saved_credentials_for_mode(&self, mode: AccountAuthMode) -> bool {
+        self.acct_editing_id
+            .as_deref()
+            .and_then(|id| self.db.get_account_full(id).ok().flatten())
+            .is_some_and(|(_, cfg, cred)| cfg.auth_mode == mode && cred.is_some())
+    }
+
     pub fn build_account_config(&self) -> Result<(AccountConfig, AccountSecret), String> {
         let email = self.acct_email.text.trim().to_owned();
         if !email.contains('@') {
@@ -1762,7 +1769,9 @@ impl AppState {
         let (secret, oauth_provider, oauth_client_id) = match self.acct_auth_mode {
             AccountAuthMode::Password => {
                 let password = self.acct_password.text.trim().to_owned();
-                if password.is_empty() && self.acct_editing_id.is_none() {
+                if password.is_empty()
+                    && !self.has_saved_credentials_for_mode(AccountAuthMode::Password)
+                {
                     return Err("请填写密码或客户端授权码".into());
                 }
                 (
@@ -1783,14 +1792,8 @@ impl AppState {
                     .acct_oauth_access_token
                     .clone()
                     .filter(|s| !s.is_empty());
-                let keeps_existing_oauth = self
-                    .acct_editing_id
-                    .as_deref()
-                    .and_then(|id| self.db.get_account_full(id).ok().flatten())
-                    .is_some_and(|(_, cfg, cred)| {
-                        cfg.auth_mode == AccountAuthMode::OAuth2 && cred.is_some()
-                    });
-                if access.is_none() && !keeps_existing_oauth {
+                if access.is_none() && !self.has_saved_credentials_for_mode(AccountAuthMode::OAuth2)
+                {
                     return Err("请先完成浏览器 OAuth2 授权".into());
                 }
                 (
@@ -1871,6 +1874,7 @@ impl AppState {
         self.acct_busy = true;
         self.acct_test_status = Some((true, "正在测试收发服务器连接…".into()));
         let _ = self.worker.send(UiCommand::TestConnection {
+            account_id: self.acct_editing_id.clone(),
             config: Box::new(config),
             secret: Box::new(secret),
         });

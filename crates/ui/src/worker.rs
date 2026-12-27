@@ -12,7 +12,7 @@ use rustmail_ai::mcp::McpServer;
 use rustmail_core::blob::BlobStore;
 use rustmail_core::db::MailDb;
 use rustmail_core::ipc::{CoreEvent, UiCommand};
-use rustmail_core::model::{AiApprovalStatus, AiAuditLog};
+use rustmail_core::model::{AccountSecret, AiApprovalStatus, AiAuditLog};
 use rustmail_core::storage::AppPaths;
 use rustmail_core::update::UpdatePolicy;
 use rustmail_core::vault::MasterKey;
@@ -23,9 +23,9 @@ use rustmail_proto::oauth::{
     generate_pkce_pair,
 };
 use rustmail_proto::service::{
-    create_remote_folder, encrypt_account_secret, expunge_remote_trash, idle_once_for_account,
-    send_draft_for_account, sync_account_to_db_with_retry, sync_flag_to_remote,
-    sync_move_to_remote, test_account_connection,
+    create_remote_folder, decrypt_account_secret, encrypt_account_secret, expunge_remote_trash,
+    idle_once_for_account, send_draft_for_account, sync_account_to_db_with_retry,
+    sync_flag_to_remote, sync_move_to_remote, test_account_connection,
 };
 use rustmail_proto::tracking::pull_tracking_events_to_db;
 use uuid::Uuid;
@@ -656,6 +656,30 @@ fn push_event(tx: &Sender<CoreEvent>, waker: &Arc<Mutex<Option<Waker>>>, ev: Cor
     }
 }
 
+fn resolve_test_secret(
+    paths: &AppPaths,
+    key: &MasterKey,
+    account_id: Option<&str>,
+    secret: AccountSecret,
+) -> Result<AccountSecret, String> {
+    if secret.password.as_deref().is_some_and(|s| !s.is_empty())
+        || secret
+            .oauth_access_token
+            .as_deref()
+            .is_some_and(|s| !s.is_empty())
+    {
+        return Ok(secret);
+    }
+    let Some(id) = account_id else {
+        return Ok(secret);
+    };
+    let db = MailDb::open(&paths.db_path).map_err(|e| e.to_string())?;
+    let Some((_, _, Some(cred_ref))) = db.get_account_full(id).map_err(|e| e.to_string())? else {
+        return Ok(secret);
+    };
+    decrypt_account_secret(key, &cred_ref).map_err(|e| e.to_string())
+}
+
 async fn handle_command(
     cmd: UiCommand,
     paths: &AppPaths,
@@ -664,8 +688,12 @@ async fn handle_command(
     waker: &Arc<Mutex<Option<Waker>>>,
 ) {
     match cmd {
-        UiCommand::TestConnection { config, secret } => {
-            match test_account_connection(&config, &secret).await {
+        UiCommand::TestConnection {
+            account_id,
+            config,
+            secret,
+        } => match resolve_test_secret(paths, key, account_id.as_deref(), *secret) {
+            Ok(resolved_secret) => match test_account_connection(&config, &resolved_secret).await {
                 Ok(message) => push_event(
                     ev_tx,
                     waker,
@@ -679,8 +707,13 @@ async fn handle_command(
                         message: err.to_string(),
                     },
                 ),
-            }
-        }
+            },
+            Err(message) => push_event(
+                ev_tx,
+                waker,
+                CoreEvent::ConnectionTested { ok: false, message },
+            ),
+        },
         UiCommand::SaveAccount {
             id,
             name,
@@ -1122,5 +1155,73 @@ async fn run_sync(
                 error: Some(err),
             },
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustmail_core::model::{AccountAuthMode, AccountConfig, AccountProtocol, TlsSecurity};
+
+    #[test]
+    fn resolve_test_secret_falls_back_to_saved_encrypted_credentials() {
+        let dir = std::env::temp_dir().join(format!("rustmail-worker-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let paths = AppPaths::resolve_with_exe(None, Some(dir.to_str().unwrap())).unwrap();
+        let key = MasterKey::from_bytes([7u8; 32]);
+        let db = MailDb::open(&paths.db_path).unwrap();
+
+        let saved_secret = AccountSecret {
+            password: Some("stored-auth-code".into()),
+            ..AccountSecret::default()
+        };
+        let cred_ref = encrypt_account_secret(&key, &saved_secret).unwrap();
+        let cfg = AccountConfig {
+            protocol: AccountProtocol::Imap,
+            imap_host: "imap.example.com".into(),
+            imap_port: 993,
+            imap_tls: TlsSecurity::ImplicitTls,
+            pop3_host: String::new(),
+            pop3_port: 995,
+            pop3_tls: TlsSecurity::ImplicitTls,
+            smtp_host: "smtp.example.com".into(),
+            smtp_port: 465,
+            smtp_tls: TlsSecurity::ImplicitTls,
+            username: "user@example.com".into(),
+            auth_mode: AccountAuthMode::Password,
+            keep_on_server: true,
+            oauth_provider: None,
+            oauth_client_id: None,
+        };
+        db.save_account_full(
+            "acc-saved",
+            "Work",
+            "user@example.com",
+            &cfg,
+            Some(&cred_ref),
+            true,
+            0,
+        )
+        .unwrap();
+
+        // Explicit new secret wins over stored secret.
+        let fresh = AccountSecret {
+            password: Some("new-code".into()),
+            ..AccountSecret::default()
+        };
+        let resolved_fresh = resolve_test_secret(&paths, &key, Some("acc-saved"), fresh).unwrap();
+        assert_eq!(resolved_fresh.password.as_deref(), Some("new-code"));
+
+        // Empty edit secret falls back to decrypted stored credential.
+        let resolved_saved =
+            resolve_test_secret(&paths, &key, Some("acc-saved"), AccountSecret::default()).unwrap();
+        assert_eq!(resolved_saved.password.as_deref(), Some("stored-auth-code"));
+
+        // New account with empty secret stays empty without error.
+        let resolved_none =
+            resolve_test_secret(&paths, &key, None, AccountSecret::default()).unwrap();
+        assert!(resolved_none.password.is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
