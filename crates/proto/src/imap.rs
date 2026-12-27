@@ -7,7 +7,10 @@ use rustmail_core::model::{FolderRole, TlsSecurity};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
 use crate::ProtoError;
-use crate::tls::{IO_TIMEOUT, MAX_MESSAGE_BYTES, MailStream, validate_protocol_single_line};
+use crate::tls::{
+    IO_TIMEOUT, MAX_MESSAGE_BYTES, MailStream, validate_protocol_single_line,
+    validate_xoauth2_field,
+};
 
 const MAX_IMAP_LINE_BYTES: usize = 1024 * 1024;
 use crate::utf7::decode_mutf7;
@@ -123,6 +126,8 @@ impl ImapClient {
                 }
             }
             ImapAuth::XOAuth2(access_token) => {
+                validate_xoauth2_field("IMAP username", username)?;
+                validate_xoauth2_field("IMAP XOAuth2 token", &access_token)?;
                 let raw = format!("user={username}\x01auth=Bearer {access_token}\x01\x01");
                 let b64 = BASE64.encode(raw.as_bytes());
                 let (tagged, _) = client

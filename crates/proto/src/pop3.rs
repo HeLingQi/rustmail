@@ -4,7 +4,10 @@ use rustmail_core::model::TlsSecurity;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 use crate::ProtoError;
-use crate::tls::{IO_TIMEOUT, MAX_MESSAGE_BYTES, MailStream, validate_protocol_single_line};
+use crate::tls::{
+    IO_TIMEOUT, MAX_MESSAGE_BYTES, MailStream, validate_protocol_single_line,
+    validate_xoauth2_field,
+};
 
 #[derive(Debug, Clone)]
 pub enum Pop3Auth {
@@ -59,6 +62,8 @@ impl Pop3Client {
 
         match auth {
             Pop3Auth::Password(pass) => {
+                validate_protocol_single_line("POP3 username", username)?;
+                validate_protocol_single_line("POP3 password", &pass)?;
                 client.send_cmd(&format!("USER {username}")).await?;
                 let user_resp = client.read_line().await?;
                 if !user_resp.starts_with("+OK") {
@@ -71,6 +76,8 @@ impl Pop3Client {
                 }
             }
             Pop3Auth::XOAuth2(token) => {
+                validate_xoauth2_field("POP3 username", username)?;
+                validate_xoauth2_field("POP3 XOAuth2 token", &token)?;
                 let raw = format!("user={username}\x01auth=Bearer {token}\x01\x01");
                 let b64 = BASE64.encode(raw.as_bytes());
                 client.send_cmd(&format!("AUTH XOAUTH2 {b64}")).await?;

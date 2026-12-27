@@ -27,6 +27,18 @@ pub fn validate_protocol_single_line(label: &str, value: &str) -> Result<(), Pro
     Ok(())
 }
 
+pub fn validate_xoauth2_field(label: &str, value: &str) -> Result<(), ProtoError> {
+    if value
+        .bytes()
+        .any(|b| matches!(b, b'\r' | b'\n' | b'\0' | 0x01))
+    {
+        return Err(ProtoError::Protocol(format!(
+            "invalid control character in {label}"
+        )));
+    }
+    Ok(())
+}
+
 static RING_INIT: Once = Once::new();
 
 #[allow(deprecated)]
@@ -129,5 +141,21 @@ impl AsyncWrite for MailStream {
             Self::Plain(s) => Pin::new(s).poll_shutdown(cx),
             Self::Tls(s) => Pin::new(s).poll_shutdown(cx),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn protocol_validators_reject_control_characters() {
+        assert!(validate_protocol_single_line("u", "user@example.com").is_ok());
+        assert!(validate_protocol_single_line("u", "a\rb").is_err());
+        assert!(validate_protocol_single_line("u", "a\nb").is_err());
+        assert!(validate_protocol_single_line("u", "a\0b").is_err());
+        assert!(validate_xoauth2_field("tok", "ya29.valid").is_ok());
+        assert!(validate_xoauth2_field("tok", "a\x01auth=Bearer evil").is_err());
+        assert!(validate_xoauth2_field("tok", "a\r\nb").is_err());
     }
 }

@@ -3,7 +3,7 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 use tokio::time::{Duration, Instant, timeout};
 use uuid::Uuid;
@@ -118,8 +118,26 @@ pub async fn await_loopback_callback(
         let mut reader = BufReader::new(stream);
         let mut request_line = String::new();
         let line_wait = remaining.min(Duration::from_secs(5));
-        match timeout(line_wait, reader.read_line(&mut request_line)).await {
-            Ok(Ok(n)) if n > 0 => {}
+        const MAX_REQUEST_LINE_BYTES: u64 = 8192;
+        match timeout(
+            line_wait,
+            (&mut reader)
+                .take(MAX_REQUEST_LINE_BYTES)
+                .read_line(&mut request_line),
+        )
+        .await
+        {
+            Ok(Ok(n)) if n > 0 => {
+                if n as u64 >= MAX_REQUEST_LINE_BYTES && !request_line.ends_with('\n') {
+                    let _ = reader
+                        .get_mut()
+                        .write_all(
+                            b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
+                        )
+                        .await;
+                    continue;
+                }
+            }
             _ => continue,
         }
         let target = request_line.split_whitespace().nth(1).unwrap_or("");
@@ -150,10 +168,13 @@ pub async fn await_loopback_callback(
         }
     }
 
-    let ok_html = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\n\r\n<!doctype html><meta charset=utf-8><h3>授权完成</h3><p>您可以关闭此页面并返回 RustMail。</p>";
-    let err_html = "HTTP/1.1 400 Bad Request\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\n\r\n<!doctype html><meta charset=utf-8><h3>授权校验失败</h3><p>请回到 RustMail 重新发起登录。</p>";
+    let ok_html = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nX-Content-Type-Options: nosniff\r\nContent-Security-Policy: default-src 'none'\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n<!doctype html><meta charset=utf-8><h3>授权完成</h3><p>您可以关闭此页面并返回 RustMail。</p>";
+    let err_html = "HTTP/1.1 400 Bad Request\r\nContent-Type: text/html; charset=utf-8\r\nX-Content-Type-Options: nosniff\r\nContent-Security-Policy: default-src 'none'\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n<!doctype html><meta charset=utf-8><h3>授权校验失败</h3><p>请回到 RustMail 重新发起登录。</p>";
 
-    if state.as_deref() != Some(expected_state) {
+    if !state
+        .as_deref()
+        .is_some_and(|s| constant_time_eq(s.as_bytes(), expected_state.as_bytes()))
+    {
         let _ = reader.get_mut().write_all(err_html.as_bytes()).await;
         return Err(ProtoError::Auth(
             "OAuth2 state mismatch (possible CSRF)".into(),
@@ -203,7 +224,13 @@ pub async fn exchange_code(
         .map_err(|e| ProtoError::Connection(format!("oauth token request: {e}")))?;
     if !resp.status().is_success() {
         let status = resp.status();
-        let body = resp.text().await.unwrap_or_default();
+        let body: String = resp
+            .text()
+            .await
+            .unwrap_or_default()
+            .chars()
+            .take(512)
+            .collect();
         return Err(ProtoError::Auth(format!(
             "oauth exchange failed ({status}): {body}"
         )));
@@ -239,7 +266,13 @@ pub async fn refresh_access_token(
         .map_err(|e| ProtoError::Connection(format!("oauth refresh request: {e}")))?;
     if !resp.status().is_success() {
         let status = resp.status();
-        let body = resp.text().await.unwrap_or_default();
+        let body: String = resp
+            .text()
+            .await
+            .unwrap_or_default()
+            .chars()
+            .take(512)
+            .collect();
         return Err(ProtoError::Auth(format!(
             "oauth refresh failed ({status}): {body}"
         )));
@@ -247,6 +280,14 @@ pub async fn refresh_access_token(
     resp.json::<OAuthTokenResponse>()
         .await
         .map_err(|e| ProtoError::Protocol(format!("oauth refresh json: {e}")))
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    let mut diff = a.len() ^ b.len();
+    for i in 0..a.len().max(b.len()) {
+        diff |= usize::from(a.get(i).copied().unwrap_or(0) ^ b.get(i).copied().unwrap_or(0));
+    }
+    diff == 0
 }
 
 fn pct_encode(s: &str) -> String {

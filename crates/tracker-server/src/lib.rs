@@ -297,6 +297,14 @@ async fn handle_open_pixel(
             (header::CONTENT_TYPE, HeaderValue::from_static("image/gif")),
             (header::CACHE_CONTROL, HeaderValue::from_static(NO_STORE)),
             (header::PRAGMA, HeaderValue::from_static("no-cache")),
+            (
+                header::X_CONTENT_TYPE_OPTIONS,
+                HeaderValue::from_static("nosniff"),
+            ),
+            (
+                header::REFERRER_POLICY,
+                HeaderValue::from_static("no-referrer"),
+            ),
         ],
         PIXEL_GIF.as_slice(),
     )
@@ -338,6 +346,14 @@ async fn handle_click_redirect(
         [
             (header::LOCATION, location),
             (header::CACHE_CONTROL, HeaderValue::from_static(NO_STORE)),
+            (
+                header::X_CONTENT_TYPE_OPTIONS,
+                HeaderValue::from_static("nosniff"),
+            ),
+            (
+                header::REFERRER_POLICY,
+                HeaderValue::from_static("no-referrer"),
+            ),
         ],
     )
         .into_response()

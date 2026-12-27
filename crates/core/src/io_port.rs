@@ -9,6 +9,9 @@ use crate::error::CoreError;
 use crate::mime::{build_raw_email, parse_raw_email};
 use crate::model::{AttachmentMeta, ComposeDraft, Contact, ContactGroup};
 
+const MAX_EML_IMPORT_BYTES: u64 = 50 * 1024 * 1024;
+const MAX_MBOX_IMPORT_BYTES: u64 = 512 * 1024 * 1024;
+
 pub fn import_eml_file(
     db: &mut MailDb,
     blobs: &BlobStore,
@@ -16,6 +19,9 @@ pub fn import_eml_file(
     folder_id: &str,
     path: &Path,
 ) -> Result<String, CoreError> {
+    if fs::metadata(path)?.len() > MAX_EML_IMPORT_BYTES {
+        return Err(CoreError::InvalidInput("EML 文件超出 50MB 导入上限".into()));
+    }
     let raw = fs::read(path)?;
     import_raw_email_bytes(db, blobs, account_id, folder_id, &raw)
 }
@@ -72,6 +78,11 @@ pub fn import_mbox_file(
     folder_id: &str,
     path: &Path,
 ) -> Result<usize, CoreError> {
+    if fs::metadata(path)?.len() > MAX_MBOX_IMPORT_BYTES {
+        return Err(CoreError::InvalidInput(
+            "MBOX/BOX 文件超出 512MB 导入上限".into(),
+        ));
+    }
     let raw = fs::read(path)?;
     let chunks = split_mbox_or_foxmail(&raw);
     let mut imported = 0usize;
@@ -261,6 +272,15 @@ pub fn import_contacts_csv(db: &MailDb, path: &Path) -> Result<usize, CoreError>
     })
 }
 
+fn sanitize_csv_cell(s: &str) -> std::borrow::Cow<'_, str> {
+    let first = s.trim_start_matches(' ').chars().next();
+    if matches!(first, Some('=' | '+' | '-' | '@' | '\t' | '\r')) {
+        std::borrow::Cow::Owned(format!("'{s}"))
+    } else {
+        std::borrow::Cow::Borrowed(s)
+    }
+}
+
 pub fn export_contacts_csv(db: &MailDb, dest: &Path) -> Result<usize, CoreError> {
     if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent)?;
@@ -289,12 +309,17 @@ pub fn export_contacts_csv(db: &MailDb, dest: &Path) -> Result<usize, CoreError>
             .next()
             .map(|n| n.content)
             .unwrap_or_default();
+        let name = sanitize_csv_cell(&c.name);
+        let email = sanitize_csv_cell(&c.email);
+        let company = sanitize_csv_cell(c.company.as_deref().unwrap_or(""));
+        let group = sanitize_csv_cell(group_name);
+        let note = sanitize_csv_cell(&latest_note);
         wtr.write_record([
-            c.name.as_str(),
-            c.email.as_str(),
-            c.company.as_deref().unwrap_or(""),
-            group_name,
-            latest_note.as_str(),
+            name.as_ref(),
+            email.as_ref(),
+            company.as_ref(),
+            group.as_ref(),
+            note.as_ref(),
         ])
         .map_err(|e| CoreError::InvalidInput(e.to_string()))?;
     }
@@ -510,6 +535,23 @@ mod tests {
         let text = fs::read_to_string(&out_csv).unwrap();
         assert!(text.contains("张三"));
         assert!(text.contains("bob@example.com"));
+
+        // Verify CSV formula injection (CWE-1236) neutralization on export.
+        let formula_csv = dir.join("formula.csv");
+        fs::write(
+            &formula_csv,
+            "Name,Email,Company,Group,Notes\n\"=CMD|' /C calc'!A0\",f@example.com,+1234,@SUM(A1),\" -note\"\n",
+        )
+        .unwrap();
+        assert_eq!(import_contacts_csv(&db, &formula_csv).unwrap(), 1);
+        let out_formula = dir.join("exported_formula.csv");
+        assert_eq!(export_contacts_csv(&db, &out_formula).unwrap(), 3);
+        let ftext = fs::read_to_string(&out_formula).unwrap();
+        assert!(ftext.contains("'=CMD|' /C calc'!A0"));
+        assert!(ftext.contains("'+1234"));
+        assert!(ftext.contains("'@SUM(A1)"));
+        assert!(ftext.contains("'-note"));
+        assert_eq!(sanitize_csv_cell(" -note"), "' -note");
 
         let _ = fs::remove_dir_all(&dir);
     }

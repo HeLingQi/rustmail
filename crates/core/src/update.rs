@@ -286,11 +286,15 @@ pub fn select_latest_release(
         .chars()
         .take(600)
         .collect();
+    let html_url = rel
+        .html_url
+        .filter(|u| is_safe_release_html_url(u))
+        .unwrap_or_default();
     Ok(Some(UpdateReleaseInfo {
         version: normalized,
         tag_name: rel.tag_name,
         notes,
-        html_url: rel.html_url.unwrap_or_default(),
+        html_url,
         published_at: rel.published_at,
         asset_name: matched_asset.map(|a| a.name.clone()),
         asset_url: matched_asset.map(|a| a.browser_download_url.clone()),
@@ -300,6 +304,22 @@ pub fn select_latest_release(
         signature_verified: false,
         is_prerelease,
     }))
+}
+
+fn is_safe_release_html_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    lower.starts_with("https://")
+        || ["http://127.0.0.1", "http://localhost", "http://[::1]"]
+            .iter()
+            .any(|prefix| {
+                lower.strip_prefix(prefix).is_some_and(|rest| {
+                    rest.is_empty() || rest.starts_with('/') || rest.starts_with(':')
+                })
+            })
 }
 
 fn match_platform_asset<'a>(assets: &'a [FeedAsset], target_os: &str) -> Option<&'a FeedAsset> {
@@ -432,5 +452,23 @@ mod tests {
             parse_sha256sums(&sums, "rustmail-windows-x86_64.zip").as_deref(),
             Some(sha.as_str())
         );
+
+        let evil_feed = r#"[{
+            "tag_name": "v9.9.9",
+            "draft": false,
+            "prerelease": false,
+            "html_url": "file:///etc/passwd",
+            "assets": []
+        }]"#;
+        let evil_rel = select_latest_release(
+            evil_feed,
+            "0.1.0",
+            &UpdateSettings::default(),
+            true,
+            "windows",
+        )
+        .unwrap()
+        .unwrap();
+        assert!(evil_rel.html_url.is_empty());
     }
 }

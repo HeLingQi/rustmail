@@ -4,7 +4,7 @@ use rustmail_core::model::TlsSecurity;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 use crate::ProtoError;
-use crate::tls::{IO_TIMEOUT, MailStream, validate_protocol_single_line};
+use crate::tls::{IO_TIMEOUT, MailStream, validate_protocol_single_line, validate_xoauth2_field};
 
 #[derive(Debug, Clone)]
 pub enum SmtpAuth {
@@ -161,6 +161,8 @@ impl SmtpClient {
                 username,
                 access_token,
             } => {
+                validate_xoauth2_field("SMTP username", username)?;
+                validate_xoauth2_field("SMTP XOAuth2 token", access_token)?;
                 let raw = format!("user={username}\x01auth=Bearer {access_token}\x01\x01");
                 let b64 = BASE64.encode(raw.as_bytes());
                 self.send_line(&format!("AUTH XOAUTH2 {b64}")).await?;

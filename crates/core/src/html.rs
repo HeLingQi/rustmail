@@ -141,7 +141,17 @@ fn safe_img_src(src: &str, allow_remote: bool) -> (Option<String>, bool) {
         } else {
             (None, true)
         }
-    } else if lower.starts_with("cid:") || lower.starts_with("data:image/") {
+    } else if lower.starts_with("cid:")
+        || [
+            "data:image/png;",
+            "data:image/jpeg;",
+            "data:image/jpg;",
+            "data:image/gif;",
+            "data:image/webp;",
+        ]
+        .iter()
+        .any(|p| lower.starts_with(p))
+    {
         (Some(trimmed.to_owned()), false)
     } else {
         (None, false)
@@ -392,8 +402,7 @@ fn sanitize_node_into(
                 out.push('<');
                 out.push_str(&tag);
                 if let Some(style) = el.attr("style")
-                    && !style.to_ascii_lowercase().contains("javascript:")
-                    && !style.to_ascii_lowercase().contains("expression(")
+                    && is_safe_inline_style(style)
                 {
                     out.push_str(" style=\"");
                     out.push_str(&escape_attr(style));
@@ -435,6 +444,28 @@ fn sanitize_node_into(
             _ => {}
         }
     }
+}
+
+fn is_safe_inline_style(style: &str) -> bool {
+    let compact: String = style
+        .chars()
+        .filter(|c| !c.is_ascii_control() && !c.is_whitespace())
+        .flat_map(char::to_lowercase)
+        .collect();
+    if compact.contains('\\') {
+        return false;
+    }
+    ![
+        "url(",
+        "@import",
+        "expression(",
+        "behavior:",
+        "-moz-binding",
+        "javascript:",
+        "vbscript:",
+    ]
+    .iter()
+    .any(|bad| compact.contains(bad))
 }
 
 fn escape_html(s: &str) -> String {
@@ -574,5 +605,20 @@ mod tests {
         assert!(resolved.contains("cid:evil@example.com"));
         assert!(resolved.contains("src=\"cid:logo2\""));
         assert!(resolved.contains("<p>ref cid:logo</p>"));
+    }
+
+    #[test]
+    fn blocks_svg_data_uri_and_unsafe_inline_css() {
+        let html = r#"
+          <img src="data:image/svg+xml;base64,PHN2Zz4=" alt="svg">
+          <p style="background:url(https://evil.example/pixel.gif)">css-url</p>
+          <p style="background:ur\6c(https://evil.example/pixel.gif)">css-esc</p>
+          <p style="color:#333;padding:8px">ok</p>
+        "#;
+        let res = sanitize_email_html(html, false);
+        assert!(!res.sandbox_document.contains("data:image/svg+xml"));
+        assert!(!res.sandbox_document.contains("evil.example"));
+        assert!(!res.sandbox_document.contains(r"ur\6c"));
+        assert!(res.sandbox_document.contains("color:#333;padding:8px"));
     }
 }

@@ -2,7 +2,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use axum::extract::{DefaultBodyLimit, State};
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -51,13 +51,45 @@ pub fn build_mcp_router(server: Arc<McpServer>, bearer_token: String) -> Result<
         bearer_token: bearer_token.trim().to_owned(),
     });
     Ok(Router::new()
-        .route(
-            "/healthz",
-            get(|| async { (StatusCode::OK, Json(json!({ "status": "ok" }))) }),
-        )
+        .route("/healthz", get(handle_healthz))
         .route("/mcp", post(handle_mcp_post))
         .layer(DefaultBodyLimit::max(1024 * 1024))
         .with_state(state))
+}
+
+fn with_security_headers(mut resp: Response) -> Response {
+    let h = resp.headers_mut();
+    h.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp
+}
+
+fn is_loopback_host_header(headers: &HeaderMap) -> bool {
+    let Some(raw) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) else {
+        return true;
+    };
+    let host = raw.trim().to_ascii_lowercase();
+    let hostname = if let Some(rest) = host.strip_prefix('[') {
+        rest.split_once(']')
+            .filter(|(_, after)| after.is_empty() || after.starts_with(':'))
+            .map(|(ip, _)| format!("[{ip}]"))
+            .unwrap_or_default()
+    } else {
+        host.split_once(':')
+            .map(|(h, _)| h.to_owned())
+            .unwrap_or(host)
+    };
+    matches!(hostname.as_str(), "localhost" | "127.0.0.1" | "[::1]")
+}
+
+async fn handle_healthz(headers: HeaderMap) -> Response {
+    if !is_loopback_host_header(&headers) {
+        return with_security_headers((StatusCode::FORBIDDEN, "forbidden host").into_response());
+    }
+    with_security_headers((StatusCode::OK, Json(json!({ "status": "ok" }))).into_response())
 }
 
 async fn handle_mcp_post(
@@ -65,8 +97,11 @@ async fn handle_mcp_post(
     headers: HeaderMap,
     body: String,
 ) -> Response {
+    if !is_loopback_host_header(&headers) {
+        return with_security_headers((StatusCode::FORBIDDEN, "forbidden host").into_response());
+    }
     if !verify_bearer(&headers, &state.bearer_token) {
-        return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+        return with_security_headers((StatusCode::UNAUTHORIZED, "unauthorized").into_response());
     }
     let client_name = headers
         .get("x-mcp-client")
@@ -75,14 +110,17 @@ async fn handle_mcp_post(
         .unwrap_or("External HTTP MCP")
         .to_owned();
     let server = state.server.clone();
-    match tokio::task::spawn_blocking(move || server.handle_jsonrpc(&client_name, &body)).await {
+    let resp = match tokio::task::spawn_blocking(move || server.handle_jsonrpc(&client_name, &body))
+        .await
+    {
         Ok(Some(resp)) => (StatusCode::OK, Json(resp)).into_response(),
         Ok(None) => StatusCode::ACCEPTED.into_response(),
         Err(e) => {
             eprintln!("mcp worker join error: {e}");
             (StatusCode::INTERNAL_SERVER_ERROR, "internal error").into_response()
         }
-    }
+    };
+    with_security_headers(resp)
 }
 
 fn verify_bearer(headers: &HeaderMap, expected: &str) -> bool {

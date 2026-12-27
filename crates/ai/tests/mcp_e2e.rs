@@ -153,6 +153,21 @@ async fn http_mcp_rejects_non_loopback_enforces_bearer_auth_and_serves_tools() {
     assert!(resp2.starts_with("HTTP/1.1 200"));
     assert!(resp2.contains("ming@example.com"));
 
+    // DNS rebinding Host header -> 403.
+    let mut s3 = TcpStream::connect(addr).await.unwrap();
+    s3.write_all(
+        format!(
+            "POST /mcp HTTP/1.1\r\nHost: evil.attacker.com\r\nAuthorization: Bearer mcp-secret-token\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .as_bytes(),
+    )
+    .await
+    .unwrap();
+    let mut resp3 = String::new();
+    s3.read_to_string(&mut resp3).await.unwrap();
+    assert!(resp3.starts_with("HTTP/1.1 403"));
+
     let _ = std::fs::remove_dir_all(&dir);
 }
 

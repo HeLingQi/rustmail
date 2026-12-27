@@ -25,16 +25,29 @@ fn setup(s: &mut AppState, waker: Waker) {
     s.worker.set_waker(waker);
 }
 
+fn is_safe_external_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    lower.starts_with("https://") || lower.starts_with("http://")
+}
+
 fn poll(s: &mut AppState, _dt: f64, tx: &mut Tx) -> bool {
     let changed = s.drain_worker_events();
-    if let Some(url) = s.pending_open_url.take() {
+    if let Some(url) = s.pending_open_url.take()
+        && is_safe_external_url(&url)
+    {
         let _ = tx.open_url(&url);
     }
     if s.show_l2_embedded {
         s.l2_host.sync_native();
     }
     for url in s.l2_host.drain_external_links() {
-        let _ = tx.open_url(&url);
+        if is_safe_external_url(&url) {
+            let _ = tx.open_url(&url);
+        }
     }
     changed
 }
@@ -1712,5 +1725,16 @@ mod tests {
         s.acct_auth_mode = rustmail_core::model::AccountAuthMode::OAuth2;
         s.acct_oauth_client_id.replace_text("client-456");
         assert!(s.build_account_config().is_err());
+    }
+
+    #[test]
+    fn external_url_allowlist_blocks_dangerous_schemes() {
+        assert!(is_safe_external_url("https://github.com/HeLingQi/rustmail"));
+        assert!(is_safe_external_url("http://127.0.0.1:8080/callback"));
+        assert!(!is_safe_external_url("file:///etc/passwd"));
+        assert!(!is_safe_external_url("smb://evil/share"));
+        assert!(!is_safe_external_url("javascript:alert(1)"));
+        assert!(!is_safe_external_url("ms-msdt:/id PCWDiagnostic"));
+        assert!(!is_safe_external_url("https://example.com/\r\nX:1"));
     }
 }
