@@ -413,6 +413,9 @@ async fn handle_pull_events(
 }
 
 fn verify_bearer(headers: &HeaderMap, expected_token: &str) -> bool {
+    if expected_token.is_empty() {
+        return false;
+    }
     let Some(raw) = header_str(headers, header::AUTHORIZATION) else {
         return false;
     };
@@ -450,7 +453,7 @@ fn extract_client_ip(headers: &HeaderMap) -> Option<String> {
             headers
                 .get("x-forwarded-for")
                 .and_then(|v| v.to_str().ok())
-                .and_then(|s| s.split(',').next())
+                .and_then(|s| s.split(',').next_back())
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
         })

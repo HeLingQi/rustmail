@@ -128,6 +128,32 @@ pub fn build_raw_email(draft: &ComposeDraft) -> Result<Vec<u8>, CoreError> {
     build_raw_email_with_message_id(draft, None)
 }
 
+fn validate_header_value(label: &str, val: &str) -> Result<(), CoreError> {
+    if val.bytes().any(|b| matches!(b, b'\r' | b'\n' | b'\0')) {
+        return Err(CoreError::Mime(format!(
+            "invalid control character in {label}"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_content_type(ct: &str) -> Result<&str, CoreError> {
+    let trimmed = ct.trim();
+    validate_header_value("Content-Type", trimmed)?;
+    let Some((major, minor)) = trimmed.split_once('/') else {
+        return Err(CoreError::Mime(format!("invalid Content-Type: {trimmed}")));
+    };
+    let ok = |s: &str| {
+        !s.is_empty()
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'+' | b'_' | b'-'))
+    };
+    if !ok(major) || !ok(minor) {
+        return Err(CoreError::Mime(format!("invalid Content-Type: {trimmed}")));
+    }
+    Ok(trimmed)
+}
+
 /// Builds RFC 5322 bytes with an optional caller-assigned `Message-ID` so sent DB rows match the wire header.
 pub fn build_raw_email_with_message_id(
     draft: &ComposeDraft,
@@ -136,16 +162,21 @@ pub fn build_raw_email_with_message_id(
     let mut builder = MessageBuilder::new().subject(draft.subject.as_str());
     if let Some(mid) = message_id {
         let bare = mid.trim().trim_matches(['<', '>']);
+        validate_header_value("Message-ID", bare)?;
         if !bare.is_empty() {
             builder = builder.message_id(bare);
         }
     }
 
     if !draft.from_addr.is_empty() {
+        validate_header_value("From", &draft.from_addr)?;
         let name = (!draft.from_name.is_empty()).then_some(draft.from_name.as_str());
         builder = builder.from(Address::new_address(name, draft.from_addr.as_str()));
     }
     if !draft.to_addrs.is_empty() {
+        for (_, a) in &draft.to_addrs {
+            validate_header_value("To", a)?;
+        }
         let items = draft
             .to_addrs
             .iter()
@@ -154,6 +185,9 @@ pub fn build_raw_email_with_message_id(
         builder = builder.to(Address::new_list(items));
     }
     if !draft.cc_addrs.is_empty() {
+        for (_, a) in &draft.cc_addrs {
+            validate_header_value("Cc", a)?;
+        }
         let items = draft
             .cc_addrs
             .iter()
@@ -161,7 +195,11 @@ pub fn build_raw_email_with_message_id(
             .collect();
         builder = builder.cc(Address::new_list(items));
     }
+    for (_, a) in &draft.bcc_addrs {
+        validate_header_value("Bcc", a)?;
+    }
     if let Some(reply_to) = draft.in_reply_to.as_deref() {
+        validate_header_value("In-Reply-To", reply_to)?;
         builder = builder.in_reply_to(reply_to).references(reply_to);
     }
     if !draft.text_body.is_empty() {
@@ -171,11 +209,8 @@ pub fn build_raw_email_with_message_id(
         builder = builder.html_body(html);
     }
     for att in &draft.attachments {
-        builder = builder.attachment(
-            att.content_type.as_str(),
-            att.filename.as_str(),
-            att.data.as_slice(),
-        );
+        let ct = validate_content_type(&att.content_type)?;
+        builder = builder.attachment(ct, att.filename.as_str(), att.data.as_slice());
     }
 
     builder

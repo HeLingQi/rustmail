@@ -9,7 +9,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::Utc;
-use rustmail_ai::assistant::{AiAssistKind, run_ai_assist};
+use rustmail_ai::assistant::{AiAssistKind, run_ai_assist_with_policy};
 use rustmail_ai::mcp::McpServer;
 use rustmail_core::blob::BlobStore;
 use rustmail_core::model::{AiApprovalStatus, AiAuditLog, AiSettings};
@@ -45,18 +45,23 @@ async fn assist(
     _auth: AuthContext,
     Json(req): Json<AssistRequest>,
 ) -> Response {
+    let mk = state.master_key();
     let ai_cfg = match state.open_db().and_then(|db| {
-        db.load_ai_settings_secure(Some(&state.master_key))
+        db.load_ai_settings_secure(Some(&mk))
             .map_err(|e| e.to_string())
     }) {
         Ok(c) => c,
-        Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+        Err(e) => {
+            tracing::warn!("load ai settings failed: {e}");
+            return json_error(StatusCode::INTERNAL_SERVER_ERROR, "读取 AI 配置失败");
+        }
     };
-    match run_ai_assist(
+    match run_ai_assist_with_policy(
         &ai_cfg,
         AiAssistKind::from_slug(&req.kind),
         &req.subject,
         &req.body,
+        state.config.server.allow_private_mail_hosts,
     )
     .await
     {
@@ -68,7 +73,10 @@ async fn assist(
             })),
         )
             .into_response(),
-        Err(e) => json_error(StatusCode::BAD_GATEWAY, format!("AI 处理失败：{e}")),
+        Err(e) => {
+            tracing::warn!("ai assist failed: {e}");
+            json_error(StatusCode::BAD_GATEWAY, "AI 服务请求失败，请稍后重试")
+        }
     }
 }
 
@@ -129,33 +137,38 @@ async fn approve(
     {
         return json_error(StatusCode::CONFLICT, "审批单已处理，禁止重复发送");
     }
-    let Some(account_id) = appr
-        .account_id
-        .filter(|aid| db.account_belongs_to(aid, &auth.user.id).unwrap_or(false))
-        .or_else(|| {
-            db.list_accounts_for_user(&auth.user.id)
+    let account_id = match appr.account_id {
+        Some(aid) => {
+            if !db.account_belongs_to(&aid, &auth.user.id).unwrap_or(false) {
+                let _ =
+                    db.resolve_ai_approval(&id, AiApprovalStatus::Failed, Utc::now().timestamp());
+                return json_error(
+                    StatusCode::FORBIDDEN,
+                    "审批单指定的发件账号不可用或无权访问",
+                );
+            }
+            aid
+        }
+        None => {
+            let Some(aid) = db
+                .list_accounts_for_user(&auth.user.id)
                 .ok()
                 .and_then(|v| v.into_iter().next().map(|a| a.id))
-        })
-    else {
-        let _ = db.resolve_ai_approval(&id, AiApprovalStatus::Failed, Utc::now().timestamp());
-        return json_error(StatusCode::BAD_REQUEST, "无可用发信账号");
+            else {
+                let _ =
+                    db.resolve_ai_approval(&id, AiApprovalStatus::Failed, Utc::now().timestamp());
+                return json_error(StatusCode::BAD_REQUEST, "无可用发信账号");
+            };
+            aid
+        }
     };
     let Ok(blobs) = BlobStore::new(&state.paths.blobs_dir) else {
         let _ = db.resolve_ai_approval(&id, AiApprovalStatus::Failed, Utc::now().timestamp());
         return json_error(StatusCode::INTERNAL_SERVER_ERROR, "初始化 Blob 存储失败");
     };
 
-    match send_draft_for_account(
-        &mut db,
-        &blobs,
-        &account_id,
-        &state.master_key,
-        &appr.draft,
-        true,
-    )
-    .await
-    {
+    let mk = state.master_key();
+    match send_draft_for_account(&mut db, &blobs, &account_id, &mk, &appr.draft, true).await {
         Ok(msg_id) => {
             let _ = db.resolve_ai_approval(&id, AiApprovalStatus::Sent, Utc::now().timestamp());
             let _ = db.insert_ai_audit_log_for_user(
@@ -239,8 +252,9 @@ async fn get_settings(State(state): State<Arc<AppState>>, _admin: AdminContext) 
     let mcp_enabled = state.config.mcp.enabled;
     let res = tokio::task::spawn_blocking(move || {
         let db = state.open_db()?;
+        let mk = state.master_key();
         let ai = db
-            .load_ai_settings_secure(Some(&state.master_key))
+            .load_ai_settings_secure(Some(&mk))
             .map_err(|e| e.to_string())?;
         Ok::<_, String>(json!({
             "mcp_enabled": mcp_enabled,
@@ -269,12 +283,29 @@ async fn update_settings(
     _admin: AdminContext,
     Json(req): Json<UpdateAiSettingsRequest>,
 ) -> Response {
+    let next_base = req.llm_base_url.trim().trim_end_matches('/').to_owned();
+    if !next_base.is_empty() {
+        if let Err(e) = rustmail_proto::tls::validate_outbound_http_url(
+            &next_base,
+            state.config.server.allow_private_mail_hosts,
+        )
+        .await
+        {
+            return json_error(StatusCode::BAD_REQUEST, format!("LLM Base URL 无效：{e}"));
+        }
+        if next_base.contains(['?', '#']) {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                "LLM Base URL 不允许包含查询参数或锚点",
+            );
+        }
+    }
     let res = tokio::task::spawn_blocking(move || {
         let db = state.open_db()?;
-        let mut ai: AiSettings = db
-            .load_ai_settings_secure(Some(&state.master_key))
-            .unwrap_or_default();
-        ai.llm_base_url = req.llm_base_url.trim().to_owned();
+        let mk = state.master_key();
+        let mut ai: AiSettings = db.load_ai_settings_secure(Some(&mk)).unwrap_or_default();
+        let base_changed = ai.llm_base_url.trim().trim_end_matches('/') != next_base;
+        ai.llm_base_url = next_base;
         ai.llm_model = if req.llm_model.trim().is_empty() {
             "gpt-4o-mini".into()
         } else {
@@ -282,8 +313,11 @@ async fn update_settings(
         };
         if let Some(k) = req.llm_api_key.filter(|s| !s.trim().is_empty()) {
             ai.llm_api_key = k.trim().to_owned();
+        } else if base_changed {
+            // Clear stored API key when switching endpoint so old secrets are never sent to a new host.
+            ai.llm_api_key.clear();
         }
-        db.save_ai_settings_secure(&ai, Some(&state.master_key))
+        db.save_ai_settings_secure(&ai, Some(&mk))
             .map_err(|e| e.to_string())
     })
     .await;
@@ -297,36 +331,46 @@ async fn update_settings(
 pub async fn mcp_http_handler(
     State(state): State<Arc<AppState>>,
     connect_info: Option<axum::Extension<ConnectInfo<SocketAddr>>>,
+    uri: axum::http::Uri,
     headers: HeaderMap,
     body: String,
 ) -> Response {
     if state.config.mcp.loopback_only {
-        let is_loopback_peer = connect_info.is_none_or(|ci| ci.0.0.ip().is_loopback());
-        let host_ok = headers
+        let is_loopback_peer = connect_info.is_some_and(|ci| ci.0.0.ip().is_loopback());
+        let has_proxy_header = headers.contains_key("x-forwarded-for")
+            || headers.contains_key("x-real-ip")
+            || headers.contains_key("forwarded");
+        let host_raw = headers
             .get(axum::http::header::HOST)
             .and_then(|v| v.to_str().ok())
-            .is_none_or(|h| {
-                let low = h.trim().to_ascii_lowercase();
-                let name = if let Some(rest) = low.strip_prefix('[') {
-                    rest.split_once(']')
-                        .map(|(ip, _)| format!("[{ip}]"))
-                        .unwrap_or_default()
-                } else {
-                    low.split_once(':')
-                        .map(|(a, _)| a.to_owned())
-                        .unwrap_or(low)
-                };
-                matches!(name.as_str(), "localhost" | "127.0.0.1" | "[::1]")
-            });
-        if !is_loopback_peer || !host_ok {
-            return json_error(StatusCode::FORBIDDEN, "MCP 仅允许环回访问");
+            .or_else(|| uri.authority().map(|a| a.as_str()));
+        let host_ok = host_raw.is_some_and(|h| {
+            let low = h.trim().to_ascii_lowercase();
+            let name = if let Some(rest) = low.strip_prefix('[') {
+                rest.split_once(']')
+                    .filter(|(_, after)| after.is_empty() || after.starts_with(':'))
+                    .map(|(ip, _)| format!("[{ip}]"))
+                    .unwrap_or_default()
+            } else {
+                low.split_once(':')
+                    .map(|(a, _)| a.to_owned())
+                    .unwrap_or(low)
+            };
+            matches!(name.as_str(), "localhost" | "127.0.0.1" | "[::1]")
+        });
+        if !is_loopback_peer || has_proxy_header || !host_ok {
+            return json_error(StatusCode::FORBIDDEN, "MCP 仅允许直连环回访问");
         }
+    }
+    let expected = state.config.mcp.bearer_token.as_bytes();
+    let owner_uid = state.config.mcp.owner_user_id.trim().to_owned();
+    if expected.is_empty() || owner_uid.is_empty() {
+        return json_error(StatusCode::FORBIDDEN, "MCP 服务未正确绑定令牌或用户");
     }
     let provided = headers
         .get(axum::http::header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .and_then(|raw| raw.strip_prefix("Bearer "));
-    let expected = state.config.mcp.bearer_token.as_bytes();
     if !provided.is_some_and(|tok| constant_time_eq(tok.as_bytes(), expected)) {
         return json_error(StatusCode::UNAUTHORIZED, "unauthorized");
     }
@@ -338,7 +382,7 @@ pub async fn mcp_http_handler(
         .to_owned();
     let db_path = state.paths.db_path.clone();
     match tokio::task::spawn_blocking(move || {
-        let server = McpServer::new(db_path);
+        let server = McpServer::new_for_user(db_path, owner_uid);
         server.handle_jsonrpc(&client_name, &body)
     })
     .await

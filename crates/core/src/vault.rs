@@ -1,14 +1,15 @@
-use aes_gcm::aead::{Aead, KeyInit};
-use aes_gcm::{Aes256Gcm, Key, Nonce};
+use aes_gcm::aead::{Aead, KeyInit, Payload};
+use aes_gcm::{Aes256Gcm, Nonce};
 use argon2::{Algorithm, Argon2, Params, Version};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use serde::{Deserialize, Serialize};
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::error::CoreError;
 
 const VAULT_VERSION: u8 = 1;
+const VAULT_VERSION_AAD: u8 = 2;
 const SALT_LEN: usize = 16;
 const NONCE_LEN: usize = 12;
 
@@ -53,11 +54,11 @@ pub fn derive_key_from_password(
     let params = Params::new(19 * 1024, 2, 1, Some(32))
         .map_err(|e| CoreError::Crypto(format!("argon2 params failed: {e}")))?;
     let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
-    let mut out = [0u8; 32];
+    let mut out = Zeroizing::new([0u8; 32]);
     argon2
-        .hash_password_into(password.as_bytes(), salt, &mut out)
+        .hash_password_into(password.as_bytes(), salt, out.as_mut())
         .map_err(|e| CoreError::Crypto(format!("argon2 derive failed: {e}")))?;
-    Ok(MasterKey(out))
+    Ok(MasterKey(*out))
 }
 
 pub fn hash_password_argon2(password: &str) -> Result<String, CoreError> {
@@ -114,8 +115,46 @@ pub fn verify_password_argon2(password: &str, encoded: &str) -> Result<bool, Cor
     Ok(diff == 0)
 }
 
+fn build_aad(kdf: &str, aad: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(4 + kdf.len() + aad.len());
+    out.extend_from_slice(b"v2|");
+    out.extend_from_slice(kdf.as_bytes());
+    out.push(b'|');
+    out.extend_from_slice(aad);
+    out
+}
+
 pub fn encrypt_secret(key: &MasterKey, plaintext: &[u8]) -> Result<VaultEnvelope, CoreError> {
     encrypt_secret_with_meta(key, plaintext, "direct", [0u8; SALT_LEN])
+}
+
+pub fn encrypt_secret_with_aad(
+    key: &MasterKey,
+    plaintext: &[u8],
+    aad: &[u8],
+) -> Result<VaultEnvelope, CoreError> {
+    let mut nonce_bytes = [0u8; NONCE_LEN];
+    getrandom::fill(&mut nonce_bytes).map_err(|e| CoreError::Crypto(format!("rng failed: {e}")))?;
+    let cipher = Aes256Gcm::new_from_slice(key.as_bytes())
+        .map_err(|_| CoreError::Crypto("invalid master key length".into()))?;
+    let nonce = Nonce::from(nonce_bytes);
+    let full_aad = build_aad("direct", aad);
+    let ciphertext = cipher
+        .encrypt(
+            &nonce,
+            Payload {
+                msg: plaintext,
+                aad: &full_aad,
+            },
+        )
+        .map_err(|_| CoreError::Crypto("encryption failed".into()))?;
+    Ok(VaultEnvelope {
+        version: VAULT_VERSION_AAD,
+        kdf: "direct".to_owned(),
+        salt_b64: BASE64.encode([0u8; SALT_LEN]),
+        nonce_b64: BASE64.encode(nonce_bytes),
+        ciphertext_b64: BASE64.encode(ciphertext),
+    })
 }
 
 pub fn decrypt_secret(key: &MasterKey, env: &VaultEnvelope) -> Result<Vec<u8>, CoreError> {
@@ -135,11 +174,60 @@ pub fn decrypt_secret(key: &MasterKey, env: &VaultEnvelope) -> Result<Vec<u8>, C
         .decode(&env.ciphertext_b64)
         .map_err(|e| CoreError::Crypto(format!("invalid ciphertext base64: {e}")))?;
 
-    let cipher = Aes256Gcm::new(&Key::<Aes256Gcm>::from(*key.as_bytes()));
+    let cipher = Aes256Gcm::new_from_slice(key.as_bytes())
+        .map_err(|_| CoreError::Crypto("invalid master key length".into()))?;
     let nonce = Nonce::from(nonce_arr);
     cipher
         .decrypt(&nonce, ciphertext.as_slice())
         .map_err(|_| CoreError::Crypto("decryption authentication failed".into()))
+}
+
+/// Decrypts a `direct` vault envelope bound to `aad`.
+/// Accepts legacy `version == 1` envelopes without AAD so existing data migrates cleanly.
+pub fn decrypt_secret_with_aad(
+    key: &MasterKey,
+    env: &VaultEnvelope,
+    aad: &[u8],
+) -> Result<Zeroizing<Vec<u8>>, CoreError> {
+    if env.kdf != "direct" {
+        return Err(CoreError::Crypto(format!(
+            "unexpected vault kdf: {}",
+            env.kdf
+        )));
+    }
+    if env.version == VAULT_VERSION {
+        return decrypt_secret(key, env).map(Zeroizing::new);
+    }
+    if env.version != VAULT_VERSION_AAD {
+        return Err(CoreError::Crypto(format!(
+            "unsupported vault version: {}",
+            env.version
+        )));
+    }
+    let nonce_bytes = BASE64
+        .decode(&env.nonce_b64)
+        .map_err(|e| CoreError::Crypto(format!("invalid nonce base64: {e}")))?;
+    let nonce_arr: [u8; NONCE_LEN] = nonce_bytes
+        .try_into()
+        .map_err(|_| CoreError::Crypto("invalid nonce length".into()))?;
+    let ciphertext = BASE64
+        .decode(&env.ciphertext_b64)
+        .map_err(|e| CoreError::Crypto(format!("invalid ciphertext base64: {e}")))?;
+
+    let cipher = Aes256Gcm::new_from_slice(key.as_bytes())
+        .map_err(|_| CoreError::Crypto("invalid master key length".into()))?;
+    let nonce = Nonce::from(nonce_arr);
+    let full_aad = build_aad("direct", aad);
+    let plain = cipher
+        .decrypt(
+            &nonce,
+            Payload {
+                msg: ciphertext.as_slice(),
+                aad: &full_aad,
+            },
+        )
+        .map_err(|_| CoreError::Crypto("decryption authentication failed".into()))?;
+    Ok(Zeroizing::new(plain))
 }
 
 pub fn encrypt_with_password(password: &str, plaintext: &[u8]) -> Result<VaultEnvelope, CoreError> {
@@ -149,6 +237,12 @@ pub fn encrypt_with_password(password: &str, plaintext: &[u8]) -> Result<VaultEn
 }
 
 pub fn decrypt_with_password(password: &str, env: &VaultEnvelope) -> Result<Vec<u8>, CoreError> {
+    if env.kdf != "argon2id-v19" {
+        return Err(CoreError::Crypto(format!(
+            "unexpected password kdf: {}",
+            env.kdf
+        )));
+    }
     let salt_bytes = BASE64
         .decode(&env.salt_b64)
         .map_err(|e| CoreError::Crypto(format!("invalid salt base64: {e}")))?;
@@ -167,7 +261,8 @@ fn encrypt_secret_with_meta(
 ) -> Result<VaultEnvelope, CoreError> {
     let mut nonce_bytes = [0u8; NONCE_LEN];
     getrandom::fill(&mut nonce_bytes).map_err(|e| CoreError::Crypto(format!("rng failed: {e}")))?;
-    let cipher = Aes256Gcm::new(&Key::<Aes256Gcm>::from(*key.as_bytes()));
+    let cipher = Aes256Gcm::new_from_slice(key.as_bytes())
+        .map_err(|_| CoreError::Crypto("invalid master key length".into()))?;
     let nonce = Nonce::from(nonce_bytes);
     let ciphertext = cipher
         .encrypt(&nonce, plaintext)
@@ -191,7 +286,7 @@ pub trait KeyStoreBackend: Send + Sync {
 
 #[derive(Default)]
 pub struct MemoryKeyStore {
-    inner: std::sync::Mutex<std::collections::HashMap<String, [u8; 32]>>,
+    inner: std::sync::Mutex<std::collections::HashMap<String, MasterKey>>,
 }
 
 impl KeyStoreBackend for MemoryKeyStore {
@@ -200,7 +295,7 @@ impl KeyStoreBackend for MemoryKeyStore {
             .inner
             .lock()
             .map_err(|_| CoreError::Crypto("keystore lock poisoned".into()))?;
-        Ok(map.get(account).copied().map(MasterKey))
+        Ok(map.get(account).cloned())
     }
 
     fn save_master_key(&self, account: &str, key: &MasterKey) -> Result<(), CoreError> {
@@ -208,7 +303,7 @@ impl KeyStoreBackend for MemoryKeyStore {
             .inner
             .lock()
             .map_err(|_| CoreError::Crypto("keystore lock poisoned".into()))?;
-        map.insert(account.to_owned(), *key.as_bytes());
+        map.insert(account.to_owned(), key.clone());
         Ok(())
     }
 

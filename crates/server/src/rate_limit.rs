@@ -59,7 +59,8 @@ pub fn extract_client_ip(
                 headers
                     .get("x-forwarded-for")
                     .and_then(|v| v.to_str().ok())
-                    .and_then(|s| s.split(',').next())
+                    // Take rightmost hop appended by the trusted reverse proxy, not client-spoofed left hops.
+                    .and_then(|s| s.split(',').next_back())
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
             })

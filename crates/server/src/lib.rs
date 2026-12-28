@@ -25,7 +25,7 @@ use tower::ServiceBuilder;
 
 use crate::state::AppState;
 
-const SPA_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; frame-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'";
+const SPA_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; font-src 'self' data:; connect-src 'self'; frame-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'";
 
 pub fn build_app(state: Arc<AppState>) -> Router {
     let mut app = Router::new()
@@ -47,7 +47,7 @@ pub fn build_app(state: Arc<AppState>) -> Router {
     let cookie_secure = state.cookie_secure;
     app.layer(
         ServiceBuilder::new()
-            .layer(DefaultBodyLimit::max(128 * 1024 * 1024))
+            .layer(DefaultBodyLimit::max(4 * 1024 * 1024))
             .layer(middleware::from_fn(move |req, next: Next| {
                 security_headers_middleware(req, next, cookie_secure)
             })),

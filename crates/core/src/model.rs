@@ -252,6 +252,24 @@ pub struct AccountSecret {
     pub oauth_client_secret: Option<String>,
 }
 
+impl Drop for AccountSecret {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        if let Some(s) = &mut self.password {
+            s.zeroize();
+        }
+        if let Some(s) = &mut self.oauth_access_token {
+            s.zeroize();
+        }
+        if let Some(s) = &mut self.oauth_refresh_token {
+            s.zeroize();
+        }
+        if let Some(s) = &mut self.oauth_client_secret {
+            s.zeroize();
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Signature {
     pub id: String,
@@ -403,6 +421,14 @@ pub struct AiSettings {
     pub llm_base_url: String,
     pub llm_model: String,
     pub llm_api_key: String,
+}
+
+impl Drop for AiSettings {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.mcp_bearer_token.zeroize();
+        self.llm_api_key.zeroize();
+    }
 }
 
 impl Default for AiSettings {

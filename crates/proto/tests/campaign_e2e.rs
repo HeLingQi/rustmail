@@ -72,6 +72,7 @@ impl CampaignSender for MockCampaignSender {
 
 #[tokio::test]
 async fn stress_1000_recipients_rate_limit_round_robin_backoff_circuit_breaker_and_crash_resume() {
+    rustmail_proto::tls::set_allow_private_hosts(true);
     let dir = std::env::temp_dir().join(format!("rustmail-camp-stress-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
     let db_path = dir.join("mail.db");
@@ -254,6 +255,7 @@ type RecordedEnvelopes = Arc<Mutex<Vec<(String, Vec<String>)>>>;
 
 #[tokio::test]
 async fn real_tcp_mock_smtp_campaign_delivery() {
+    rustmail_proto::tls::set_allow_private_hosts(true);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let envelopes: RecordedEnvelopes = Arc::new(Mutex::new(Vec::new()));
@@ -352,13 +354,11 @@ async fn real_tcp_mock_smtp_campaign_delivery() {
         oauth_provider: None,
         oauth_client_id: None,
     };
-    let cred = encrypt_account_secret(
-        &key,
-        &AccountSecret {
-            password: Some("secret".into()),
-            ..AccountSecret::default()
-        },
-    )
+    let cred = encrypt_account_secret(&key, &{
+        let mut __sec = AccountSecret::default();
+        __sec.password = Some("secret".into());
+        __sec
+    })
     .unwrap();
     db.save_account_full(
         "acc-smtp",

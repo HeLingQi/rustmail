@@ -933,6 +933,46 @@ impl MailDb {
     }
 
     #[allow(clippy::too_many_arguments)]
+    pub fn save_account_full_for_user(
+        &self,
+        owner_user_id: &str,
+        id: &str,
+        name: &str,
+        email: &str,
+        config: &AccountConfig,
+        credential_ref: Option<&str>,
+        enabled: bool,
+        created_at: i64,
+    ) -> Result<(), CoreError> {
+        let config_json = serde_json::to_string(config)
+            .map_err(|e| CoreError::InvalidInput(format!("serialize account config: {e}")))?;
+        self.conn.execute(
+            "INSERT INTO accounts (id, owner_user_id, name, email, protocol, config_json, credential_ref, enabled, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(id) DO UPDATE SET
+                name = excluded.name,
+                email = excluded.email,
+                protocol = excluded.protocol,
+                config_json = excluded.config_json,
+                credential_ref = COALESCE(excluded.credential_ref, accounts.credential_ref),
+                enabled = excluded.enabled
+             WHERE accounts.owner_user_id = excluded.owner_user_id",
+            params![
+                id,
+                owner_user_id,
+                name,
+                email,
+                config.protocol.as_str(),
+                config_json,
+                credential_ref,
+                i64::from(enabled),
+                created_at
+            ],
+        )?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn save_account_full(
         &self,
         id: &str,
@@ -1281,11 +1321,39 @@ impl MailDb {
         Ok(())
     }
 
+    pub fn get_folder_account_id(&self, folder_id: &str) -> Result<Option<String>, CoreError> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT account_id FROM folders WHERE id = ?1",
+                params![folder_id],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
     pub fn move_message_to_folder(
         &self,
         message_id: &str,
         folder_id: &str,
     ) -> Result<(), CoreError> {
+        let msg_acc: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT account_id FROM messages WHERE id = ?1",
+                params![message_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(msg_acc) = msg_acc else {
+            return Err(CoreError::NotFound(format!("message {message_id}")));
+        };
+        let folder_acc = self
+            .get_folder_account_id(folder_id)?
+            .ok_or_else(|| CoreError::NotFound(format!("folder {folder_id}")))?;
+        if msg_acc != folder_acc {
+            return Err(CoreError::InvalidInput("不能跨邮箱账号移动邮件".into()));
+        }
         let tx = self.conn.unchecked_transaction()?;
         tx.execute(
             "UPDATE messages SET folder_id = ?1 WHERE id = ?2",
@@ -2296,8 +2364,8 @@ impl MailDb {
              ORDER BY {order_sql}"
         );
         // Stream ordered index scan so page 0 stops early without window-sorting the whole folder.
-        let mut selected = Vec::with_capacity(limit);
-        let mut seen = HashSet::with_capacity(offset + limit);
+        let mut selected = Vec::with_capacity(limit.min(500));
+        let mut seen = HashSet::with_capacity(offset.saturating_add(limit).min(4096));
         let mut distinct_seen = 0usize;
         {
             let mut stmt = self.conn.prepare(&scan_sql)?;
@@ -2650,12 +2718,13 @@ impl MailDb {
         if let Some(envelope_json) = raw.strip_prefix("vault:v1:") {
             let env: crate::vault::VaultEnvelope = serde_json::from_str(envelope_json)
                 .map_err(|e| CoreError::Crypto(format!("invalid setting envelope: {e}")))?;
-            let plain = crate::vault::decrypt_secret(master_key, &env)?;
-            let text = String::from_utf8(plain)
+            let aad = format!("setting:{key}");
+            let plain = crate::vault::decrypt_secret_with_aad(master_key, &env, aad.as_bytes())?;
+            let text = String::from_utf8(plain.to_vec())
                 .map_err(|e| CoreError::Crypto(format!("invalid setting utf8: {e}")))?;
             Ok(Some(text))
         } else {
-            // Backward-compatible read for pre-M7 plaintext JSON rows.
+            // Backward-compatible read for pre-M7 plaintext JSON rows (upgraded by migrate_vault_v1_to_v2).
             Ok(Some(raw))
         }
     }
@@ -2666,10 +2735,94 @@ impl MailDb {
         plaintext: &str,
         master_key: &crate::vault::MasterKey,
     ) -> Result<(), CoreError> {
-        let env = crate::vault::encrypt_secret(master_key, plaintext.as_bytes())?;
+        let aad = format!("setting:{key}");
+        let env = crate::vault::encrypt_secret_with_aad(
+            master_key,
+            plaintext.as_bytes(),
+            aad.as_bytes(),
+        )?;
         let json =
             serde_json::to_string(&env).map_err(|e| CoreError::InvalidInput(e.to_string()))?;
         self.set_setting(key, &format!("vault:v1:{json}"))
+    }
+
+    /// Re-encrypts legacy plaintext / version-1 vault blobs into version-2 AAD-bound envelopes.
+    pub fn migrate_vault_v1_to_v2(
+        &mut self,
+        master_key: &crate::vault::MasterKey,
+    ) -> Result<usize, CoreError> {
+        let mut upgraded = 0usize;
+        for key in ["tracker_config", "ai_settings"] {
+            let Some(raw) = self.get_setting(key)? else {
+                continue;
+            };
+            let needs_upgrade = match raw.strip_prefix("vault:v1:") {
+                Some(env_json) => serde_json::from_str::<crate::vault::VaultEnvelope>(env_json)
+                    .is_ok_and(|env| env.version < 2),
+                None => true,
+            };
+            if needs_upgrade
+                && let Ok(Some(plain)) = self.get_encrypted_setting(key, master_key)
+                && self.set_encrypted_setting(key, &plain, master_key).is_ok()
+            {
+                upgraded += 1;
+            }
+        }
+        let acc_rows: Vec<(String, String, String)> = {
+            let mut stmt = self.conn.prepare(
+                "SELECT id, owner_user_id, credential_ref FROM accounts WHERE credential_ref IS NOT NULL",
+            )?;
+            let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        for (acc_id, owner_uid, raw_cred) in acc_rows {
+            if let Ok(env) = serde_json::from_str::<crate::vault::VaultEnvelope>(&raw_cred)
+                && env.version < 2
+            {
+                let aad = format!("account:{acc_id}:{owner_uid}");
+                if let Ok(plain) =
+                    crate::vault::decrypt_secret_with_aad(master_key, &env, aad.as_bytes())
+                {
+                    let new_env =
+                        crate::vault::encrypt_secret_with_aad(master_key, &plain, aad.as_bytes())?;
+                    if let Ok(new_json) = serde_json::to_string(&new_env) {
+                        self.conn.execute(
+                            "UPDATE accounts SET credential_ref = ?2 WHERE id = ?1",
+                            params![acc_id, new_json],
+                        )?;
+                        upgraded += 1;
+                    }
+                }
+            }
+        }
+        let sess_rows: Vec<(String, String, String)> = {
+            let mut stmt = self.conn.prepare(
+                "SELECT token_hash, user_id, oauth_token_enc FROM web_sessions WHERE oauth_token_enc IS NOT NULL",
+            )?;
+            let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        for (tok_hash, user_id, raw_tok) in sess_rows {
+            if let Ok(env) = serde_json::from_str::<crate::vault::VaultEnvelope>(&raw_tok)
+                && env.version < 2
+            {
+                let aad = format!("session_oauth:{user_id}");
+                if let Ok(plain) =
+                    crate::vault::decrypt_secret_with_aad(master_key, &env, aad.as_bytes())
+                {
+                    let new_env =
+                        crate::vault::encrypt_secret_with_aad(master_key, &plain, aad.as_bytes())?;
+                    if let Ok(new_json) = serde_json::to_string(&new_env) {
+                        self.conn.execute(
+                            "UPDATE web_sessions SET oauth_token_enc = ?2 WHERE token_hash = ?1",
+                            params![tok_hash, new_json],
+                        )?;
+                        upgraded += 1;
+                    }
+                }
+            }
+        }
+        Ok(upgraded)
     }
 
     pub fn load_tracker_config(&self) -> Result<TrackerConfig, CoreError> {
@@ -2790,6 +2943,15 @@ impl MailDb {
     }
 
     pub fn upsert_track_event(&self, ev: &TrackEvent) -> Result<bool, CoreError> {
+        // Bound per-track event rows so a leaked tracking token cannot grow SQLite unboundedly.
+        let count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM track_events WHERE track_id = ?1",
+            params![ev.track_id],
+            |r| r.get(0),
+        )?;
+        if count >= 1_000 {
+            return Ok(false);
+        }
         let changed = self.conn.execute(
             "INSERT OR IGNORE INTO track_events (id, track_id, kind, occurred_at, ip, location, user_agent, detail, is_privacy_proxy)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
@@ -2828,6 +2990,29 @@ impl MailDb {
             .optional()?)
     }
 
+    pub fn find_track_id_by_message_id_for_owner(
+        &self,
+        owner_user_id: &str,
+        message_id: &str,
+    ) -> Result<Option<String>, CoreError> {
+        let raw = message_id.trim();
+        let bare = raw.trim_matches(['<', '>']);
+        let bracketed = format!("<{bare}>");
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT m.track_id FROM messages m
+                 JOIN accounts a ON a.id = m.account_id
+                 WHERE a.owner_user_id = ?1
+                   AND m.track_id IS NOT NULL
+                   AND (m.message_id = ?2 OR m.message_id = ?3 OR m.message_id = ?4)
+                 LIMIT 1",
+                params![owner_user_id, raw, bare, bracketed],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
     pub fn find_latest_track_id_for_recipient(
         &self,
         email: &str,
@@ -2839,6 +3024,26 @@ impl MailDb {
                  WHERE LOWER(recipient_email) = LOWER(?1)
                  ORDER BY created_at DESC LIMIT 1",
                 params![email.trim()],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    pub fn find_latest_track_id_for_recipient_and_owner(
+        &self,
+        owner_user_id: &str,
+        email: &str,
+    ) -> Result<Option<String>, CoreError> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT tr.track_id FROM track_records tr
+                 JOIN messages m ON m.track_id = tr.track_id
+                 JOIN accounts a ON a.id = m.account_id
+                 WHERE a.owner_user_id = ?1
+                   AND LOWER(tr.recipient_email) = LOWER(?2)
+                 ORDER BY tr.created_at DESC LIMIT 1",
+                params![owner_user_id, email.trim()],
                 |r| r.get(0),
             )
             .optional()?)
@@ -2914,6 +3119,7 @@ impl MailDb {
         display_name: &str,
         email: Option<&str>,
         force_admin: bool,
+        allow_bootstrap_admin: bool,
         now: i64,
     ) -> Result<(UserRecord, bool), CoreError> {
         let email_norm = email
@@ -2965,6 +3171,7 @@ impl MailDb {
                     map_user_record,
                 )
                 .optional()?
+            && (force_admin || legacy.role != UserRole::Admin)
         {
             let next_role = if force_admin {
                 UserRole::Admin
@@ -2995,7 +3202,7 @@ impl MailDb {
         }
 
         let user_count: i64 = tx.query_row("SELECT COUNT(*) FROM users", [], |r| r.get(0))?;
-        let role = if force_admin || user_count == 0 {
+        let role = if force_admin || (allow_bootstrap_admin && user_count == 0) {
             UserRole::Admin
         } else {
             UserRole::Member
@@ -3169,11 +3376,68 @@ impl MailDb {
         )?)
     }
 
-    pub fn delete_user(&self, id: &str) -> Result<bool, CoreError> {
-        let changed = self
-            .conn
-            .execute("DELETE FROM users WHERE id = ?1", params![id])?;
+    pub fn delete_user(&mut self, id: &str) -> Result<bool, CoreError> {
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "DELETE FROM messages_fts WHERE msg_id IN (
+                SELECT m.id FROM messages m JOIN accounts a ON a.id = m.account_id WHERE a.owner_user_id = ?1
+            )",
+            params![id],
+        )?;
+        tx.execute(
+            "DELETE FROM scheduled_sends WHERE account_id IN (SELECT id FROM accounts WHERE owner_user_id = ?1)",
+            params![id],
+        )?;
+        tx.execute(
+            "DELETE FROM track_events WHERE track_id IN (
+                SELECT m.track_id FROM messages m JOIN accounts a ON a.id = m.account_id
+                WHERE a.owner_user_id = ?1 AND m.track_id IS NOT NULL
+            )",
+            params![id],
+        )?;
+        tx.execute("DELETE FROM accounts WHERE owner_user_id = ?1", params![id])?;
+        for table in [
+            "rules",
+            "tags",
+            "contacts",
+            "contact_groups",
+            "signatures",
+            "templates",
+            "saved_searches",
+            "pending_ai_approvals",
+            "ai_audit_logs",
+        ] {
+            tx.execute(
+                &format!("DELETE FROM {table} WHERE owner_user_id = ?1"),
+                params![id],
+            )?;
+        }
+        tx.execute(
+            "DELETE FROM app_settings WHERE key LIKE ?1",
+            params![format!("user:{id}:%")],
+        )?;
+        let changed = tx.execute("DELETE FROM users WHERE id = ?1", params![id])?;
+        tx.commit()?;
         Ok(changed == 1)
+    }
+
+    /// Returns true if the account is unowned (legacy single-user/test mode) or its owner exists and is enabled.
+    pub fn is_account_owner_active(&self, account_id: &str) -> Result<bool, CoreError> {
+        let Some(owner) = self.lookup_account_owner(account_id)? else {
+            return Ok(false);
+        };
+        if owner.is_empty() {
+            return Ok(true);
+        }
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT 1 FROM users WHERE id = ?1 AND disabled = 0 LIMIT 1",
+                params![owner],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()?
+            .is_some())
     }
 
     pub fn create_web_session(&self, session: &WebSession) -> Result<(), CoreError> {
@@ -4306,6 +4570,34 @@ impl MailDb {
             })
         })?;
         rows.collect::<Result<Vec<_>, _>>().map_err(CoreError::from)
+    }
+
+    pub fn create_ai_approval_for_user(
+        &self,
+        owner_user_id: &str,
+        appr: &PendingAiApproval,
+    ) -> Result<(), CoreError> {
+        let payload = serde_json::json!({
+            "account_id": appr.account_id,
+            "draft": appr.draft,
+            "reason": appr.reason,
+        });
+        let draft_json =
+            serde_json::to_string(&payload).map_err(|e| CoreError::InvalidInput(e.to_string()))?;
+        self.conn.execute(
+            "INSERT INTO pending_ai_approvals (id, owner_user_id, client_name, draft_json, status, created_at, resolved_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                appr.id,
+                owner_user_id,
+                appr.client_name,
+                draft_json,
+                appr.status.as_str(),
+                appr.created_at,
+                appr.resolved_at,
+            ],
+        )?;
+        Ok(())
     }
 
     pub fn create_ai_approval(&self, appr: &PendingAiApproval) -> Result<(), CoreError> {
@@ -5797,7 +6089,7 @@ mod tests {
 
     #[test]
     fn users_and_web_sessions_atomic_bootstrap() {
-        let db = MailDb::open_in_memory().unwrap();
+        let mut db = MailDb::open_in_memory().unwrap();
         assert_eq!(db.count_users().unwrap(), 0);
         let admin = UserRecord {
             id: "u-admin".into(),
@@ -5872,6 +6164,23 @@ mod tests {
         db.upsert_account("acc-old", "旧邮箱", "ming@example.com", "imap", true, 10)
             .unwrap();
 
+        // Unverified email cannot take over a legacy admin unless force_admin=true.
+        let (non_admin_collision, mig_collision) = db
+            .upsert_oauth_user(
+                "user:999",
+                999,
+                "spoof",
+                "Spoof",
+                Some("ming@example.com"),
+                false,
+                false,
+                15,
+            )
+            .unwrap();
+        assert!(!mig_collision);
+        assert_ne!(non_admin_collision.id, "u-legacy");
+        assert_eq!(non_admin_collision.role, UserRole::Member);
+
         let (bound, migrated) = db
             .upsert_oauth_user(
                 "user:101",
@@ -5879,6 +6188,7 @@ mod tests {
                 "ming",
                 "周明",
                 Some("ming@example.com"),
+                true,
                 false,
                 20,
             )
@@ -5899,6 +6209,7 @@ mod tests {
                 "周明新",
                 Some("ming@example.com"),
                 false,
+                false,
                 30,
             )
             .unwrap();
@@ -5914,6 +6225,7 @@ mod tests {
                 "ming",
                 "另一位明",
                 Some("other@example.com"),
+                false,
                 false,
                 40,
             )

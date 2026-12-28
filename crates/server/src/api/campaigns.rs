@@ -25,7 +25,10 @@ use crate::worker::{pause_campaign_task, start_campaign_task};
 pub fn router() -> Router<Arc<AppState>> {
     Router::new()
         .route("/api/campaigns", get(list_campaigns).post(create_campaign))
-        .route("/api/campaigns/parse-dataset", post(parse_dataset))
+        .route(
+            "/api/campaigns/parse-dataset",
+            post(parse_dataset).layer(axum::extract::DefaultBodyLimit::max(22 * 1024 * 1024)),
+        )
         .route("/api/campaigns/preview", post(preview_campaign))
         .route("/api/campaigns/{id}", delete(delete_campaign))
         .route("/api/campaigns/{id}/recipients", get(list_recipients))
@@ -71,6 +74,20 @@ async fn create_campaign(
 ) -> Response {
     if req.name.trim().is_empty() {
         return json_error(StatusCode::BAD_REQUEST, "任务名称不能为空");
+    }
+    if req
+        .config
+        .attachment_column
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "Web 端禁止通过 attachment_column 引用服务端本地文件路径",
+        );
+    }
+    if req.rows.len() > rustmail_core::campaign::MAX_DATASET_ROWS {
+        return json_error(StatusCode::BAD_REQUEST, "单次群发收件人数量超过上限");
     }
     let cid = format!("camp-{}", Uuid::new_v4().simple());
     let dataset = TabularDataset {
@@ -210,7 +227,14 @@ async fn parse_dataset(
                     file_info = Some((fname, data.to_vec()));
                 }
             }
-            Some("text") => raw_text = field.text().await.ok(),
+            Some("text") => {
+                if let Ok(t) = field.text().await {
+                    if t.len() > 2 * 1024 * 1024 {
+                        return json_error(StatusCode::BAD_REQUEST, "粘贴文本超过 2 MiB 上限");
+                    }
+                    raw_text = Some(t);
+                }
+            }
             Some("from_crm") => {
                 from_crm = field
                     .text()
@@ -236,8 +260,13 @@ async fn parse_dataset(
                 .map(|(_, e)| e.to_ascii_lowercase())
                 .filter(|e| matches!(e.as_str(), "csv" | "tsv" | "xlsx" | "xls" | "xlsb" | "ods"))
                 .ok_or_else(|| "仅支持 csv/tsv/xlsx/xls/xlsb/ods 格式".to_owned())?;
-            let tmp = std::env::temp_dir().join(format!("rustmail-camp-{}.{ext}", Uuid::new_v4()));
-            std::fs::write(&tmp, &bytes).map_err(|e| e.to_string())?;
+            let tmp = rustmail_core::storage::write_restricted_temp_file(
+                &std::env::temp_dir(),
+                "rustmail-camp",
+                &ext,
+                &bytes,
+            )
+            .map_err(|e| e.to_string())?;
             let parsed = load_tabular_file(&tmp).map_err(|e| e.to_string());
             let _ = std::fs::remove_file(&tmp);
             parsed?

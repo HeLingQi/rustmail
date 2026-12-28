@@ -198,12 +198,10 @@ async fn builtin_assistant_calls_mock_openai_endpoint_and_falls_back_offline() {
         sock.write_all(resp.as_bytes()).await.unwrap();
     });
 
-    let cfg = AiSettings {
-        llm_base_url: format!("http://{addr}/v1"),
-        llm_model: "mock-model".into(),
-        llm_api_key: "sk-mock".into(),
-        ..AiSettings::default()
-    };
+    let mut cfg = AiSettings::default();
+    cfg.llm_base_url = format!("http://{addr}/v1");
+    cfg.llm_model = "mock-model".into();
+    cfg.llm_api_key = "sk-mock".into();
     let remote = run_ai_assist(&cfg, AiAssistKind::Summarize, "报价", "测试正文")
         .await
         .unwrap();

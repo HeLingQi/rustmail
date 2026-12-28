@@ -299,6 +299,7 @@ fn load_csv_or_tsv(path: &Path, delimiter: u8) -> Result<TabularDataset, CoreErr
         .map_err(|e| CoreError::InvalidInput(format!("读取表头失败：{e}")))?;
     let mut headers: Vec<String> = raw_headers
         .iter()
+        .take(MAX_DATASET_COLS)
         .enumerate()
         .map(|(i, h)| {
             let trimmed = if i == 0 {
@@ -320,6 +321,11 @@ fn load_csv_or_tsv(path: &Path, delimiter: u8) -> Result<TabularDataset, CoreErr
 
     let mut rows = Vec::new();
     for rec in rdr.records() {
+        if rows.len() >= MAX_DATASET_ROWS {
+            return Err(CoreError::InvalidInput(format!(
+                "表格数据超过 {MAX_DATASET_ROWS} 行上限"
+            )));
+        }
         let rec = rec.map_err(|e| CoreError::InvalidInput(format!("解析表格行失败：{e}")))?;
         let mut map = BTreeMap::new();
         let mut any_non_empty = false;
@@ -337,7 +343,49 @@ fn load_csv_or_tsv(path: &Path, delimiter: u8) -> Result<TabularDataset, CoreErr
     Ok(TabularDataset { headers, rows })
 }
 
+pub const MAX_DATASET_ROWS: usize = 50_000;
+const MAX_DATASET_COLS: usize = 100;
+const MAX_SPREADSHEET_ZIP_ENTRIES: usize = 512;
+const MAX_SPREADSHEET_UNCOMPRESSED_BYTES: u64 = 64 * 1024 * 1024;
+
+fn preflight_spreadsheet_zip(path: &Path) -> Result<(), CoreError> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if !matches!(ext.as_str(), "xlsx" | "ods" | "xlsb") {
+        return Ok(());
+    }
+    let file = File::open(path)?;
+    let mut archive = zip::ZipArchive::new(file)
+        .map_err(|e| CoreError::InvalidInput(format!("电子表格 ZIP 结构无效：{e}")))?;
+    if archive.len() > MAX_SPREADSHEET_ZIP_ENTRIES {
+        return Err(CoreError::InvalidInput("电子表格内部文件数量超限".into()));
+    }
+    let mut total = 0u64;
+    for i in 0..archive.len() {
+        let mut entry = archive
+            .by_index(i)
+            .map_err(|e| CoreError::InvalidInput(format!("读取电子表格条目失败：{e}")))?;
+        let remaining = MAX_SPREADSHEET_UNCOMPRESSED_BYTES.saturating_sub(total);
+        use std::io::Read;
+        let written = std::io::copy(
+            &mut entry.by_ref().take(remaining.saturating_add(1)),
+            &mut std::io::sink(),
+        )?;
+        total = total.saturating_add(written);
+        if total > MAX_SPREADSHEET_UNCOMPRESSED_BYTES {
+            return Err(CoreError::InvalidInput(
+                "电子表格解压后体积超过 64 MiB 安全上限".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn load_spreadsheet(path: &Path) -> Result<TabularDataset, CoreError> {
+    preflight_spreadsheet_zip(path)?;
     let mut workbook = open_workbook_auto(path)
         .map_err(|e| CoreError::InvalidInput(format!("打开电子表格失败：{e}")))?;
     let sheet_names = workbook.sheet_names();
@@ -351,6 +399,7 @@ fn load_spreadsheet(path: &Path) -> Result<TabularDataset, CoreError> {
         };
         let headers: Vec<String> = header_row
             .iter()
+            .take(MAX_DATASET_COLS)
             .enumerate()
             .map(|(i, cell)| {
                 let s = cell_to_string(cell);
@@ -363,6 +412,11 @@ fn load_spreadsheet(path: &Path) -> Result<TabularDataset, CoreError> {
             .collect();
         let mut rows = Vec::new();
         for row in iter {
+            if rows.len() >= MAX_DATASET_ROWS {
+                return Err(CoreError::InvalidInput(format!(
+                    "表格数据超过 {MAX_DATASET_ROWS} 行上限"
+                )));
+            }
             let mut map = BTreeMap::new();
             let mut any_non_empty = false;
             for (i, header) in headers.iter().enumerate() {
@@ -530,6 +584,32 @@ pub fn compile_template(
     vars: &BTreeMap<String, String>,
     seed: u64,
 ) -> (String, Vec<String>) {
+    compile_template_inner(template, vars, seed, false)
+}
+
+/// HTML-escaping variant used for `html_template` so recipient variables cannot inject tags/scripts.
+pub fn compile_template_html(
+    template: &str,
+    vars: &BTreeMap<String, String>,
+    seed: u64,
+) -> (String, Vec<String>) {
+    compile_template_inner(template, vars, seed, true)
+}
+
+fn escape_html_value(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+}
+
+fn compile_template_inner(
+    template: &str,
+    vars: &BTreeMap<String, String>,
+    seed: u64,
+    escape_vars: bool,
+) -> (String, Vec<String>) {
     let mut out = String::with_capacity(template.len());
     let mut missing = Vec::new();
     let mut seen_missing = HashSet::new();
@@ -547,7 +627,11 @@ pub fn compile_template(
                     .map(|(k, fb)| (k.trim(), Some(fb)))
                     .unwrap_or((expr.trim(), None));
                 if let Some(val) = vars.get(raw_key).filter(|v| !v.is_empty()) {
-                    out.push_str(val);
+                    if escape_vars {
+                        out.push_str(&escape_html_value(val));
+                    } else {
+                        out.push_str(val);
+                    }
                 } else if let Some(fb) = fallback {
                     out.push_str(fb);
                 } else {
@@ -613,7 +697,8 @@ pub fn render_recipient_preview(
 
     let seed = deterministic_seed(campaign_id, recipient_idx, email);
     let (subject, mut missing) = compile_template(&config.subject_template, &merged, seed ^ 0x11);
-    let (html_body, missing_html) = compile_template(&config.html_template, &merged, seed ^ 0x22);
+    let (html_body, missing_html) =
+        compile_template_html(&config.html_template, &merged, seed ^ 0x22);
     for m in missing_html {
         if !missing.contains(&m) {
             missing.push(m);

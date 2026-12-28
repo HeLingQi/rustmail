@@ -86,7 +86,7 @@ impl ImapClient {
         if !greeting.line.starts_with("* OK") && !greeting.line.starts_with("* PREAUTH") {
             return Err(ProtoError::Connection(format!(
                 "unexpected IMAP greeting: {}",
-                greeting.line
+                crate::tls::sanitize_banner(&greeting.line)
             )));
         }
         client.refresh_capabilities().await?;
@@ -776,9 +776,8 @@ mod tests {
                 .write_all(b"* 1 FETCH (UID 1 BODY[] {100000000}\r\n")
                 .await;
         });
-        let stream = MailStream::connect_plain("127.0.0.1", addr.port())
-            .await
-            .unwrap();
+        let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let stream = MailStream::Plain(tcp);
         let mut client = ImapClient {
             reader: BufReader::new(stream),
             tag_seq: 0,

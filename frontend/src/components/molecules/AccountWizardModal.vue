@@ -94,6 +94,18 @@ const isOAuthCapable = computed(() => {
   )
 })
 
+const activeGuide = computed(() => {
+  const preset = currentPreset.value
+  if (!preset) return null
+  const byMode = preset.auth_guides?.[config.value.auth_mode]
+  if (byMode && byMode.steps.length) return byMode
+  return {
+    steps: preset.guide_steps,
+    help_url: preset.help_url,
+    help_label: `前往 ${preset.label} 获取授权码 / 设置`,
+  }
+})
+
 const emailValid = computed(() => {
   const v = email.value.trim()
   const at = v.lastIndexOf('@')
@@ -377,7 +389,7 @@ async function startOAuth() {
       client_id: oauthClientId.value.trim(),
       client_secret: oauthClientSecret.value.trim() || undefined,
     })
-    window.open(res.authorize_url, '_blank', 'width=560,height=680')
+    window.open(res.authorize_url, '_blank', 'noopener,noreferrer,width=560,height=680')
     toast.info('已在新窗口打开 OAuth2 授权页面，完成授权后将自动回传')
   } catch (e) {
     toast.error((e as Error).message)
@@ -639,46 +651,8 @@ async function testAndSave() {
         </div>
       </div>
 
-      <!-- Step-by-step auth code guide -->
-      <div
-        v-if="currentPreset"
-        class="p-3.5 rounded-inner bg-accent-soft/80 text-xs text-ink-primary space-y-2"
-      >
-        <div class="flex flex-wrap items-center justify-between gap-2">
-          <span class="font-semibold">{{ currentPreset.label }} 配置引导：</span>
-          <a
-            v-if="currentPreset.help_url"
-            :href="currentPreset.help_url"
-            target="_blank"
-            rel="noopener noreferrer"
-            class="inline-flex items-center gap-1 text-accent font-medium hover:underline"
-          >
-            前往 {{ currentPreset.label }} 获取授权码 / 设置
-            <ExternalLink :size="12" />
-          </a>
-        </div>
-        <ol class="list-decimal list-inside text-ink-secondary space-y-1 leading-relaxed">
-          <li v-for="(s, idx) in currentPreset.guide_steps" :key="idx">{{ s }}</li>
-        </ol>
-      </div>
-
-      <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
-        <label class="block text-xs text-ink-secondary space-y-1">
-          <span>邮箱地址</span>
-          <AppInput v-model="email" type="email" placeholder="name@example.com" />
-        </label>
-        <label class="block text-xs text-ink-secondary space-y-1">
-          <span>账号显示名称</span>
-          <AppInput
-            v-model="accountName"
-            placeholder="例如：工作邮箱"
-            @input="userEditedName = true"
-          />
-        </label>
-      </div>
-
       <!-- Only show auth mode switch for OAuth2-capable providers -->
-      <div v-if="isOAuthCapable" class="flex gap-2 items-center text-xs">
+      <div v-if="isOAuthCapable" class="flex flex-wrap gap-2 items-center text-xs">
         <span class="text-ink-secondary">登录方式：</span>
         <button
           type="button"
@@ -696,6 +670,44 @@ async function testAndSave() {
         >
           应用专用密码
         </button>
+      </div>
+
+      <!-- Step-by-step guide synced with selected login mode -->
+      <div
+        v-if="currentPreset && activeGuide"
+        class="p-3.5 rounded-inner bg-accent-soft/80 text-xs text-ink-primary space-y-2"
+      >
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <span class="font-semibold">{{ currentPreset.label }} 配置引导：</span>
+          <a
+            v-if="activeGuide.help_url"
+            :href="activeGuide.help_url"
+            target="_blank"
+            rel="noopener noreferrer"
+            class="inline-flex items-center gap-1 text-accent font-medium hover:underline"
+          >
+            {{ activeGuide.help_label }}
+            <ExternalLink :size="12" />
+          </a>
+        </div>
+        <ol class="list-decimal list-inside text-ink-secondary space-y-1 leading-relaxed">
+          <li v-for="(s, idx) in activeGuide.steps" :key="idx">{{ s }}</li>
+        </ol>
+      </div>
+
+      <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+        <label class="block text-xs text-ink-secondary space-y-1">
+          <span>邮箱地址</span>
+          <AppInput v-model="email" type="email" placeholder="name@example.com" />
+        </label>
+        <label class="block text-xs text-ink-secondary space-y-1">
+          <span>账号显示名称</span>
+          <AppInput
+            v-model="accountName"
+            placeholder="例如：工作邮箱"
+            @input="userEditedName = true"
+          />
+        </label>
       </div>
 
       <!-- Password / Auth-code input -->

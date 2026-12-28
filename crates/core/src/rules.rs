@@ -182,18 +182,35 @@ fn match_condition(cond: &RuleCondition, msg: &MessageDetail) -> bool {
 }
 
 pub fn apply_rules_to_message(db: &MailDb, message_id: &str) -> Result<RuleMatchReport, CoreError> {
-    let rules = list_rules(db)?;
-    apply_rules_slice_to_message(db, message_id, &rules)
+    let Some(detail) = db.get_message_detail(message_id)? else {
+        return Ok(RuleMatchReport::default());
+    };
+    let owner = db
+        .lookup_account_owner(&detail.summary.account_id)?
+        .unwrap_or_default();
+    let rules = list_rules_for_user(db, &owner)?;
+    apply_rules_slice_to_detail(db, &owner, &detail, &rules)
 }
 
-fn apply_rules_slice_to_message(
+pub fn apply_rules_to_message_for_user(
     db: &MailDb,
+    owner_user_id: &str,
     message_id: &str,
-    rules: &[MailRule],
 ) -> Result<RuleMatchReport, CoreError> {
     let Some(detail) = db.get_message_detail(message_id)? else {
         return Ok(RuleMatchReport::default());
     };
+    let rules = list_rules_for_user(db, owner_user_id)?;
+    apply_rules_slice_to_detail(db, owner_user_id, &detail, &rules)
+}
+
+fn apply_rules_slice_to_detail(
+    db: &MailDb,
+    owner_user_id: &str,
+    detail: &MessageDetail,
+    rules: &[MailRule],
+) -> Result<RuleMatchReport, CoreError> {
+    let message_id = &detail.summary.id;
     let mut is_flagged = detail.summary.is_flagged;
     let mut report = RuleMatchReport {
         evaluated_messages: 1,
@@ -201,13 +218,18 @@ fn apply_rules_slice_to_message(
     };
 
     for rule in rules {
-        if !evaluate_rule(rule, &detail) {
+        if !evaluate_rule(rule, detail) {
             continue;
         }
         report.matched_rules += 1;
         for action in &rule.actions {
             match action {
                 RuleAction::AddTag(tag_id) => {
+                    if !owner_user_id.is_empty()
+                        && !db.tag_belongs_to(tag_id, owner_user_id).unwrap_or(false)
+                    {
+                        continue;
+                    }
                     db.add_tag_to_message(message_id, tag_id)?;
                 }
                 RuleAction::MarkRead => {
@@ -220,6 +242,13 @@ fn apply_rules_slice_to_message(
                     }
                 }
                 RuleAction::MoveToFolder(folder_id) => {
+                    // Reject cross-account folder moves inside the rule engine as defense-in-depth.
+                    let same_account = db
+                        .get_folder_account_id(folder_id)?
+                        .is_some_and(|acc| acc == detail.summary.account_id);
+                    if !same_account {
+                        continue;
+                    }
                     db.move_message_to_folder(message_id, folder_id)?;
                 }
                 RuleAction::MoveToTrash => {
@@ -233,8 +262,11 @@ fn apply_rules_slice_to_message(
 }
 
 pub fn run_rules_on_folder(db: &MailDb, folder_id: &str) -> Result<RuleMatchReport, CoreError> {
-    let rules = list_rules(db)?;
-    run_rules_slice_on_folder(db, folder_id, &rules)
+    let owner = db
+        .get_folder_account_id(folder_id)?
+        .and_then(|aid| db.lookup_account_owner(&aid).ok().flatten())
+        .unwrap_or_default();
+    run_rules_on_folder_for_user(db, &owner, folder_id)
 }
 
 pub fn run_rules_on_folder_for_user(
@@ -243,14 +275,6 @@ pub fn run_rules_on_folder_for_user(
     folder_id: &str,
 ) -> Result<RuleMatchReport, CoreError> {
     let rules = list_rules_for_user(db, owner_user_id)?;
-    run_rules_slice_on_folder(db, folder_id, &rules)
-}
-
-fn run_rules_slice_on_folder(
-    db: &MailDb,
-    folder_id: &str,
-    rules: &[MailRule],
-) -> Result<RuleMatchReport, CoreError> {
     let messages = db.list_messages_in_folder(
         folder_id,
         crate::ipc::MessageFilter::All,
@@ -258,10 +282,12 @@ fn run_rules_slice_on_folder(
     )?;
     let mut total = RuleMatchReport::default();
     for m in messages {
-        let sub = apply_rules_slice_to_message(db, &m.id, rules)?;
-        total.evaluated_messages += sub.evaluated_messages;
-        total.matched_rules += sub.matched_rules;
-        total.executed_actions += sub.executed_actions;
+        if let Some(detail) = db.get_message_detail(&m.id)? {
+            let sub = apply_rules_slice_to_detail(db, owner_user_id, &detail, &rules)?;
+            total.evaluated_messages += sub.evaluated_messages;
+            total.matched_rules += sub.matched_rules;
+            total.executed_actions += sub.executed_actions;
+        }
     }
     Ok(total)
 }

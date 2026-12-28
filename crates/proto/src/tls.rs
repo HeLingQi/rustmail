@@ -1,5 +1,7 @@
 use std::io;
+use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Once};
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -40,6 +42,130 @@ pub fn validate_xoauth2_field(label: &str, value: &str) -> Result<(), ProtoError
 }
 
 static RING_INIT: Once = Once::new();
+static ALLOW_PRIVATE_HOSTS: AtomicBool = AtomicBool::new(false);
+
+pub fn set_allow_private_hosts(allow: bool) {
+    ALLOW_PRIVATE_HOSTS.store(allow, Ordering::Relaxed);
+}
+
+pub fn allow_private_hosts() -> bool {
+    ALLOW_PRIVATE_HOSTS.load(Ordering::Relaxed)
+}
+
+pub fn is_forbidden_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let oct = v4.octets();
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_broadcast()
+                || v4.is_documentation()
+                || v4.is_unspecified()
+                || v4.is_multicast()
+                || oct[0] == 0
+                // RFC 6598 CGNAT 100.64.0.0/10
+                || (oct[0] == 100 && (64..=127).contains(&oct[1]))
+        }
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_forbidden_ip(IpAddr::V4(mapped));
+            }
+            let seg = v6.segments();
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                // fc00::/7 unique local
+                || (seg[0] & 0xfe00) == 0xfc00
+                // fe80::/10 link-local
+                || (seg[0] & 0xffc0) == 0xfe80
+        }
+    }
+}
+
+pub async fn resolve_and_validate_addrs(
+    host: &str,
+    port: u16,
+) -> Result<Vec<SocketAddr>, ProtoError> {
+    let clean = host.trim();
+    if clean.is_empty() || clean.bytes().any(|b| matches!(b, b'\r' | b'\n' | b'\0')) {
+        return Err(ProtoError::Connection("invalid host".into()));
+    }
+    let addrs: Vec<SocketAddr> = timeout(CONNECT_TIMEOUT, tokio::net::lookup_host((clean, port)))
+        .await
+        .map_err(|_| ProtoError::Connection(format!("dns timeout: {clean}")))?
+        .map_err(|e| ProtoError::Connection(format!("dns resolve {clean}: {e}")))?
+        .collect();
+    if addrs.is_empty() {
+        return Err(ProtoError::Connection(format!(
+            "dns returned no address for {clean}"
+        )));
+    }
+    if !allow_private_hosts() {
+        for addr in &addrs {
+            if is_forbidden_ip(addr.ip()) {
+                return Err(ProtoError::Connection(
+                    "禁止连接到内网、环回或元数据地址".into(),
+                ));
+            }
+        }
+    }
+    Ok(addrs)
+}
+
+pub async fn validate_outbound_http_url(
+    url: &str,
+    allow_private: bool,
+) -> Result<(String, Vec<SocketAddr>), ProtoError> {
+    let trimmed = url.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>'))
+    {
+        return Err(ProtoError::Protocol("URL 包含非法字符".into()));
+    }
+    let parsed = reqwest::Url::parse(trimmed)
+        .map_err(|e| ProtoError::Protocol(format!("URL 格式无效：{e}")))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(ProtoError::Protocol("仅允许 http/https URL".into()));
+    }
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| ProtoError::Protocol("URL 缺少主机名".into()))?
+        .trim_matches(['[', ']'])
+        .to_owned();
+    let port = parsed.port_or_known_default().unwrap_or(80);
+    if !allow_private {
+        if let Ok(ip) = host.parse::<IpAddr>() {
+            if is_forbidden_ip(ip) {
+                return Err(ProtoError::Protocol(
+                    "禁止访问内网、环回或元数据地址".into(),
+                ));
+            }
+            return Ok((host, vec![SocketAddr::new(ip, port)]));
+        }
+        let addrs: Vec<SocketAddr> = timeout(
+            CONNECT_TIMEOUT,
+            tokio::net::lookup_host((host.as_str(), port)),
+        )
+        .await
+        .map_err(|_| ProtoError::Connection("dns timeout".into()))?
+        .map_err(|e| ProtoError::Connection(format!("dns resolve failed: {e}")))?
+        .collect();
+        if addrs.is_empty() || addrs.iter().any(|a| is_forbidden_ip(a.ip())) {
+            return Err(ProtoError::Protocol(
+                "禁止访问内网、环回或元数据地址".into(),
+            ));
+        }
+        return Ok((host, addrs));
+    }
+    Ok((host, Vec::new()))
+}
+
+pub fn sanitize_banner(raw: &str) -> String {
+    raw.chars().filter(|c| !c.is_control()).take(120).collect()
+}
 
 #[allow(deprecated)]
 pub fn ensure_rustls_ring_provider() {
@@ -69,13 +195,21 @@ pub enum MailStream {
 
 impl MailStream {
     pub async fn connect_plain(host: &str, port: u16) -> Result<Self, ProtoError> {
-        let addr = format!("{host}:{port}");
-        let tcp = timeout(CONNECT_TIMEOUT, TcpStream::connect(&addr))
-            .await
-            .map_err(|_| ProtoError::Connection(format!("connect timeout: {addr}")))?
-            .map_err(|e| ProtoError::Connection(format!("connect {addr}: {e}")))?;
-        let _ = tcp.set_nodelay(true);
-        Ok(Self::Plain(tcp))
+        let addrs = resolve_and_validate_addrs(host, port).await?;
+        let mut last_err = None;
+        for addr in addrs {
+            match timeout(CONNECT_TIMEOUT, TcpStream::connect(addr)).await {
+                Ok(Ok(tcp)) => {
+                    let _ = tcp.set_nodelay(true);
+                    return Ok(Self::Plain(tcp));
+                }
+                Ok(Err(e)) => last_err = Some(format!("connect {addr}: {e}")),
+                Err(_) => last_err = Some(format!("connect timeout: {addr}")),
+            }
+        }
+        Err(ProtoError::Connection(last_err.unwrap_or_else(|| {
+            format!("connect failed: {host}:{port}")
+        })))
     }
 
     pub async fn connect_implicit_tls(host: &str, port: u16) -> Result<Self, ProtoError> {

@@ -15,6 +15,7 @@ use tokio::net::TcpListener;
 
 #[tokio::test]
 async fn full_tracking_closed_loop_rewrite_register_pull_reply_and_dsn_bounce() {
+    rustmail_proto::tls::set_allow_private_hosts(true);
     // 1. Mock SMTP server capturing transmitted raw MIME.
     let smtp_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let smtp_addr = smtp_listener.local_addr().unwrap();
@@ -158,13 +159,11 @@ async fn full_tracking_closed_loop_rewrite_register_pull_reply_and_dsn_bounce() 
         oauth_provider: None,
         oauth_client_id: None,
     };
-    let cred = encrypt_account_secret(
-        &key,
-        &AccountSecret {
-            password: Some("pw".into()),
-            ..AccountSecret::default()
-        },
-    )
+    let cred = encrypt_account_secret(&key, &{
+        let mut __sec = AccountSecret::default();
+        __sec.password = Some("pw".into());
+        __sec
+    })
     .unwrap();
     db.save_account_full(
         "acc-t",

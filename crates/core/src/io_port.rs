@@ -102,6 +102,7 @@ pub fn export_folder_to_mbox(
     folder_id: &str,
     dest: &Path,
 ) -> Result<usize, CoreError> {
+    let expected_account_id = db.get_folder_account_id(folder_id)?;
     let summaries = db.list_messages_in_folder(
         folder_id,
         crate::ipc::MessageFilter::All,
@@ -115,6 +116,11 @@ pub fn export_folder_to_mbox(
     use std::io::Write;
     let mut count = 0usize;
     for sum in summaries {
+        if let Some(ref acc_id) = expected_account_id
+            && &sum.account_id != acc_id
+        {
+            continue;
+        }
         let Some(detail) = db.get_message_detail(&sum.id)? else {
             continue;
         };
@@ -287,8 +293,14 @@ pub fn import_contacts_csv_for_user(
 }
 
 fn sanitize_csv_cell(s: &str) -> std::borrow::Cow<'_, str> {
-    let first = s.trim_start_matches(' ').chars().next();
-    if matches!(first, Some('=' | '+' | '-' | '@' | '\t' | '\r')) {
+    let raw_first = s.chars().next();
+    let trimmed_first = s.trim_start().chars().next();
+    if matches!(raw_first, Some('\t' | '\r' | '\n'))
+        || matches!(
+            trimmed_first,
+            Some('=' | '+' | '-' | '@' | '|' | '\t' | '\r' | '\n')
+        )
+    {
         std::borrow::Cow::Owned(format!("'{s}"))
     } else {
         std::borrow::Cow::Borrowed(s)

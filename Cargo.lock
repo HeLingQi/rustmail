@@ -1936,6 +1936,7 @@ dependencies = [
  "tracing",
  "uuid",
  "webpki-roots",
+ "zeroize",
 ]
 
 [[package]]

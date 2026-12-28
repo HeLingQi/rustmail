@@ -145,6 +145,9 @@ impl TokenSigner {
         track_id: &str,
         target_url: &str,
     ) -> Result<String, TrackingError> {
+        if self.secret.is_empty() {
+            return Err(TrackingError::BadSignature);
+        }
         validate_redirect_url(target_url)?;
         let bytes = serde_json::to_vec(&ClickPayload {
             tid: track_id.to_owned(),
@@ -176,6 +179,9 @@ impl TokenSigner {
     }
 
     fn verify_payload(&self, domain: &[u8], token: &str) -> Result<Vec<u8>, TrackingError> {
+        if self.secret.is_empty() {
+            return Err(TrackingError::BadSignature);
+        }
         let (encoded_payload, encoded_sig) =
             token.split_once('.').ok_or(TrackingError::InvalidFormat)?;
         let payload = URL_SAFE_NO_PAD

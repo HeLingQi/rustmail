@@ -51,8 +51,14 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/api/folders/{id}/export-mbox", get(export_mbox))
         .route("/api/messages", get(list_messages))
         .route("/api/messages/batch", post(batch_messages))
-        .route("/api/messages/send", post(send_message))
-        .route("/api/messages/draft", post(save_draft))
+        .route(
+            "/api/messages/send",
+            post(send_message).layer(axum::extract::DefaultBodyLimit::max(40 * 1024 * 1024)),
+        )
+        .route(
+            "/api/messages/draft",
+            post(save_draft).layer(axum::extract::DefaultBodyLimit::max(40 * 1024 * 1024)),
+        )
         .route(
             "/api/messages/{id}",
             get(get_message).delete(delete_message),
@@ -68,7 +74,9 @@ pub fn router() -> Router<Arc<AppState>> {
         )
         .route(
             "/api/scheduled-sends",
-            get(list_scheduled).post(create_scheduled),
+            get(list_scheduled)
+                .post(create_scheduled)
+                .layer(axum::extract::DefaultBodyLimit::max(40 * 1024 * 1024)),
         )
         .route("/api/scheduled-sends/{id}", delete(cancel_scheduled))
         .route("/api/attachments", get(list_attachments))
@@ -88,8 +96,14 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/api/signatures/{id}/default", post(set_default_signature))
         .route("/api/templates", get(list_templates).post(upsert_template))
         .route("/api/templates/{id}", delete(delete_template))
-        .route("/api/io/import-eml", post(import_eml))
-        .route("/api/io/import-mbox", post(import_mbox))
+        .route(
+            "/api/io/import-eml",
+            post(import_eml).layer(axum::extract::DefaultBodyLimit::max(55 * 1024 * 1024)),
+        )
+        .route(
+            "/api/io/import-mbox",
+            post(import_mbox).layer(axum::extract::DefaultBodyLimit::max(128 * 1024 * 1024)),
+        )
 }
 
 async fn list_folders(
@@ -170,7 +184,7 @@ async fn create_folder(
                 {
                     let _ = rt.block_on(create_remote_folder(
                         &db,
-                        &st_r.master_key,
+                        &st_r.master_key(),
                         &account_id,
                         &fid_r,
                         &name,
@@ -252,7 +266,8 @@ async fn empty_trash(
                     .build()
                     && let Ok(db) = state.open_db()
                 {
-                    let _ = rt.block_on(expunge_remote_trash(&db, &state.master_key, &account_id));
+                    let _ =
+                        rt.block_on(expunge_remote_trash(&db, &state.master_key(), &account_id));
                 }
             });
             (StatusCode::OK, Json(json!({ "removed": removed }))).into_response()
@@ -292,9 +307,9 @@ async fn list_messages(
         _ => MessageSort::DateDesc,
     };
     let threaded = q.threaded.unwrap_or(false);
-    let page = q.page.unwrap_or(1).max(1);
+    let page = q.page.unwrap_or(1).clamp(1, 10_000);
     let page_size = q.page_size.unwrap_or(50).clamp(1, 200);
-    let offset = (page - 1) * page_size;
+    let offset = (page - 1).saturating_mul(page_size);
     let uid = auth.user.id;
 
     let res = tokio::task::spawn_blocking(move || {
@@ -547,7 +562,7 @@ async fn set_message_read(
                 {
                     let _ = rt.block_on(sync_flag_to_remote(
                         &db,
-                        &state.master_key,
+                        &state.master_key(),
                         &id,
                         Some(req.is_read),
                         None,
@@ -588,7 +603,7 @@ async fn toggle_message_flag(
                 {
                     let _ = rt.block_on(sync_flag_to_remote(
                         &db,
-                        &state.master_key,
+                        &state.master_key(),
                         &id,
                         None,
                         Some(flagged),
@@ -645,7 +660,7 @@ async fn move_message(
                     {
                         let _ = rt.block_on(sync_move_to_remote(
                             &db,
-                            &state.master_key,
+                            &state.master_key(),
                             &acc_id,
                             &from_remote,
                             remote_uid,
@@ -688,7 +703,7 @@ async fn delete_message(
                 {
                     let _ = rt.block_on(sync_flag_to_remote(
                         &db,
-                        &state.master_key,
+                        &state.master_key(),
                         &id,
                         None,
                         None,
@@ -906,7 +921,7 @@ async fn send_message(
         &mut db,
         &blobs,
         &req.account_id,
-        &state.master_key,
+        &state.master_key(),
         &draft,
         req.enable_tracking,
     )
@@ -1498,8 +1513,13 @@ async fn import_eml(
             .find_folder_by_role(&acc_id, FolderRole::Inbox)
             .map_err(|e| e.to_string())?
             .ok_or_else(|| "找不到收件箱".to_owned())?;
-        let tmp = std::env::temp_dir().join(format!("rustmail-import-{}.eml", Uuid::new_v4()));
-        std::fs::write(&tmp, &bytes).map_err(|e| e.to_string())?;
+        let tmp = rustmail_core::storage::write_restricted_temp_file(
+            &std::env::temp_dir(),
+            "rustmail-import",
+            "eml",
+            &bytes,
+        )
+        .map_err(|e| e.to_string())?;
         let res =
             import_eml_file(&mut db, &blobs, &acc_id, &folder_id, &tmp).map_err(|e| e.to_string());
         let _ = std::fs::remove_file(&tmp);
@@ -1546,8 +1566,13 @@ async fn import_mbox(
             .find_folder_by_role(&acc_id, FolderRole::Inbox)
             .map_err(|e| e.to_string())?
             .ok_or_else(|| "找不到收件箱".to_owned())?;
-        let tmp = std::env::temp_dir().join(format!("rustmail-import-{}.mbox", Uuid::new_v4()));
-        std::fs::write(&tmp, &bytes).map_err(|e| e.to_string())?;
+        let tmp = rustmail_core::storage::write_restricted_temp_file(
+            &std::env::temp_dir(),
+            "rustmail-import",
+            "mbox",
+            &bytes,
+        )
+        .map_err(|e| e.to_string())?;
         let res =
             import_mbox_file(&mut db, &blobs, &acc_id, &folder_id, &tmp).map_err(|e| e.to_string());
         let _ = std::fs::remove_file(&tmp);
@@ -1574,11 +1599,18 @@ async fn export_eml(
             return Err("邮件不存在".into());
         }
         let blobs = BlobStore::new(&state.paths.blobs_dir).map_err(|e| e.to_string())?;
-        let tmp = std::env::temp_dir().join(format!("rustmail-export-{}.eml", Uuid::new_v4()));
-        export_message_to_eml(&db, &blobs, &id, &tmp).map_err(|e| e.to_string())?;
-        let data = std::fs::read(&tmp).map_err(|e| e.to_string())?;
+        let tmp = rustmail_core::storage::write_restricted_temp_file(
+            &std::env::temp_dir(),
+            "rustmail-export",
+            "eml",
+            &[],
+        )
+        .map_err(|e| e.to_string())?;
+        let res = export_message_to_eml(&db, &blobs, &id, &tmp)
+            .map_err(|e| e.to_string())
+            .and_then(|_| std::fs::read(&tmp).map_err(|e| e.to_string()));
         let _ = std::fs::remove_file(&tmp);
-        Ok::<_, String>(data)
+        res
     })
     .await;
     match res {
@@ -1612,11 +1644,18 @@ async fn export_mbox(
             return Err("文件夹不存在".into());
         }
         let blobs = BlobStore::new(&state.paths.blobs_dir).map_err(|e| e.to_string())?;
-        let tmp = std::env::temp_dir().join(format!("rustmail-export-{}.mbox", Uuid::new_v4()));
-        export_folder_to_mbox(&db, &blobs, &folder_id, &tmp).map_err(|e| e.to_string())?;
-        let data = std::fs::read(&tmp).map_err(|e| e.to_string())?;
+        let tmp = rustmail_core::storage::write_restricted_temp_file(
+            &std::env::temp_dir(),
+            "rustmail-export",
+            "mbox",
+            &[],
+        )
+        .map_err(|e| e.to_string())?;
+        let res = export_folder_to_mbox(&db, &blobs, &folder_id, &tmp)
+            .map_err(|e| e.to_string())
+            .and_then(|_| std::fs::read(&tmp).map_err(|e| e.to_string()));
         let _ = std::fs::remove_file(&tmp);
-        Ok::<_, String>(data)
+        res
     })
     .await;
     match res {

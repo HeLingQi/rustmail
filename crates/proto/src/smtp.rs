@@ -44,7 +44,8 @@ impl SmtpClient {
         let (code, text) = client.read_reply().await?;
         if code != 220 {
             return Err(ProtoError::Connection(format!(
-                "unexpected SMTP greeting {code}: {text}"
+                "unexpected SMTP greeting {code}: {}",
+                crate::tls::sanitize_banner(&text)
             )));
         }
 

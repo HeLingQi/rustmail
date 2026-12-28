@@ -125,6 +125,7 @@ async fn main() {
         }
     };
 
+    rustmail_proto::tls::set_allow_private_hosts(config.server.allow_private_mail_hosts);
     let mut paths = match AppPaths::from_data_dir(&config.storage.data_dir) {
         Ok(p) => p,
         Err(e) => {
@@ -155,6 +156,13 @@ async fn main() {
             info!("已注入演示数据（--demo）");
         }
         let _ = db.set_auto_sync_interval_mins(config.sync.auto_sync_interval_mins);
+        match db.migrate_vault_v1_to_v2(&master_key) {
+            Ok(upgraded) if upgraded > 0 => {
+                info!("已将 {upgraded} 条存量密文升级为 AAD 绑定 v2 格式");
+            }
+            Ok(_) => {}
+            Err(e) => warn!("存量密文升级为 AAD v2 失败：{e}"),
+        }
 
         let mut trk = db
             .load_tracker_config_secure(Some(&master_key))
@@ -185,13 +193,15 @@ async fn main() {
     let (events_tx, _) = broadcast::channel(256);
     let cookie_secure = config.resolve_cookie_secure();
     let sync_interval_secs = (config.sync.auto_sync_interval_mins as u64) * 60;
+    let tracking_enabled = config.tracking.enabled;
     let bind_addr = config.server.bind_addr.clone();
     let tls_cfg = config.server.tls.clone();
 
     let state = Arc::new(AppState {
         config,
         paths,
-        master_key,
+        master_key: std::sync::RwLock::new(master_key),
+        restore_lock: Mutex::new(()),
         cookie_secure,
         connect_client,
         connect_flows: Mutex::new(HashMap::new()),
@@ -202,6 +212,7 @@ async fn main() {
         oauth_flows: Mutex::new(HashMap::new()),
         oauth_results: Mutex::new(HashMap::new()),
         sync_interval_secs: AtomicU64::new(sync_interval_secs),
+        tracking_enabled: AtomicBool::new(tracking_enabled),
         tracking_secret: Mutex::new(tracking_secret),
         demo_mode: cli.demo,
     });

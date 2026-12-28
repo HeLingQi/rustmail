@@ -9,13 +9,33 @@ pub struct RewriteResult {
 
 const UNSUBSCRIBE_KEYWORDS: &[&str] = &["unsubscribe", "opt-out", "optout", "退订", "取消订阅"];
 
+pub fn is_safe_tracking_base_url(base: &str) -> bool {
+    let trimmed = base.trim().trim_end_matches('/');
+    if trimmed.is_empty()
+        || trimmed.chars().any(|c| {
+            c.is_control() || c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | '?' | '#')
+        })
+    {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    lower.starts_with("http://") || lower.starts_with("https://")
+}
+
 pub fn rewrite_html_for_tracking(
     html: &str,
     base_url: &str,
     track_id: &str,
     signer: &TokenSigner,
 ) -> RewriteResult {
-    let base = base_url.trim_end_matches('/');
+    let base = base_url.trim().trim_end_matches('/');
+    if !is_safe_tracking_base_url(base) {
+        return RewriteResult {
+            html: html.to_owned(),
+            rewritten_links: 0,
+            pixel_injected: false,
+        };
+    }
     let mut out = String::with_capacity(html.len() + 256);
     let mut rewritten_links = 0usize;
     let mut pos = 0usize;

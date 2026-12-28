@@ -9,7 +9,10 @@ use rustmail_core::model::{
     AccountAuthMode, AccountConfig, AccountProtocol, AccountSecret, AttachmentMeta, ComposeDraft,
     FolderRole,
 };
-use rustmail_core::vault::{MasterKey, VaultEnvelope, decrypt_secret, encrypt_secret};
+use rustmail_core::vault::{
+    MasterKey, VaultEnvelope, decrypt_secret, decrypt_secret_with_aad, encrypt_secret,
+    encrypt_secret_with_aad,
+};
 use uuid::Uuid;
 
 use crate::ProtoError;
@@ -35,6 +38,38 @@ pub fn decrypt_account_secret(
     let env: VaultEnvelope = serde_json::from_str(cred_ref)
         .map_err(|e| ProtoError::Auth(format!("invalid vault envelope: {e}")))?;
     let plain = decrypt_secret(key, &env).map_err(|e| ProtoError::Auth(e.to_string()))?;
+    serde_json::from_slice(&plain)
+        .map_err(|e| ProtoError::Auth(format!("invalid secret json: {e}")))
+}
+
+pub fn encrypt_account_secret_for(
+    key: &MasterKey,
+    secret: &AccountSecret,
+    account_id: &str,
+    owner_user_id: &str,
+) -> Result<String, ProtoError> {
+    let json = zeroize::Zeroizing::new(
+        serde_json::to_vec(secret)
+            .map_err(|e| ProtoError::Protocol(format!("serialize secret: {e}")))?,
+    );
+    let aad = format!("account:{account_id}:{owner_user_id}");
+    let env = encrypt_secret_with_aad(key, &json, aad.as_bytes())
+        .map_err(|e| ProtoError::Auth(e.to_string()))?;
+    serde_json::to_string(&env)
+        .map_err(|e| ProtoError::Protocol(format!("serialize vault envelope: {e}")))
+}
+
+pub fn decrypt_account_secret_for(
+    key: &MasterKey,
+    cred_ref: &str,
+    account_id: &str,
+    owner_user_id: &str,
+) -> Result<AccountSecret, ProtoError> {
+    let env: VaultEnvelope = serde_json::from_str(cred_ref)
+        .map_err(|e| ProtoError::Auth(format!("invalid vault envelope: {e}")))?;
+    let aad = format!("account:{account_id}:{owner_user_id}");
+    let plain = decrypt_secret_with_aad(key, &env, aad.as_bytes())
+        .map_err(|e| ProtoError::Auth(e.to_string()))?;
     serde_json::from_slice(&plain)
         .map_err(|e| ProtoError::Auth(format!("invalid secret json: {e}")))
 }
@@ -102,6 +137,8 @@ pub async fn test_account_connection(
 pub async fn refresh_oauth_secret_if_needed(
     config: &AccountConfig,
     key: &MasterKey,
+    account_id: &str,
+    owner_user_id: &str,
     mut secret: AccountSecret,
     token_url_override: Option<&str>,
 ) -> Result<(AccountSecret, Option<String>), ProtoError> {
@@ -151,7 +188,7 @@ pub async fn refresh_oauth_secret_if_needed(
         secret.oauth_refresh_token = Some(new_ref);
     }
     secret.oauth_expires_at = Some(Utc::now().timestamp() + tok.expires_in.unwrap_or(3600));
-    let encrypted = encrypt_account_secret(key, &secret)?;
+    let encrypted = encrypt_account_secret_for(key, &secret, account_id, owner_user_id)?;
     Ok((secret, Some(encrypted)))
 }
 
@@ -163,8 +200,14 @@ pub async fn ensure_valid_account_secret(
     secret: AccountSecret,
     token_url_override: Option<&str>,
 ) -> Result<AccountSecret, ProtoError> {
+    let owner = db
+        .lookup_account_owner(account_id)
+        .ok()
+        .flatten()
+        .unwrap_or_default();
     let (updated, encrypted) =
-        refresh_oauth_secret_if_needed(config, key, secret, token_url_override).await?;
+        refresh_oauth_secret_if_needed(config, key, account_id, &owner, secret, token_url_override)
+            .await?;
     if let Some(enc) = encrypted {
         db.update_account_credential_ref(account_id, &enc)
             .map_err(|e| ProtoError::Protocol(e.to_string()))?;
@@ -202,7 +245,7 @@ pub async fn idle_once_for_account(
     max_wait: Duration,
     stop: &AtomicBool,
 ) -> Result<Option<IdleEvent>, ProtoError> {
-    let (config, cred_ref) = {
+    let (config, cred_ref, owner_uid) = {
         let db = MailDb::open(db_path).map_err(|e| ProtoError::Protocol(e.to_string()))?;
         let Some((_, config, Some(cred_ref))) = db
             .get_account_full(account_id)
@@ -210,14 +253,20 @@ pub async fn idle_once_for_account(
         else {
             return Ok(None);
         };
-        (config, cred_ref)
+        let owner_uid = db
+            .lookup_account_owner(account_id)
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        (config, cred_ref, owner_uid)
     };
     if config.protocol != AccountProtocol::Imap {
         return Ok(None);
     }
-    let raw_secret = decrypt_account_secret(key, &cred_ref)?;
+    let raw_secret = decrypt_account_secret_for(key, &cred_ref, account_id, &owner_uid)?;
     let (secret, updated_cred) =
-        refresh_oauth_secret_if_needed(&config, key, raw_secret, None).await?;
+        refresh_oauth_secret_if_needed(&config, key, account_id, &owner_uid, raw_secret, None)
+            .await?;
     if let Some(enc) = updated_cred {
         let db = MailDb::open(db_path).map_err(|e| ProtoError::Protocol(e.to_string()))?;
         db.update_account_credential_ref(account_id, &enc)
@@ -252,8 +301,13 @@ pub async fn sync_account_to_db(
         .get_account_full(account_id)
         .map_err(|e| ProtoError::Protocol(e.to_string()))?
         .ok_or_else(|| ProtoError::Protocol(format!("account not found: {account_id}")))?;
+    let owner_uid = db
+        .lookup_account_owner(account_id)
+        .ok()
+        .flatten()
+        .unwrap_or_default();
     let raw_secret = match cred_ref.as_deref() {
-        Some(raw) => decrypt_account_secret(key, raw)?,
+        Some(raw) => decrypt_account_secret_for(key, raw, account_id, &owner_uid)?,
         None => {
             return Err(ProtoError::Auth(
                 "account missing stored credentials".into(),
@@ -446,8 +500,13 @@ pub async fn send_draft_for_account(
         .get_account_full(account_id)
         .map_err(|e| ProtoError::Protocol(e.to_string()))?
         .ok_or_else(|| ProtoError::Protocol(format!("account not found: {account_id}")))?;
+    let owner_uid = db
+        .lookup_account_owner(account_id)
+        .ok()
+        .flatten()
+        .unwrap_or_default();
     let raw_secret = match cred_ref.as_deref() {
-        Some(raw) => decrypt_account_secret(key, raw)?,
+        Some(raw) => decrypt_account_secret_for(key, raw, account_id, &owner_uid)?,
         None => {
             return Err(ProtoError::Auth(
                 "account missing stored credentials".into(),
@@ -455,7 +514,8 @@ pub async fn send_draft_for_account(
         }
     };
     let (secret, updated_cred) =
-        refresh_oauth_secret_if_needed(&config, key, raw_secret, None).await?;
+        refresh_oauth_secret_if_needed(&config, key, account_id, &owner_uid, raw_secret, None)
+            .await?;
     if let Some(enc) = updated_cred {
         db.update_account_credential_ref(account_id, &enc)
             .map_err(|e| ProtoError::Protocol(e.to_string()))?;
@@ -660,7 +720,12 @@ pub async fn sync_flag_to_remote(
     if config.protocol != AccountProtocol::Imap {
         return Ok(());
     }
-    let raw_secret = decrypt_account_secret(key, &cred_ref)?;
+    let owner_uid = db
+        .lookup_account_owner(&account_id)
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    let raw_secret = decrypt_account_secret_for(key, &cred_ref, &account_id, &owner_uid)?;
     let secret =
         ensure_valid_account_secret(db, &account_id, &config, key, raw_secret, None).await?;
     let auth = imap_auth(&config, &secret)?;
@@ -712,9 +777,15 @@ pub async fn sync_move_to_remote(
     if config.protocol != AccountProtocol::Imap {
         return Ok(());
     }
-    let raw_secret = decrypt_account_secret(key, &cred_ref)?;
+    let owner_uid = db
+        .lookup_account_owner(account_id)
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    let raw_secret = decrypt_account_secret_for(key, &cred_ref, account_id, &owner_uid)?;
     let (secret, updated_cred) =
-        refresh_oauth_secret_if_needed(&config, key, raw_secret, None).await?;
+        refresh_oauth_secret_if_needed(&config, key, account_id, &owner_uid, raw_secret, None)
+            .await?;
     if let Some(enc) = updated_cred {
         db.update_account_credential_ref(account_id, &enc)
             .map_err(|e| ProtoError::Protocol(e.to_string()))?;
@@ -751,9 +822,15 @@ pub async fn create_remote_folder(
     if config.protocol != AccountProtocol::Imap {
         return Ok(None);
     }
-    let raw_secret = decrypt_account_secret(key, &cred_ref)?;
+    let owner_uid = db
+        .lookup_account_owner(account_id)
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    let raw_secret = decrypt_account_secret_for(key, &cred_ref, account_id, &owner_uid)?;
     let (secret, updated_cred) =
-        refresh_oauth_secret_if_needed(&config, key, raw_secret, None).await?;
+        refresh_oauth_secret_if_needed(&config, key, account_id, &owner_uid, raw_secret, None)
+            .await?;
     if let Some(enc) = updated_cred {
         db.update_account_credential_ref(account_id, &enc)
             .map_err(|e| ProtoError::Protocol(e.to_string()))?;
@@ -801,9 +878,15 @@ pub async fn expunge_remote_trash(
     if config.protocol != AccountProtocol::Imap {
         return Ok(());
     }
-    let raw_secret = decrypt_account_secret(key, &cred_ref)?;
+    let owner_uid = db
+        .lookup_account_owner(account_id)
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    let raw_secret = decrypt_account_secret_for(key, &cred_ref, account_id, &owner_uid)?;
     let (secret, updated_cred) =
-        refresh_oauth_secret_if_needed(&config, key, raw_secret, None).await?;
+        refresh_oauth_secret_if_needed(&config, key, account_id, &owner_uid, raw_secret, None)
+            .await?;
     if let Some(enc) = updated_cred {
         db.update_account_credential_ref(account_id, &enc)
             .map_err(|e| ProtoError::Protocol(e.to_string()))?;
@@ -900,8 +983,14 @@ fn store_raw_message(
         )
         .map_err(|e| ProtoError::Protocol(e.to_string()))?;
     if inserted {
-        let _ = crate::tracking::correlate_inbound_message_tracking(
+        let owner_uid = db
+            .lookup_account_owner(account_id)
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        let _ = crate::tracking::correlate_inbound_message_tracking_for_owner(
             db,
+            &owner_uid,
             raw,
             parsed.in_reply_to.as_deref(),
             &parsed.from_name,
@@ -909,7 +998,7 @@ fn store_raw_message(
             &parsed.subject,
             sent_at,
         );
-        let _ = rustmail_core::rules::apply_rules_to_message(db, &id);
+        let _ = rustmail_core::rules::apply_rules_to_message_for_user(db, &owner_uid, &id);
     }
     Ok(inserted)
 }

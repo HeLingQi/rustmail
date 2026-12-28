@@ -1,5 +1,4 @@
 use std::future::Future;
-use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -11,14 +10,13 @@ use rustmail_core::campaign::{
     FailureDecision, render_recipient_preview,
 };
 use rustmail_core::db::{MailDb, QueueState};
-use rustmail_core::model::{ComposeDraft, DraftAttachment};
+use rustmail_core::model::ComposeDraft;
 use rustmail_core::storage::AppPaths;
 use rustmail_core::vault::MasterKey;
 
 use crate::ProtoError;
 use crate::service::send_draft_for_account;
 
-const MAX_CAMPAIGN_ATTACHMENT_BYTES: u64 = 25 * 1024 * 1024;
 const PROGRESS_THROTTLE: Duration = Duration::from_millis(80);
 const CANCEL_POLL_SLICE_MS: u64 = 200;
 
@@ -219,7 +217,6 @@ pub async fn run_campaign<S: CampaignSender>(
             &rcpt.vars,
         );
 
-        let attachments = load_attachments(&rendered.attachment_paths);
         let draft = ComposeDraft {
             from_name: String::new(),
             from_addr: String::new(),
@@ -230,7 +227,8 @@ pub async fn run_campaign<S: CampaignSender>(
             text_body: rendered.text_body,
             html_body: (!rendered.html_body.trim().is_empty()).then_some(rendered.html_body),
             in_reply_to: None,
-            attachments,
+            // Server-side local file paths from campaign rows are forbidden to prevent arbitrary file read.
+            attachments: Vec::new(),
         };
 
         match sender
@@ -326,30 +324,4 @@ async fn sleep_or_advance(
             !cancel.load(Ordering::Relaxed)
         }
     }
-}
-
-fn load_attachments(paths: &[String]) -> Vec<DraftAttachment> {
-    let mut out = Vec::new();
-    for raw in paths {
-        let p = Path::new(raw);
-        let Ok(meta) = std::fs::metadata(p) else {
-            continue;
-        };
-        if !meta.is_file() || meta.len() > MAX_CAMPAIGN_ATTACHMENT_BYTES {
-            continue;
-        }
-        let Ok(data) = std::fs::read(p) else {
-            continue;
-        };
-        let filename = p
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "attachment.bin".into());
-        out.push(DraftAttachment {
-            filename,
-            content_type: "application/octet-stream".into(),
-            data,
-        });
-    }
-    out
 }

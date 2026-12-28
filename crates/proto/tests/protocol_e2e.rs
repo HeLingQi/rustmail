@@ -380,6 +380,7 @@ async fn spawn_mock_pop3(msg1: Vec<u8>, msg2: Vec<u8>) -> (u16, Arc<Mutex<Pop3St
 
 #[tokio::test]
 async fn imap_sync_dedup_gb18030_send_append_and_flags() {
+    rustmail_proto::tls::set_allow_private_hosts(true);
     let utf8_msg = build_raw_email(&ComposeDraft {
         from_name: "沈禾".into(),
         from_addr: "sales@mock.local".into(),
@@ -421,9 +422,10 @@ async fn imap_sync_dedup_gb18030_send_append_and_flags() {
         oauth_provider: None,
         oauth_client_id: None,
     };
-    let secret = AccountSecret {
-        password: Some("secret-auth".into()),
-        ..AccountSecret::default()
+    let secret = {
+        let mut __sec = AccountSecret::default();
+        __sec.password = Some("secret-auth".into());
+        __sec
     };
     let cred = encrypt_account_secret(&key, &secret).unwrap();
     db.save_account_full(
@@ -490,6 +492,7 @@ async fn imap_sync_dedup_gb18030_send_append_and_flags() {
 
 #[tokio::test]
 async fn pop3_uidl_sync_dedup_and_dele_policy() {
+    rustmail_proto::tls::set_allow_private_hosts(true);
     let m1 =
         b"Message-ID: <p1@mock>\r\nFrom: a@mock\r\nSubject: First\r\n\r\nLine1\r\n..DotLine\r\n"
             .to_vec();
@@ -517,13 +520,11 @@ async fn pop3_uidl_sync_dedup_and_dele_policy() {
         oauth_provider: None,
         oauth_client_id: None,
     };
-    let cred = encrypt_account_secret(
-        &key,
-        &AccountSecret {
-            password: Some("pw".into()),
-            ..AccountSecret::default()
-        },
-    )
+    let cred = encrypt_account_secret(&key, &{
+        let mut __sec = AccountSecret::default();
+        __sec.password = Some("pw".into());
+        __sec
+    })
     .unwrap();
     db.save_account_full("acc-pop", "POP邮箱", "p@mock", &cfg, Some(&cred), true, 100)
         .unwrap();
@@ -560,6 +561,7 @@ async fn pop3_uidl_sync_dedup_and_dele_policy() {
 
 #[tokio::test]
 async fn smtp_auth_xoauth2_dot_stuffing_and_auth_error() {
+    rustmail_proto::tls::set_allow_private_hosts(true);
     let (smtp_port, smtp_state) = spawn_mock_smtp("good-pass").await;
 
     let bad = SmtpClient::test_connection(
@@ -602,6 +604,7 @@ async fn smtp_auth_xoauth2_dot_stuffing_and_auth_error() {
 
 #[tokio::test]
 async fn oauth2_pkce_loopback_csrf_and_token_exchange() {
+    rustmail_proto::tls::set_allow_private_hosts(true);
     let pkce = generate_pkce_pair();
     let url = build_authorize_url(&GMAIL_OAUTH, "cid-123", "http://127.0.0.1:9999/cb", &pkce);
     assert!(url.contains("code_challenge_method=S256"));
@@ -681,6 +684,7 @@ async fn oauth2_pkce_loopback_csrf_and_token_exchange() {
 
 #[tokio::test]
 async fn imap_idle_push_and_reconnect_retry_without_duplicates() {
+    rustmail_proto::tls::set_allow_private_hosts(true);
     use rustmail_proto::imap::{IdleEvent, ImapAuth, ImapClient};
     use rustmail_proto::service::sync_account_to_db_with_retry;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -888,13 +892,11 @@ async fn imap_idle_push_and_reconnect_retry_without_duplicates() {
         oauth_provider: None,
         oauth_client_id: None,
     };
-    let cred = encrypt_account_secret(
-        &key,
-        &AccountSecret {
-            password: Some("pw".into()),
-            ..AccountSecret::default()
-        },
-    )
+    let cred = encrypt_account_secret(&key, &{
+        let mut __sec = AccountSecret::default();
+        __sec.password = Some("pw".into());
+        __sec
+    })
     .unwrap();
     db.save_account_full(
         "acc-retry",
@@ -938,7 +940,8 @@ async fn imap_idle_push_and_reconnect_retry_without_duplicates() {
 
 #[tokio::test]
 async fn oauth2_expired_token_auto_refreshes_and_persists_to_vault() {
-    use rustmail_proto::service::{decrypt_account_secret, ensure_valid_account_secret};
+    rustmail_proto::tls::set_allow_private_hosts(true);
+    use rustmail_proto::service::{decrypt_account_secret_for, ensure_valid_account_secret};
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -1002,7 +1005,8 @@ async fn oauth2_expired_token_auto_refreshes_and_persists_to_vault() {
     assert_eq!(updated.oauth_refresh_token.as_deref(), Some("fresh-ref-99"));
 
     let (_, _, stored_cred) = db.get_account_full("acc-oauth").unwrap().unwrap();
-    let decrypted = decrypt_account_secret(&key, stored_cred.as_deref().unwrap()).unwrap();
+    let decrypted =
+        decrypt_account_secret_for(&key, stored_cred.as_deref().unwrap(), "acc-oauth", "").unwrap();
     assert_eq!(
         decrypted.oauth_access_token.as_deref(),
         Some("fresh-acc-99")
@@ -1015,6 +1019,7 @@ async fn oauth2_expired_token_auto_refreshes_and_persists_to_vault() {
 
 #[tokio::test]
 async fn imap_move_create_mailbox_expunge_and_bcc_envelope() {
+    rustmail_proto::tls::set_allow_private_hosts(true);
     use rustmail_proto::imap::{ImapAuth, ImapClient};
 
     async fn spawn_cmd_mock(caps: &'static str) -> (u16, Arc<Mutex<Vec<String>>>) {
@@ -1194,13 +1199,11 @@ async fn imap_move_create_mailbox_expunge_and_bcc_envelope() {
         oauth_provider: None,
         oauth_client_id: None,
     };
-    let cred = encrypt_account_secret(
-        &key,
-        &AccountSecret {
-            password: Some("pw".into()),
-            ..AccountSecret::default()
-        },
-    )
+    let cred = encrypt_account_secret(&key, &{
+        let mut __sec = AccountSecret::default();
+        __sec.password = Some("pw".into());
+        __sec
+    })
     .unwrap();
     db.save_account_full("acc-bcc", "BCC", "me@mock", &cfg, Some(&cred), true, 100)
         .unwrap();

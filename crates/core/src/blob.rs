@@ -1,9 +1,12 @@
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 
 use crate::error::CoreError;
+
+pub const MAX_DECOMPRESSED_BLOB_BYTES: u64 = 64 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct BlobStore {
@@ -33,7 +36,7 @@ impl BlobStore {
         fs::create_dir_all(parent)?;
         let compressed = zstd::bulk::compress(data, 3)?;
         let tmp = parent.join(format!(".{hash}.{}.tmp", uuid::Uuid::new_v4()));
-        fs::write(&tmp, compressed)?;
+        crate::storage::write_restricted_file(&tmp, &compressed)?;
         if let Err(err) = fs::rename(&tmp, &path) {
             let _ = fs::remove_file(&tmp);
             return Err(err.into());
@@ -47,8 +50,18 @@ impl BlobStore {
         if !path.exists() {
             return Err(CoreError::NotFound(format!("blob {hash}")));
         }
-        let compressed = fs::read(&path)?;
-        let raw = zstd::stream::decode_all(compressed.as_slice())?;
+        let file = fs::File::open(&path)?;
+        let mut decoder = zstd::stream::read::Decoder::new(file)?;
+        let mut raw = Vec::new();
+        decoder
+            .by_ref()
+            .take(MAX_DECOMPRESSED_BLOB_BYTES.saturating_add(1))
+            .read_to_end(&mut raw)?;
+        if raw.len() as u64 > MAX_DECOMPRESSED_BLOB_BYTES {
+            return Err(CoreError::InvalidInput(
+                "blob exceeds max decompressed size".into(),
+            ));
+        }
         let actual = sha256_hex(&raw);
         if actual != hash {
             return Err(CoreError::IntegrityMismatch {
@@ -80,6 +93,10 @@ impl BlobStore {
 fn sha256_hex(data: &[u8]) -> String {
     let digest = Sha256::digest(data);
     hex::encode(digest)
+}
+
+pub(crate) fn validate_blob_hash(hash: &str) -> Result<(), CoreError> {
+    validate_hash(hash)
 }
 
 fn validate_hash(hash: &str) -> Result<(), CoreError> {

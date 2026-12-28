@@ -47,16 +47,85 @@ pub struct AiAssistResult {
     pub model_label: String,
 }
 
+fn is_forbidden_llm_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let oct = v4.octets();
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_broadcast()
+                || v4.is_documentation()
+                || v4.is_unspecified()
+                || v4.is_multicast()
+                || oct[0] == 0
+                || (oct[0] == 100 && (64..=127).contains(&oct[1]))
+        }
+        std::net::IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_forbidden_llm_ip(std::net::IpAddr::V4(mapped));
+            }
+            let seg = v6.segments();
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (seg[0] & 0xfe00) == 0xfc00
+                || (seg[0] & 0xffc0) == 0xfe80
+        }
+    }
+}
+
 pub async fn run_ai_assist(
     settings: &AiSettings,
     kind: AiAssistKind,
     subject: &str,
     body: &str,
 ) -> Result<AiAssistResult, AiError> {
+    run_ai_assist_with_policy(settings, kind, subject, body, true).await
+}
+
+pub async fn run_ai_assist_with_policy(
+    settings: &AiSettings,
+    kind: AiAssistKind,
+    subject: &str,
+    body: &str,
+    allow_private: bool,
+) -> Result<AiAssistResult, AiError> {
     let base = settings.llm_base_url.trim().trim_end_matches('/');
     let api_key = settings.llm_api_key.trim();
     if base.is_empty() || api_key.is_empty() {
         return Ok(offline_assist(kind, subject, body));
+    }
+    let lower_base = base.to_ascii_lowercase();
+    if (!lower_base.starts_with("http://") && !lower_base.starts_with("https://"))
+        || base.contains(['?', '#'])
+        || base.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err(AiError::InvalidConfig("LLM Base URL 格式无效".into()));
+    }
+    let parsed = reqwest::Url::parse(base)
+        .map_err(|e| AiError::InvalidConfig(format!("LLM Base URL 格式无效：{e}")))?;
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| AiError::InvalidConfig("LLM Base URL 缺少主机名".into()))?
+        .trim_matches(['[', ']'])
+        .to_owned();
+    let port = parsed.port_or_known_default().unwrap_or(80);
+    let mut builder = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_secs(20));
+    if !allow_private {
+        let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host.as_str(), port))
+            .await
+            .map_err(|e| AiError::Http(format!("LLM DNS 解析失败：{e}")))?
+            .collect();
+        if addrs.is_empty() || addrs.iter().any(|a| is_forbidden_llm_ip(a.ip())) {
+            return Err(AiError::InvalidConfig(
+                "禁止 LLM 请求连接到内网、环回或元数据地址".into(),
+            ));
+        }
+        // Pin resolved public IPs to prevent DNS rebinding TOCTOU between validation and connect.
+        builder = builder.resolve_to_addrs(&host, &addrs);
     }
 
     let model = if settings.llm_model.trim().is_empty() {
@@ -73,10 +142,7 @@ pub async fn run_ai_assist(
         AiAssistKind::PolishBusiness => "请将以下邮件正文润色为清晰、得体的商务沟通表达。",
     };
 
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(20))
-        .build()
-        .map_err(|e| AiError::Http(e.to_string()))?;
+    let client = builder.build().map_err(|e| AiError::Http(e.to_string()))?;
     let resp = client
         .post(format!("{base}/chat/completions"))
         .bearer_auth(api_key)

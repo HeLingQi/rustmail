@@ -15,7 +15,7 @@ use rustmail_proto::oauth::{
     build_authorize_url, endpoint_for_provider, exchange_code, generate_pkce_pair,
 };
 use rustmail_proto::service::{
-    decrypt_account_secret, encrypt_account_secret, test_account_connection,
+    decrypt_account_secret_for, encrypt_account_secret_for, test_account_connection,
 };
 use rustmail_proto::{
     PROVIDER_PRESETS, ProviderPreset, TlsMode, match_preset_for_email, match_preset_for_mx,
@@ -24,9 +24,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use uuid::Uuid;
 
-use crate::auth::{AuthContext, constant_time_eq, json_error};
+use crate::auth::{
+    AuthContext, MAILBOX_OAUTH_COOKIE_NAME, build_clear_mailbox_oauth_cookie,
+    build_mailbox_oauth_cookie, constant_time_eq, extract_cookie, generate_random_token,
+    json_error, set_cookie_header,
+};
 use crate::state::{AppState, CompletedOAuthResult, PendingOAuthFlow, ServerEvent};
-use crate::worker::{resolve_test_secret, sync_single_account};
+use crate::worker::{is_same_endpoint, resolve_test_secret, sync_single_account};
 
 pub fn router() -> Router<Arc<AppState>> {
     Router::new()
@@ -42,6 +46,19 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/api/accounts/{id}/sync", post(trigger_sync_one))
         .route("/api/oauth/start", post(oauth_start))
         .route("/api/oauth/callback", get(oauth_callback))
+}
+
+#[derive(Serialize)]
+struct PresetGuideDto {
+    steps: &'static [&'static str],
+    help_url: &'static str,
+    help_label: &'static str,
+}
+
+#[derive(Serialize)]
+struct PresetAuthGuidesDto {
+    password: Option<PresetGuideDto>,
+    oauth2: Option<PresetGuideDto>,
 }
 
 #[derive(Serialize)]
@@ -61,6 +78,7 @@ struct PresetDto {
     auth_mode: &'static str,
     guide_steps: &'static [&'static str],
     help_url: &'static str,
+    auth_guides: PresetAuthGuidesDto,
 }
 
 fn tls_mode_str(m: TlsMode) -> &'static str {
@@ -172,6 +190,75 @@ fn preset_guide(id: &str) -> (&'static [&'static str], &'static str) {
     }
 }
 
+fn preset_auth_guides(id: &str) -> PresetAuthGuidesDto {
+    match id {
+        "gmail" => PresetAuthGuidesDto {
+            oauth2: Some(PresetGuideDto {
+                steps: &[
+                    "在 Google Cloud Console 创建 OAuth 2.0 Web 客户端凭据",
+                    "将下方回调地址加入已授权的重定向 URI",
+                    "填入 Client ID（及可选 Client Secret）后点击「发起 OAuth2 授权」",
+                ],
+                help_url: "https://console.cloud.google.com/apis/credentials",
+                help_label: "前往 Google Cloud Console 配置 OAuth2",
+            }),
+            password: Some(PresetGuideDto {
+                steps: &[
+                    "开启 Google 账号两步验证后，打开「应用专用密码」页面",
+                    "输入应用名称（例如 RustMail）生成 16 位应用专用密码",
+                    "复制生成的 16 位密码粘贴到下方（不要使用 Google 登录密码）",
+                ],
+                help_url: "https://myaccount.google.com/apppasswords",
+                help_label: "前往 Google 账户生成应用专用密码",
+            }),
+        },
+        "outlook" => PresetAuthGuidesDto {
+            oauth2: Some(PresetGuideDto {
+                steps: &[
+                    "在 Microsoft Entra ID 注册应用（支持个人/工作账号）",
+                    "将下方回调地址配置为 Web 重定向 URI，添加 IMAP/SMTP 权限",
+                    "填入 Client ID（及可选 Client Secret）后发起 OAuth2 授权",
+                ],
+                help_url: "https://portal.azure.com/",
+                help_label: "前往 Microsoft Entra 配置 OAuth2",
+            }),
+            password: Some(PresetGuideDto {
+                steps: &[
+                    "进入 Microsoft 账户「安全」下的「高级安全选项」",
+                    "确认已开启双重验证，创建新的「应用密码」并填入下方",
+                    "个人版 Outlook 若已停用基础认证，请切回「OAuth2 安全授权」",
+                ],
+                help_url: "https://account.live.com/proofs/manage/additional",
+                help_label: "前往 Microsoft 安全中心管理应用密码",
+            }),
+        },
+        _ => {
+            let (steps, help_url) = preset_guide(id);
+            let help_label = match id {
+                "qq" => "前往 QQ 邮箱获取授权码",
+                "netease_163" => "前往 163 邮箱获取授权码",
+                "netease_126" => "前往 126 邮箱获取授权码",
+                "netease_yeah" => "前往 Yeah 邮箱获取授权码",
+                "tencent_exmail" => "前往腾讯企业邮箱设置客户端",
+                "netease_qiye" => "前往网易企业邮箱设置客户端",
+                "aliyun_mail" => "前往阿里企业邮箱获取安全密码",
+                "feishu" => "前往飞书邮箱开启三方客户端",
+                "icloud" => "前往 Apple 账户生成 App 专用密码",
+                "sina" => "前往新浪邮箱开启 IMAP 并获取授权码",
+                _ => "前往邮箱设置获取授权码",
+            };
+            PresetAuthGuidesDto {
+                password: Some(PresetGuideDto {
+                    steps,
+                    help_url,
+                    help_label,
+                }),
+                oauth2: None,
+            }
+        }
+    }
+}
+
 fn preset_to_dto(p: &'static ProviderPreset) -> PresetDto {
     let (guide_steps, help_url) = preset_guide(p.id);
     PresetDto {
@@ -193,6 +280,7 @@ fn preset_to_dto(p: &'static ProviderPreset) -> PresetDto {
         },
         guide_steps,
         help_url,
+        auth_guides: preset_auth_guides(p.id),
     }
 }
 
@@ -425,7 +513,7 @@ async fn get_account(
             return Ok::<_, String>(None);
         };
         let (has_password, has_oauth_tokens, has_oauth_client_secret) = match cred_ref.as_deref() {
-            Some(raw) => match decrypt_account_secret(&state.master_key, raw) {
+            Some(raw) => match decrypt_account_secret_for(&state.master_key(), raw, &id, &uid) {
                 Ok(sec) => (
                     sec.password.as_deref().is_some_and(|s| !s.is_empty()),
                     sec.oauth_access_token
@@ -567,12 +655,13 @@ async fn save_account_inner(
         if is_update && !db.account_belongs_to(&acc_id, &owner_uid).unwrap_or(false) {
             return Err("账号不存在".into());
         }
-        let existing_secret = db
-            .get_account_full(&acc_id)
-            .map_err(|e| e.to_string())?
-            .and_then(|(_, _, cred)| cred)
-            .and_then(|raw| decrypt_account_secret(&st.master_key, &raw).ok());
+        let existing_full = db.get_account_full(&acc_id).map_err(|e| e.to_string())?;
+        let existing_cfg = existing_full.as_ref().map(|(_, cfg, _)| cfg.clone());
+        let existing_secret = existing_full.and_then(|(_, _, cred)| cred).and_then(|raw| {
+            decrypt_account_secret_for(&st.master_key(), &raw, &acc_id, &owner_uid).ok()
+        });
 
+        let has_existing_secret = existing_secret.is_some();
         let mut next_secret = existing_secret.unwrap_or_default();
         let mut touched_secret = false;
 
@@ -600,13 +689,28 @@ async fn save_account_inner(
             touched_secret = true;
         }
 
+        if is_update
+            && !touched_secret
+            && has_existing_secret
+            && let Some(ref saved_cfg) = existing_cfg
+            && !is_same_endpoint(&config, saved_cfg)
+        {
+            return Err(
+                "修改服务器地址、端口、协议、用户名或降低 TLS 级别时，必须重新输入密码或授权码"
+                    .into(),
+            );
+        }
         let cred_ref = if touched_secret {
-            Some(encrypt_account_secret(&st.master_key, &next_secret).map_err(|e| e.to_string())?)
+            Some(
+                encrypt_account_secret_for(&st.master_key(), &next_secret, &acc_id, &owner_uid)
+                    .map_err(|e| e.to_string())?,
+            )
         } else {
             None
         };
 
-        db.save_account_full(
+        db.save_account_full_for_user(
+            &owner_uid,
             &acc_id,
             &name,
             &email,
@@ -616,8 +720,6 @@ async fn save_account_inner(
             Utc::now().timestamp(),
         )
         .map_err(|e| e.to_string())?;
-        db.set_account_owner(&acc_id, &owner_uid)
-            .map_err(|e| e.to_string())?;
         db.ensure_default_folders(&acc_id)
             .map_err(|e| e.to_string())?;
         Ok::<_, String>(acc_id)
@@ -681,11 +783,9 @@ async fn test_connection(
     auth: AuthContext,
     Json(req): Json<TestConnectionRequest>,
 ) -> Response {
-    let mut secret = AccountSecret {
-        password: req.password.filter(|s| !s.is_empty()),
-        oauth_client_secret: req.oauth_client_secret.filter(|s| !s.is_empty()),
-        ..AccountSecret::default()
-    };
+    let mut secret = AccountSecret::default();
+    secret.password = req.password.filter(|s| !s.is_empty());
+    secret.oauth_client_secret = req.oauth_client_secret.filter(|s| !s.is_empty());
     if let Some(rid) = req
         .oauth_result_id
         .as_deref()
@@ -713,7 +813,8 @@ async fn test_connection(
     {
         return json_error(StatusCode::NOT_FOUND, "账号不存在");
     }
-    let resolved = match resolve_test_secret(&state, req.account_id.as_deref(), secret) {
+    let resolved = match resolve_test_secret(&state, req.account_id.as_deref(), &req.config, secret)
+    {
         Ok(s) => s,
         Err(e) => {
             return (StatusCode::OK, Json(json!({ "ok": false, "message": e }))).into_response();
@@ -802,6 +903,9 @@ async fn oauth_start(
     if client_id.is_empty() {
         return json_error(StatusCode::BAD_REQUEST, "请填写 OAuth2 Client ID");
     }
+    let Ok(cookie_nonce) = generate_random_token() else {
+        return json_error(StatusCode::INTERNAL_SERVER_ERROR, "随机数生成失败");
+    };
     let redirect_uri = format!("{}/api/oauth/callback", state.config.server.public_base_url);
     let pkce = generate_pkce_pair();
     let authorize_url = build_authorize_url(endpoint, &client_id, &redirect_uri, &pkce);
@@ -820,6 +924,7 @@ async fn oauth_start(
             pkce.state,
             PendingOAuthFlow {
                 user_id: auth.user.id,
+                cookie_nonce: cookie_nonce.clone(),
                 provider,
                 client_id,
                 client_secret: req.client_secret.filter(|s| !s.is_empty()),
@@ -829,14 +934,19 @@ async fn oauth_start(
             },
         );
     }
-    (
+    let mut resp = (
         StatusCode::OK,
         Json(json!({
             "authorize_url": authorize_url,
             "redirect_uri": redirect_uri,
         })),
     )
-        .into_response()
+        .into_response();
+    set_cookie_header(
+        &mut resp,
+        build_mailbox_oauth_cookie(&cookie_nonce, state.cookie_secure),
+    );
+    resp
 }
 
 #[derive(Debug, Deserialize)]
@@ -886,10 +996,27 @@ fn escape_html(s: &str) -> String {
 
 async fn oauth_callback(
     State(state): State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
     Query(q): Query<OAuthCallbackQuery>,
 ) -> Response {
+    let secure = state.cookie_secure;
+    let clear = |mut r: Response| {
+        set_cookie_header(&mut r, build_clear_mailbox_oauth_cookie(secure));
+        r
+    };
     let Some(provided_state) = q.state.as_deref() else {
-        return oauth_html_response(StatusCode::BAD_REQUEST, "授权校验失败", "缺少 state 参数。");
+        return clear(oauth_html_response(
+            StatusCode::BAD_REQUEST,
+            "授权校验失败",
+            "缺少 state 参数。",
+        ));
+    };
+    let Some(cookie_nonce) = extract_cookie(&headers, MAILBOX_OAUTH_COOKIE_NAME) else {
+        return clear(oauth_html_response(
+            StatusCode::BAD_REQUEST,
+            "授权校验失败",
+            "缺少邮箱授权防伪 Cookie，请从 RustMail 重新发起授权。",
+        ));
     };
     let flow = {
         let Ok(mut guard) = state.oauth_flows.lock() else {
@@ -912,6 +1039,13 @@ async fn oauth_callback(
             "OAuth2 state 不匹配或已过期（可能存在 CSRF 风险），请重新发起授权。",
         );
     };
+    if !constant_time_eq(flow.cookie_nonce.as_bytes(), cookie_nonce.as_bytes()) {
+        return clear(oauth_html_response(
+            StatusCode::FORBIDDEN,
+            "授权校验失败",
+            "OAuth2 回调与发起浏览器不匹配，已拒绝绑定。",
+        ));
+    }
     if flow.created_at.elapsed().as_secs() > 600 {
         state.emit_to(
             flow.user_id.clone(),
@@ -994,7 +1128,11 @@ async fn oauth_callback(
                     message: "OAuth2 授权成功，可测试连接或保存账号".into(),
                 },
             );
-            oauth_html_response(StatusCode::OK, "授权成功", "已将加密凭据传回 RustMail。")
+            clear(oauth_html_response(
+                StatusCode::OK,
+                "授权成功",
+                "已将加密凭据传回 RustMail。",
+            ))
         }
         Err(e) => {
             let msg = format!("换取令牌失败：{e}");
@@ -1007,7 +1145,11 @@ async fn oauth_callback(
                     message: msg.clone(),
                 },
             );
-            oauth_html_response(StatusCode::BAD_GATEWAY, "授权失败", &msg)
+            clear(oauth_html_response(
+                StatusCode::BAD_GATEWAY,
+                "授权失败",
+                &msg,
+            ))
         }
     }
 }

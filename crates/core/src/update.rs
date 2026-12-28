@@ -69,17 +69,26 @@ pub struct UpdateSettings {
     pub last_checked_at: Option<i64>,
     #[serde(default)]
     pub signing_public_key: Option<String>,
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub require_signature: bool,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 impl UpdateSettings {
+    /// Prefers the compile-time pinned public key so local config cannot swap trust roots.
     pub fn effective_public_key<'a>(&'a self, builtin: Option<&'a str>) -> Option<&'a str> {
-        self.signing_public_key
-            .as_deref()
+        builtin
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .or_else(|| builtin.map(str::trim).filter(|s| !s.is_empty()))
+            .or_else(|| {
+                self.signing_public_key
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
     }
 }
 
@@ -96,7 +105,7 @@ impl Default for UpdateSettings {
             skipped_version: None,
             last_checked_at: None,
             signing_public_key: None,
-            require_signature: false,
+            require_signature: true,
         }
     }
 }
@@ -324,18 +333,48 @@ fn is_safe_release_html_url(url: &str) -> bool {
 
 fn match_platform_asset<'a>(assets: &'a [FeedAsset], target_os: &str) -> Option<&'a FeedAsset> {
     let os = target_os.to_ascii_lowercase();
-    assets.iter().find(|a| {
-        let n = a.name.to_ascii_lowercase();
-        if n == "sha256sums.txt" || n == "sha256sums.txt.sig" {
-            return false;
+    let arch = std::env::consts::ARCH.to_ascii_lowercase();
+    let os_matches = |n: &str| match os.as_str() {
+        "windows" => n.contains("windows") || n.ends_with(".exe") || n.ends_with(".msi"),
+        "macos" => n.contains("macos") || n.contains("darwin") || n.ends_with(".dmg"),
+        "linux" => n.contains("linux") || n.contains("musl"),
+        _ => false,
+    };
+    let candidates: Vec<&'a FeedAsset> = assets
+        .iter()
+        .filter(|a| {
+            let n = a.name.to_ascii_lowercase();
+            n != "sha256sums.txt" && n != "sha256sums.txt.sig" && os_matches(&n)
+        })
+        .collect();
+    candidates
+        .iter()
+        .copied()
+        .find(|a| {
+            let n = a.name.to_ascii_lowercase();
+            n.contains(&arch) || (arch == "aarch64" && n.contains("arm64"))
+        })
+        .or_else(|| candidates.into_iter().next())
+}
+
+/// Rejects signed manifests whose optional `# version:` header disagrees with the advertised release.
+pub fn verify_sha256sums_version(text: &str, expected_version: &str) -> Result<(), String> {
+    let expected = expected_version
+        .trim()
+        .strip_prefix('v')
+        .unwrap_or(expected_version.trim());
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("# version:") {
+            let actual = rest.trim().strip_prefix('v').unwrap_or(rest.trim());
+            if actual != expected {
+                return Err(format!(
+                    "签名清单版本不匹配（清单 {actual}，目标 {expected}），疑似降级重放"
+                ));
+            }
         }
-        match os.as_str() {
-            "windows" => n.contains("windows") || n.ends_with(".exe") || n.ends_with(".msi"),
-            "macos" => n.contains("macos") || n.contains("darwin") || n.ends_with(".dmg"),
-            "linux" => n.contains("linux") || n.contains("musl"),
-            _ => false,
-        }
-    })
+    }
+    Ok(())
 }
 
 /// Parses standard `sha256sum` lines (`<64-hex>  <filename>`) for `asset_name`.

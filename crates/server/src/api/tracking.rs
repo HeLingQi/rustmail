@@ -41,8 +41,21 @@ async fn open_pixel(
     headers: HeaderMap,
     connect_info: Option<axum::Extension<ConnectInfo<SocketAddr>>>,
 ) -> Response {
+    if !state
+        .tracking_enabled
+        .load(std::sync::atomic::Ordering::Relaxed)
+    {
+        return (StatusCode::NOT_FOUND, "tracking disabled").into_response();
+    }
     let token = raw_token.strip_suffix(".gif").unwrap_or(&raw_token);
     let secret = state.tracking_signing_secret();
+    if secret.trim().is_empty() {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "tracking secret unavailable",
+        )
+            .into_response();
+    }
     let signer = TokenSigner::new(secret.as_bytes());
     let Ok(track_id) = signer.verify_open_token(token) else {
         return (StatusCode::BAD_REQUEST, "invalid tracking token").into_response();
@@ -134,7 +147,20 @@ async fn click_redirect(
     headers: HeaderMap,
     connect_info: Option<axum::Extension<ConnectInfo<SocketAddr>>>,
 ) -> Response {
+    if !state
+        .tracking_enabled
+        .load(std::sync::atomic::Ordering::Relaxed)
+    {
+        return (StatusCode::NOT_FOUND, "tracking disabled").into_response();
+    }
     let secret = state.tracking_signing_secret();
+    if secret.trim().is_empty() {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "tracking secret unavailable",
+        )
+            .into_response();
+    }
     let signer = TokenSigner::new(secret.as_bytes());
     let Ok((track_id, target_url)) = signer.verify_click_token(&token) else {
         return (StatusCode::BAD_REQUEST, "invalid click token").into_response();
@@ -245,8 +271,9 @@ async fn recent_events(
 async fn get_config(State(state): State<Arc<AppState>>, _admin: AdminContext) -> Response {
     let res = tokio::task::spawn_blocking(move || {
         let db = state.open_db()?;
+        let mk = state.master_key();
         let cfg = db
-            .load_tracker_config_secure(Some(&state.master_key))
+            .load_tracker_config_secure(Some(&mk))
             .map_err(|e| e.to_string())?;
         Ok::<_, String>(json!({
             "enabled": cfg.enabled,
@@ -280,34 +307,47 @@ async fn update_config(
     Json(req): Json<UpdateTrackerConfigRequest>,
 ) -> Response {
     let base = req.base_url.trim().trim_end_matches('/').to_owned();
-    if !base.is_empty() && !base.starts_with("http://") && !base.starts_with("https://") {
+    if !base.is_empty()
+        && (!rustmail_tracking::rewrite::is_safe_tracking_base_url(&base)
+            || rustmail_proto::tls::validate_outbound_http_url(
+                &base,
+                state.config.server.allow_private_mail_hosts,
+            )
+            .await
+            .is_err())
+    {
         return json_error(
             StatusCode::BAD_REQUEST,
-            "追踪 Base URL 必须以 http:// 或 https:// 开头",
+            "追踪 Base URL 无效或指向禁止的内网地址",
         );
     }
     let st = state.clone();
     let res = tokio::task::spawn_blocking(move || {
         let db = st.open_db()?;
-        let mut cfg: TrackerConfig = db
-            .load_tracker_config_secure(Some(&st.master_key))
-            .unwrap_or_default();
+        let mk = st.master_key();
+        let mut cfg: TrackerConfig = db.load_tracker_config_secure(Some(&mk)).unwrap_or_default();
+        let base_changed = cfg.base_url.trim().trim_end_matches('/') != base;
         cfg.enabled = req.enabled;
         cfg.base_url = base;
         cfg.self_open_grace_secs = req.self_open_grace_secs.max(0);
         if let Some(tok) = req.api_token.filter(|s| !s.trim().is_empty()) {
             cfg.api_token = tok.trim().to_owned();
+        } else if base_changed {
+            cfg.api_token.clear();
         }
         if let Some(sec) = req.signing_secret.filter(|s| !s.trim().is_empty()) {
             cfg.signing_secret = sec.trim().to_owned();
         }
-        db.save_tracker_config_secure(&cfg, Some(&st.master_key))
+        db.save_tracker_config_secure(&cfg, Some(&mk))
             .map_err(|e| e.to_string())?;
-        Ok::<_, String>(cfg.signing_secret)
+        Ok::<_, String>((cfg.enabled, cfg.signing_secret))
     })
     .await;
     match res {
-        Ok(Ok(sec)) => {
+        Ok(Ok((enabled, sec))) => {
+            state
+                .tracking_enabled
+                .store(enabled, std::sync::atomic::Ordering::Relaxed);
             if let Ok(mut g) = state.tracking_secret.lock() {
                 *g = sec;
             }

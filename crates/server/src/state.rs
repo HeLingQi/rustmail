@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Instant;
 
 use rustmail_core::db::MailDb;
@@ -75,12 +75,14 @@ pub struct PendingConnectFlow {
 
 pub struct PendingLoginTicket {
     pub user_id: String,
+    pub cookie_nonce: String,
     pub oauth_token_enc: Option<String>,
     pub created_at: Instant,
 }
 
 pub struct PendingOAuthFlow {
     pub user_id: String,
+    pub cookie_nonce: String,
     pub provider: String,
     pub client_id: String,
     pub client_secret: Option<String>,
@@ -103,7 +105,8 @@ pub struct CompletedOAuthResult {
 pub struct AppState {
     pub config: ServerConfig,
     pub paths: AppPaths,
-    pub master_key: MasterKey,
+    pub master_key: RwLock<MasterKey>,
+    pub restore_lock: Mutex<()>,
     pub cookie_secure: bool,
     pub connect_client: ConnectClient,
     pub connect_flows: Mutex<HashMap<String, PendingConnectFlow>>,
@@ -114,6 +117,7 @@ pub struct AppState {
     pub oauth_flows: Mutex<HashMap<String, PendingOAuthFlow>>,
     pub oauth_results: Mutex<HashMap<String, CompletedOAuthResult>>,
     pub sync_interval_secs: std::sync::atomic::AtomicU64,
+    pub tracking_enabled: std::sync::atomic::AtomicBool,
     pub tracking_secret: Mutex<String>,
     pub demo_mode: bool,
 }
@@ -136,6 +140,19 @@ impl AppState {
             && !owner.is_empty()
         {
             self.emit_to(owner, ev);
+        }
+    }
+
+    pub fn master_key(&self) -> MasterKey {
+        self.master_key
+            .read()
+            .expect("master_key rwlock poisoned")
+            .clone()
+    }
+
+    pub fn replace_master_key(&self, next: MasterKey) {
+        if let Ok(mut guard) = self.master_key.write() {
+            *guard = next;
         }
     }
 

@@ -15,11 +15,24 @@ const MAX_AUDIT_PAYLOAD_CHARS: usize = 2048;
 
 pub struct McpServer {
     db_path: PathBuf,
+    owner_user_id: Option<String>,
 }
 
 impl McpServer {
     pub fn new(db_path: PathBuf) -> Self {
-        Self { db_path }
+        Self {
+            db_path,
+            owner_user_id: None,
+        }
+    }
+
+    /// Creates a tenant-scoped MCP server whose tools, approvals, and audit logs
+    /// are strictly bound to `owner_user_id`.
+    pub fn new_for_user(db_path: PathBuf, owner_user_id: String) -> Self {
+        Self {
+            db_path,
+            owner_user_id: Some(owner_user_id),
+        }
     }
 
     pub fn handle_jsonrpc(&self, client_name: &str, raw_json: &str) -> Option<Value> {
@@ -79,7 +92,14 @@ impl McpServer {
                             ),
                             Err(msg) => (msg.clone(), true, format!("错误：{msg}")),
                         };
-                        record_audit_on(&db, client_name, tool_name, &args, &summary);
+                        record_audit_on(
+                            &db,
+                            self.owner_user_id.as_deref(),
+                            client_name,
+                            tool_name,
+                            &args,
+                            &summary,
+                        );
                         (content_text, is_error)
                     }
                     Err(e) => (e.to_string(), true),
@@ -145,7 +165,11 @@ impl McpServer {
     ) -> Result<(Value, String), String> {
         match tool_name {
             "list_accounts" => {
-                let accounts = db.list_accounts().map_err(|e| e.to_string())?;
+                let accounts = match self.owner_user_id.as_deref() {
+                    Some(uid) => db.list_accounts_for_user(uid),
+                    None => db.list_accounts(),
+                }
+                .map_err(|e| e.to_string())?;
                 // Explicitly exclude credentials/config JSON from MCP responses.
                 let items: Vec<Value> = accounts
                     .into_iter()
@@ -171,15 +195,29 @@ impl McpServer {
                     .and_then(Value::as_u64)
                     .unwrap_or(20)
                     .clamp(1, 50) as usize;
-                let mut hits = db
-                    .search_messages(query, folder_id)
-                    .map_err(|e| e.to_string())?;
+                let mut hits = match self.owner_user_id.as_deref() {
+                    Some(uid) => {
+                        if let Some(fid) = folder_id
+                            && !db.folder_belongs_to(fid, uid).unwrap_or(false)
+                        {
+                            return Err("未找到目标文件夹".into());
+                        }
+                        db.search_messages_for_user(uid, query, folder_id)
+                    }
+                    None => db.search_messages(query, folder_id),
+                }
+                .map_err(|e| e.to_string())?;
                 hits.truncate(limit);
                 let sum = format!("检索「{query}」返回 {} 封邮件", hits.len());
                 Ok((json!({ "messages": hits }), sum))
             }
             "read_email" => {
                 let msg_id = required_str(args, "message_id")?;
+                if let Some(uid) = self.owner_user_id.as_deref()
+                    && !db.message_belongs_to(msg_id, uid).unwrap_or(false)
+                {
+                    return Err(format!("未找到邮件：{msg_id}"));
+                }
                 let detail = db
                     .get_message_detail(msg_id)
                     .map_err(|e| e.to_string())?
@@ -194,14 +232,18 @@ impl McpServer {
                     .and_then(Value::as_u64)
                     .unwrap_or(50)
                     .clamp(1, 100) as usize;
-                let mut contacts = db.list_contacts(None, query).map_err(|e| e.to_string())?;
+                let mut contacts = match self.owner_user_id.as_deref() {
+                    Some(uid) => db.list_contacts_for_user(uid, None, query),
+                    None => db.list_contacts(None, query),
+                }
+                .map_err(|e| e.to_string())?;
                 contacts.truncate(limit);
                 let sum = format!("返回 {} 位客户联系人", contacts.len());
                 Ok((json!({ "contacts": contacts }), sum))
             }
             "create_draft" => {
                 let account_id = required_str(args, "account_id")?;
-                let draft = parse_draft_args(db, account_id, args)?;
+                let draft = parse_draft_args(db, self.owner_user_id.as_deref(), account_id, args)?;
                 let msg_id = db
                     .save_draft(account_id, &draft, Utc::now().timestamp())
                     .map_err(|e| e.to_string())?;
@@ -213,6 +255,11 @@ impl McpServer {
             }
             "preview_campaign" => {
                 if let Some(cid) = args.get("campaign_id").and_then(Value::as_str) {
+                    if let Some(uid) = self.owner_user_id.as_deref()
+                        && !db.campaign_belongs_to(cid, uid).unwrap_or(false)
+                    {
+                        return Err(format!("未找到群发任务：{cid}"));
+                    }
                     let camp = db
                         .get_campaign(cid)
                         .map_err(|e| e.to_string())?
@@ -265,7 +312,7 @@ impl McpServer {
             "submit_send_approval" => {
                 // Hard safety boundary: external AI can never dispatch SMTP directly.
                 let account_id = required_str(args, "account_id")?;
-                let draft = parse_draft_args(db, account_id, args)?;
+                let draft = parse_draft_args(db, self.owner_user_id.as_deref(), account_id, args)?;
                 if draft.to_addrs.is_empty() {
                     return Err("to_addrs 不能为空".into());
                 }
@@ -274,16 +321,24 @@ impl McpServer {
                     .and_then(Value::as_str)
                     .map(str::to_owned);
                 let appr_id = format!("appr-{}", Uuid::new_v4().simple());
-                db.create_ai_approval(&PendingAiApproval {
-                    id: appr_id.clone(),
-                    client_name: client_name.to_owned(),
-                    account_id: Some(account_id.to_owned()),
-                    draft,
-                    reason,
-                    status: AiApprovalStatus::Pending,
-                    created_at: Utc::now().timestamp(),
-                    resolved_at: None,
-                })
+                let owner_uid = self
+                    .owner_user_id
+                    .clone()
+                    .or_else(|| db.lookup_account_owner(account_id).ok().flatten())
+                    .unwrap_or_default();
+                db.create_ai_approval_for_user(
+                    &owner_uid,
+                    &PendingAiApproval {
+                        id: appr_id.clone(),
+                        client_name: client_name.to_owned(),
+                        account_id: Some(account_id.to_owned()),
+                        draft,
+                        reason,
+                        status: AiApprovalStatus::Pending,
+                        created_at: Utc::now().timestamp(),
+                        resolved_at: None,
+                    },
+                )
                 .map_err(|e| e.to_string())?;
                 let sum = format!("已写入待人工审批队列 {appr_id}");
                 Ok((
@@ -300,17 +355,35 @@ impl McpServer {
     }
 }
 
-fn record_audit_on(db: &MailDb, client_name: &str, tool_name: &str, args: &Value, summary: &str) {
+fn record_audit_on(
+    db: &MailDb,
+    owner_user_id: Option<&str>,
+    client_name: &str,
+    tool_name: &str,
+    args: &Value,
+    summary: &str,
+) {
     let raw = serde_json::to_string(args).unwrap_or_else(|_| "{}".into());
     let payload_json = truncate_utf8(&raw, MAX_AUDIT_PAYLOAD_CHARS);
-    let _ = db.insert_ai_audit_log(&AiAuditLog {
-        id: format!("audit-{}", Uuid::new_v4().simple()),
-        client_name: client_name.to_owned(),
-        tool_name: tool_name.to_owned(),
-        payload_json,
-        result_summary: summary.to_owned(),
-        created_at: Utc::now().timestamp(),
-    });
+    let uid = owner_user_id
+        .map(str::to_owned)
+        .or_else(|| {
+            args.get("account_id")
+                .and_then(Value::as_str)
+                .and_then(|aid| db.lookup_account_owner(aid).ok().flatten())
+        })
+        .unwrap_or_default();
+    let _ = db.insert_ai_audit_log_for_user(
+        &uid,
+        &AiAuditLog {
+            id: format!("audit-{}", Uuid::new_v4().simple()),
+            client_name: client_name.to_owned(),
+            tool_name: tool_name.to_owned(),
+            payload_json,
+            result_summary: summary.to_owned(),
+            created_at: Utc::now().timestamp(),
+        },
+    );
 }
 
 fn required_str<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
@@ -321,10 +394,18 @@ fn required_str<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
         .ok_or_else(|| format!("缺少必填参数：{key}"))
 }
 
-fn parse_draft_args(db: &MailDb, account_id: &str, args: &Value) -> Result<ComposeDraft, String> {
-    let (from_name, from_addr) = db
-        .list_accounts()
-        .map_err(|e| e.to_string())?
+fn parse_draft_args(
+    db: &MailDb,
+    owner_user_id: Option<&str>,
+    account_id: &str,
+    args: &Value,
+) -> Result<ComposeDraft, String> {
+    let accounts = match owner_user_id {
+        Some(uid) => db.list_accounts_for_user(uid),
+        None => db.list_accounts(),
+    }
+    .map_err(|e| e.to_string())?;
+    let (from_name, from_addr) = accounts
         .into_iter()
         .find(|a| a.id == account_id)
         .map(|a| (a.name, a.email))
@@ -348,7 +429,8 @@ fn parse_draft_args(db: &MailDb, account_id: &str, args: &Value) -> Result<Compo
     let in_reply_to = args
         .get("in_reply_to")
         .and_then(Value::as_str)
-        .map(str::to_owned);
+        .map(str::to_owned)
+        .filter(|s| !s.bytes().any(|b| matches!(b, b'\r' | b'\n' | b'\0')));
     Ok(ComposeDraft {
         from_name,
         from_addr,

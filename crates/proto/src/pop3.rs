@@ -46,7 +46,8 @@ impl Pop3Client {
         let greeting = client.read_line().await?;
         if !greeting.starts_with("+OK") {
             return Err(ProtoError::Connection(format!(
-                "unexpected POP3 greeting: {greeting}"
+                "unexpected POP3 greeting: {}",
+                crate::tls::sanitize_banner(&greeting)
             )));
         }
 
@@ -206,9 +207,8 @@ mod tests {
         let _server = tokio::spawn(async move {
             let _ = listener.accept().await;
         });
-        let stream = MailStream::connect_plain("127.0.0.1", addr.port())
-            .await
-            .unwrap();
+        let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let stream = MailStream::Plain(tcp);
         let mut client = Pop3Client {
             reader: BufReader::new(stream),
         };

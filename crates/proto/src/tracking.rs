@@ -18,8 +18,15 @@ pub async fn register_track_remote(
     if !cfg.enabled || base.is_empty() || cfg.api_token.trim().is_empty() {
         return Ok(());
     }
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(5))
+    let (host, addrs) =
+        crate::tls::validate_outbound_http_url(base, crate::tls::allow_private_hosts()).await?;
+    let mut builder = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_secs(5));
+    if !addrs.is_empty() {
+        builder = builder.resolve_to_addrs(&host, &addrs);
+    }
+    let client = builder
         .build()
         .map_err(|e| ProtoError::Connection(e.to_string()))?;
     let resp = client
@@ -53,8 +60,15 @@ pub async fn pull_tracking_events_to_db(
     let cursor = db
         .get_tracker_cursor()
         .map_err(|e| ProtoError::Protocol(e.to_string()))?;
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(10))
+    let (host, addrs) =
+        crate::tls::validate_outbound_http_url(base, crate::tls::allow_private_hosts()).await?;
+    let mut builder = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_secs(10));
+    if !addrs.is_empty() {
+        builder = builder.resolve_to_addrs(&host, &addrs);
+    }
+    let client = builder
         .build()
         .map_err(|e| ProtoError::Connection(e.to_string()))?;
     let resp = client
@@ -98,18 +112,46 @@ pub fn correlate_inbound_message_tracking(
     subject: &str,
     sent_at: i64,
 ) -> Result<usize, CoreError> {
+    correlate_inbound_message_tracking_for_owner(
+        db,
+        "",
+        raw,
+        in_reply_to,
+        from_name,
+        from_addr,
+        subject,
+        sent_at,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn correlate_inbound_message_tracking_for_owner(
+    db: &MailDb,
+    owner_user_id: &str,
+    raw: &[u8],
+    in_reply_to: Option<&str>,
+    from_name: &str,
+    from_addr: &str,
+    subject: &str,
+    sent_at: i64,
+) -> Result<usize, CoreError> {
     let mut added = 0usize;
 
     if let Some(bounce) = parse_dsn_bounce(raw) {
         let track_id = bounce
             .original_message_id
             .as_deref()
-            .and_then(|mid| db.find_track_id_by_message_id(mid).ok().flatten())
+            .and_then(|mid| {
+                db.find_track_id_by_message_id_for_owner(owner_user_id, mid)
+                    .ok()
+                    .flatten()
+            })
             .or_else(|| {
-                bounce
-                    .final_recipient
-                    .as_deref()
-                    .and_then(|rcpt| db.find_latest_track_id_for_recipient(rcpt).ok().flatten())
+                bounce.final_recipient.as_deref().and_then(|rcpt| {
+                    db.find_latest_track_id_for_recipient_and_owner(owner_user_id, rcpt)
+                        .ok()
+                        .flatten()
+                })
             });
         if let Some(tid) = track_id {
             let detail = format!(
@@ -139,7 +181,7 @@ pub fn correlate_inbound_message_tracking(
     }
 
     if let Some(parent_mid) = in_reply_to
-        && let Some(tid) = db.find_track_id_by_message_id(parent_mid)?
+        && let Some(tid) = db.find_track_id_by_message_id_for_owner(owner_user_id, parent_mid)?
     {
         let sender = if from_name.is_empty() {
             from_addr

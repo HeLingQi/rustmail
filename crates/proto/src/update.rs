@@ -91,6 +91,18 @@ pub async fn check_for_update(
     .await
 }
 
+fn validated_redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 5 {
+            return attempt.error("重定向次数过多");
+        }
+        if let Err(e) = validate_update_url(attempt.url().as_str()) {
+            return attempt.error(e.to_string());
+        }
+        attempt.follow()
+    })
+}
+
 pub async fn check_for_update_for_os(
     current_version: &str,
     settings: &UpdateSettings,
@@ -111,6 +123,7 @@ pub async fn check_for_update_for_os(
     }
 
     let client = reqwest::Client::builder()
+        .redirect(validated_redirect_policy())
         .timeout(IO_TIMEOUT)
         .user_agent(format!("RustMail/{current_version}"))
         .build()
@@ -163,6 +176,8 @@ pub async fn check_for_update_for_os(
 
         let sum_text = String::from_utf8(sum_bytes)
             .map_err(|_| ProtoError::Protocol("SHA256SUMS.txt 不是有效 UTF-8".into()))?;
+        rustmail_core::update::verify_sha256sums_version(&sum_text, &release.version)
+            .map_err(ProtoError::Protocol)?;
         if let Some(asset_name) = release.asset_name.as_deref() {
             let sha = parse_sha256sums(&sum_text, asset_name).ok_or_else(|| {
                 ProtoError::Protocol(format!(
@@ -256,6 +271,7 @@ pub async fn download_and_verify_update(
     let tmp_path = dest_dir.join(format!(".{safe_name}.{}.part", uuid::Uuid::new_v4()));
 
     let client = reqwest::Client::builder()
+        .redirect(validated_redirect_policy())
         .timeout(std::time::Duration::from_secs(DOWNLOAD_TIMEOUT_SECS))
         .user_agent("RustMail-Updater")
         .build()
@@ -273,7 +289,7 @@ pub async fn download_and_verify_update(
         )));
     }
 
-    let mut file = File::create(&tmp_path).map_err(|e| ProtoError::Protocol(e.to_string()))?;
+    let mut file = create_part_file(&tmp_path)?;
     let mut hasher = Sha256::new();
     let mut total = 0u64;
 
@@ -320,6 +336,18 @@ pub async fn download_and_verify_update(
         ProtoError::Protocol(e.to_string())
     })?;
     Ok(final_path)
+}
+
+fn create_part_file(path: &Path) -> Result<File, ProtoError> {
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(path)
+        .map_err(|e| ProtoError::Protocol(e.to_string()))
 }
 
 fn sanitize_asset_filename(raw: &str) -> String {

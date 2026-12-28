@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onMounted, ref } from 'vue'
+import { onMounted, reactive, ref } from 'vue'
 import { api } from '@/api/client'
 import { useToastStore } from '@/stores/toast'
 import AppButton from '@/components/atoms/AppButton.vue'
@@ -12,6 +12,13 @@ import type { AiAuditLog, PendingAiApproval } from '@/types'
 const toast = useToastStore()
 const approvals = ref<PendingAiApproval[]>([])
 const logs = ref<AiAuditLog[]>([])
+const showHtmlMap = reactive<Record<string, boolean>>({})
+
+function wrapApprovalHtml(raw: string): string {
+  // Block remote images inside approval preview so opening it never leaks the reviewer's IP.
+  const csp = "default-src 'none'; style-src 'unsafe-inline'; img-src data:;"
+  return `<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="${csp}"></head><body>${raw}</body></html>`
+}
 
 const assistKind = ref('summarize')
 const subject = ref('')
@@ -102,8 +109,38 @@ onMounted(load)
               {{ a.status }}
             </AppBadge>
           </div>
-          <p class="text-ink-muted">来源：{{ a.client_name }} · 收件人：{{ a.draft.to_addrs.map((x) => x[1]).join(', ') }}</p>
-          <p class="text-ink-secondary line-clamp-3">{{ a.draft.text_body }}</p>
+          <div class="text-ink-muted space-y-0.5 break-all">
+            <p>来源：{{ a.client_name }} · 发件账号：<code>{{ a.account_id || '未指定' }}</code></p>
+            <p>收件人（To）：{{ a.draft.to_addrs.map((x) => x[1]).join(', ') }}</p>
+            <p v-if="a.draft.cc_addrs?.length" class="text-amber-700 dark:text-amber-300 font-medium">
+              抄送（Cc）：{{ a.draft.cc_addrs.map((x) => x[1]).join(', ') }}
+            </p>
+            <p v-if="a.draft.in_reply_to">回复引用（In-Reply-To）：<code>{{ a.draft.in_reply_to }}</code></p>
+            <p v-if="a.draft.attachments?.length" class="text-amber-700 dark:text-amber-300 font-medium">
+              附件：{{ a.draft.attachments.map((x) => x.filename).join(', ') }}
+            </p>
+          </div>
+          <pre class="p-2 rounded-inner bg-surface-1 hairline text-ink-secondary whitespace-pre-wrap font-sans max-h-48 overflow-y-auto">{{ a.draft.text_body || '(空纯文本)' }}</pre>
+          <div v-if="a.draft.html_body" class="space-y-1.5">
+            <div class="flex items-center justify-between text-amber-700 dark:text-amber-300">
+              <span>⚠ 此请求包含 HTML 正文，批准前请核验完整内容</span>
+              <button
+                type="button"
+                class="underline font-medium shrink-0"
+                @click="showHtmlMap[a.id] = !showHtmlMap[a.id]"
+              >
+                {{ showHtmlMap[a.id] ? '收起 HTML' : '查看 HTML 内容' }}
+              </button>
+            </div>
+            <iframe
+              v-if="showHtmlMap[a.id]"
+              class="w-full h-40 rounded-inner bg-white hairline"
+              sandbox=""
+              referrerpolicy="no-referrer"
+              :srcdoc="wrapApprovalHtml(a.draft.html_body)"
+              title="待审批 HTML 正文预览"
+            />
+          </div>
           <div v-if="a.status === 'pending'" class="flex gap-2">
             <AppButton size="sm" variant="primary" @click="approve(a.id)">批准并发送</AppButton>
             <AppButton size="sm" variant="danger" @click="reject(a.id)">拒绝</AppButton>

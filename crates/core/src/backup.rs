@@ -328,6 +328,14 @@ pub fn create_portable_bundle_zip(
 }
 
 pub fn restore_backup_zip(src_zip: &Path, target: &AppPaths) -> Result<BackupManifest, CoreError> {
+    restore_backup_zip_with_options(src_zip, target, true)
+}
+
+pub fn restore_backup_zip_with_options(
+    src_zip: &Path,
+    target: &AppPaths,
+    allow_encrypted_master_key: bool,
+) -> Result<BackupManifest, CoreError> {
     let file = File::open(src_zip)?;
     let mut archive = ZipArchive::new(file)
         .map_err(|e| CoreError::InvalidInput(format!("invalid backup zip: {e}")))?;
@@ -378,13 +386,18 @@ pub fn restore_backup_zip(src_zip: &Path, target: &AppPaths) -> Result<BackupMan
         None,
     }
     let pending_key = if archive.by_name(&enc_key_name).is_ok() {
+        if !allow_encrypted_master_key {
+            return Err(CoreError::InvalidInput(
+                "服务端不支持还原主密码加密密钥（master.key.enc）".into(),
+            ));
+        }
         let bytes = read_entry_bounded(&mut archive, &enc_key_name, 64 * 1024)?;
         let _: crate::vault::VaultEnvelope = serde_json::from_slice(&bytes).map_err(|e| {
             CoreError::InvalidInput(format!("invalid encrypted master key in backup: {e}"))
         })?;
         PendingRestoredKey::Encrypted(bytes)
     } else if archive.by_name(&plain_key_name).is_ok() {
-        let bytes = read_entry_bounded(&mut archive, &plain_key_name, 64)?;
+        let bytes = zeroize::Zeroizing::new(read_entry_bounded(&mut archive, &plain_key_name, 64)?);
         let arr: [u8; 32] = bytes
             .as_slice()
             .try_into()
@@ -398,7 +411,9 @@ pub fn restore_backup_zip(src_zip: &Path, target: &AppPaths) -> Result<BackupMan
     if let Some(parent) = target.db_path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let staging_db = target.db_path.with_extension("restore.tmp");
+    let staging_db = target
+        .db_path
+        .with_extension(format!("{}.restore.tmp", uuid::Uuid::new_v4()));
     let _ = fs::remove_file(&staging_db);
     let mut total_bytes = manifest_bytes.len() as u64;
 
@@ -433,6 +448,7 @@ pub fn restore_backup_zip(src_zip: &Path, target: &AppPaths) -> Result<BackupMan
     }
 
     fs::create_dir_all(&target.blobs_dir)?;
+    let mut restored_blobs = 0usize;
     for i in 0..archive.len() {
         let mut entry = archive
             .by_index(i)
@@ -444,23 +460,46 @@ pub fn restore_backup_zip(src_zip: &Path, target: &AppPaths) -> Result<BackupMan
         if let Some(rel_blob) = name.strip_prefix(&blobs_prefix)
             && !entry.is_dir()
         {
+            let expected_hash = validate_blob_rel_path(rel_blob)?;
             let remaining = MAX_TOTAL_RESTORE_BYTES.saturating_sub(total_bytes);
             let limit = MAX_BLOB_BYTES.min(remaining);
             let dest = target.blobs_dir.join(rel_blob);
             if let Some(parent) = dest.parent() {
                 fs::create_dir_all(parent)?;
             }
-            let tmp_blob = dest.with_extension("restore.tmp");
+            let tmp_blob = dest.with_extension(format!("{}.restore.tmp", uuid::Uuid::new_v4()));
             let copy_res = (|| -> Result<u64, CoreError> {
                 let mut out = File::create(&tmp_blob)?;
                 let (written, _) = copy_bounded_sha256(&mut entry, &mut out, limit)?;
                 out.sync_all()?;
+                drop(out);
+                // Verify decompressed payload is bounded and matches its content-addressed SHA-256.
+                let compressed = File::open(&tmp_blob)?;
+                let mut decoder = zstd::stream::read::Decoder::new(compressed)?;
+                let mut raw = Vec::new();
+                decoder
+                    .by_ref()
+                    .take(crate::blob::MAX_DECOMPRESSED_BLOB_BYTES.saturating_add(1))
+                    .read_to_end(&mut raw)?;
+                if raw.len() as u64 > crate::blob::MAX_DECOMPRESSED_BLOB_BYTES {
+                    return Err(CoreError::InvalidInput(
+                        "backup blob exceeds max decompressed size".into(),
+                    ));
+                }
+                let actual_hash = hex::encode(Sha256::digest(&raw));
+                if actual_hash != expected_hash {
+                    return Err(CoreError::IntegrityMismatch {
+                        expected: expected_hash.to_owned(),
+                        actual: actual_hash,
+                    });
+                }
                 Ok(written)
             })();
             match copy_res {
                 Ok(written) => {
                     fs::rename(&tmp_blob, &dest)?;
                     total_bytes = total_bytes.saturating_add(written);
+                    restored_blobs += 1;
                 }
                 Err(e) => {
                     let _ = fs::remove_file(&tmp_blob);
@@ -470,25 +509,67 @@ pub fn restore_backup_zip(src_zip: &Path, target: &AppPaths) -> Result<BackupMan
             }
         }
     }
-
-    // Remove stale WAL/SHM sidecars only after the staged DB and blobs are ready.
-    for suffix in ["-wal", "-shm"] {
-        let sidecar = PathBuf::from(format!("{}{}", target.db_path.display(), suffix));
-        if sidecar.exists() {
-            let _ = fs::remove_file(sidecar);
-        }
+    if restored_blobs != manifest.blob_count {
+        let _ = fs::remove_file(&staging_db);
+        return Err(CoreError::InvalidInput(format!(
+            "backup blob count mismatch (expected {}, got {restored_blobs})",
+            manifest.blob_count
+        )));
     }
-    fs::rename(&staging_db, &target.db_path)?;
+
+    // Use SQLite online backup API so live WAL readers/writers are never corrupted by unlink+rename.
+    if target.db_path.exists() {
+        let bk_res = (|| -> Result<(), CoreError> {
+            let src_conn = rusqlite::Connection::open(&staging_db)?;
+            let mut dst_conn = rusqlite::Connection::open(&target.db_path)?;
+            dst_conn.busy_timeout(std::time::Duration::from_millis(5000))?;
+            let backup = rusqlite::backup::Backup::new(&src_conn, &mut dst_conn)?;
+            backup.run_to_completion(128, std::time::Duration::from_millis(10), None)?;
+            Ok(())
+        })();
+        let _ = fs::remove_file(&staging_db);
+        bk_res?;
+    } else {
+        fs::rename(&staging_db, &target.db_path).inspect_err(|_| {
+            let _ = fs::remove_file(&staging_db);
+        })?;
+    }
     match pending_key {
         PendingRestoredKey::Encrypted(bytes) => {
             crate::storage::apply_restored_encrypted_key(target, &bytes)?;
         }
         PendingRestoredKey::Plain(arr) => {
-            let _ = crate::storage::disable_master_password(target, &MasterKey::from_bytes(arr))?;
+            let key = MasterKey::from_bytes(arr);
+            let _ = crate::storage::disable_master_password(target, &key)?;
         }
         PendingRestoredKey::None => {}
     }
     Ok(manifest)
+}
+
+fn validate_blob_rel_path(rel_blob: &str) -> Result<&str, CoreError> {
+    let Some((prefix, file)) = rel_blob.split_once('/') else {
+        return Err(CoreError::InvalidInput(format!(
+            "invalid blob path in backup: {rel_blob}"
+        )));
+    };
+    if file.contains('/') {
+        return Err(CoreError::InvalidInput(format!(
+            "invalid blob path in backup: {rel_blob}"
+        )));
+    }
+    let Some(hash) = file.strip_suffix(".zst") else {
+        return Err(CoreError::InvalidInput(format!(
+            "invalid blob extension in backup: {rel_blob}"
+        )));
+    };
+    crate::blob::validate_blob_hash(hash)?;
+    if prefix != &hash[..2] {
+        return Err(CoreError::InvalidInput(format!(
+            "mismatched blob prefix in backup: {rel_blob}"
+        )));
+    }
+    Ok(hash)
 }
 
 fn sha256_file(path: &Path) -> Result<String, CoreError> {
@@ -557,10 +638,14 @@ fn collect_files(
 ) -> Result<(), CoreError> {
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
+        let ft = entry.file_type()?;
+        if ft.is_symlink() {
+            continue;
+        }
         let path = entry.path();
-        if path.is_dir() {
+        if ft.is_dir() {
             collect_files(root, &path, out)?;
-        } else if path.is_file() {
+        } else if ft.is_file() {
             let rel = path
                 .strip_prefix(root)
                 .map_err(|e| CoreError::Io(std::io::Error::other(e.to_string())))?;

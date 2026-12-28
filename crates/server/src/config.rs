@@ -30,6 +30,8 @@ pub struct HttpConfig {
     #[serde(default)]
     pub trust_proxy: bool,
     #[serde(default)]
+    pub allow_private_mail_hosts: bool,
+    #[serde(default)]
     pub tls: Option<TlsConfig>,
 }
 
@@ -39,6 +41,7 @@ impl Default for HttpConfig {
             bind_addr: default_bind_addr(),
             public_base_url: default_public_base_url(),
             trust_proxy: false,
+            allow_private_mail_hosts: false,
             tls: None,
         }
     }
@@ -162,6 +165,8 @@ pub struct McpServerSettings {
     pub enabled: bool,
     #[serde(default)]
     pub bearer_token: String,
+    #[serde(default)]
+    pub owner_user_id: String,
     #[serde(default = "default_true")]
     pub loopback_only: bool,
 }
@@ -171,6 +176,7 @@ impl Default for McpServerSettings {
         Self {
             enabled: false,
             bearer_token: String::new(),
+            owner_user_id: String::new(),
             loopback_only: true,
         }
     }
@@ -277,6 +283,15 @@ impl ServerConfig {
         if let Ok(v) = std::env::var("OAUTH_ALLOWED_UIDS") {
             self.auth.oauth.allowed_uids = parse_uid_list(&v);
         }
+        if let Ok(v) = std::env::var("RUSTMAIL_ALLOW_PRIVATE_MAIL_HOSTS") {
+            self.server.allow_private_mail_hosts =
+                matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes");
+        }
+        if let Ok(v) = std::env::var("RUSTMAIL_MCP_OWNER_USER_ID")
+            && !v.trim().is_empty()
+        {
+            self.mcp.owner_user_id = v.trim().to_owned();
+        }
         self.server.public_base_url = self.server.public_base_url.trim_end_matches('/').to_owned();
         self.auth.oauth.issuer = self.auth.oauth.issuer.trim_end_matches('/').to_owned();
     }
@@ -307,6 +322,9 @@ impl ServerConfig {
         }
         if self.mcp.enabled && self.mcp.bearer_token.trim().is_empty() {
             return Err("启用 mcp.enabled 时必须配置 mcp.bearer_token".into());
+        }
+        if self.mcp.enabled && self.mcp.owner_user_id.trim().is_empty() {
+            return Err("启用 mcp.enabled 时必须配置 mcp.owner_user_id 以隔离租户数据".into());
         }
         if let Some(tls) = &self.server.tls
             && (!tls.cert_file.is_file() || !tls.key_file.is_file())

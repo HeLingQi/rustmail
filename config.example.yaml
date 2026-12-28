@@ -13,6 +13,7 @@ server:
   bind_addr: "0.0.0.0:8080"
   public_base_url: "http://localhost:8080"
   trust_proxy: false
+  allow_private_mail_hosts: false
   # tls:
   #   cert_file: "/etc/rustmail/fullchain.pem"
   #   key_file: "/etc/rustmail/privkey.pem"
@@ -37,4 +38,5 @@ tracking:
 mcp:
   enabled: false
   bearer_token: ""
+  owner_user_id: ""
   loopback_only: true

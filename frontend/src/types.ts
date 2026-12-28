@@ -37,6 +37,12 @@ export interface AccountConfig {
   oauth_client_id: string | null
 }
 
+export interface PresetAuthGuide {
+  steps: string[]
+  help_url: string
+  help_label: string
+}
+
 export interface ProviderPreset {
   id: string
   label: string
@@ -53,6 +59,10 @@ export interface ProviderPreset {
   auth_mode: 'password' | 'oauth2'
   guide_steps: string[]
   help_url: string
+  auth_guides?: {
+    password?: PresetAuthGuide | null
+    oauth2?: PresetAuthGuide | null
+  }
 }
 
 export interface DiscoverAccountResponse {
@@ -267,8 +277,12 @@ export interface PendingAiApproval {
   account_id: string | null
   draft: {
     to_addrs: [string, string][]
+    cc_addrs?: [string, string][]
+    in_reply_to?: string | null
+    attachments?: { filename: string }[]
     subject: string
     text_body: string
+    html_body?: string | null
   }
   reason: string | null
   status: 'pending' | 'approved' | 'rejected' | 'sent' | 'failed'

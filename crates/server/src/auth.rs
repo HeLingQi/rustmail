@@ -17,6 +17,7 @@ use crate::state::AppState;
 
 pub const SESSION_COOKIE_NAME: &str = "rustmail_sid";
 pub const OAUTH_NONCE_COOKIE_NAME: &str = "rustmail_oauth_nonce";
+pub const MAILBOX_OAUTH_COOKIE_NAME: &str = "rustmail_mailbox_oauth_nonce";
 pub const CSRF_HEADER_NAME: &str = "x-csrf-token";
 
 pub fn generate_random_token() -> Result<String, String> {
@@ -76,6 +77,22 @@ pub fn build_oauth_nonce_cookie(nonce: &str, secure: bool) -> HeaderValue {
     HeaderValue::from_str(&val).expect("valid oauth nonce cookie")
 }
 
+pub fn build_mailbox_oauth_cookie(nonce: &str, secure: bool) -> HeaderValue {
+    let sec = if secure { "; Secure" } else { "" };
+    let val = format!(
+        "{MAILBOX_OAUTH_COOKIE_NAME}={nonce}; HttpOnly; SameSite=Lax; Path=/api/oauth; Max-Age=600{sec}"
+    );
+    HeaderValue::from_str(&val).expect("valid mailbox oauth cookie header")
+}
+
+pub fn build_clear_mailbox_oauth_cookie(secure: bool) -> HeaderValue {
+    let sec = if secure { "; Secure" } else { "" };
+    let val = format!(
+        "{MAILBOX_OAUTH_COOKIE_NAME}=; HttpOnly; SameSite=Lax; Path=/api/oauth; Max-Age=0{sec}"
+    );
+    HeaderValue::from_str(&val).expect("valid clear mailbox oauth cookie header")
+}
+
 pub fn build_clear_oauth_nonce_cookie(secure: bool) -> HeaderValue {
     let sec = if secure { "; Secure" } else { "" };
     let val = format!(
@@ -86,7 +103,10 @@ pub fn build_clear_oauth_nonce_cookie(secure: bool) -> HeaderValue {
 
 pub fn check_same_origin(headers: &HeaderMap, expected_origin: &str) -> bool {
     let Some(origin) = headers.get(ORIGIN).and_then(|v| v.to_str().ok()) else {
-        return true;
+        return !headers
+            .get("sec-fetch-site")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|s| s.trim().eq_ignore_ascii_case("cross-site"));
     };
     let origin = origin.trim().trim_end_matches('/');
     let expected = expected_origin.trim().trim_end_matches('/');
@@ -96,7 +116,9 @@ pub fn check_same_origin(headers: &HeaderMap, expected_origin: &str) -> bool {
     if let Some(host) = headers
         .get(axum::http::header::HOST)
         .and_then(|v| v.to_str().ok())
-        && let Some((_, orig_host)) = origin.split_once("://")
+        && let Some((orig_scheme, orig_host)) = origin.split_once("://")
+        && let Some((exp_scheme, _)) = expected.split_once("://")
+        && orig_scheme.eq_ignore_ascii_case(exp_scheme)
         && orig_host.eq_ignore_ascii_case(host.trim())
     {
         return true;

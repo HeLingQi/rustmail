@@ -69,7 +69,7 @@ fn with_security_headers(mut resp: Response) -> Response {
 
 fn is_loopback_host_header(headers: &HeaderMap) -> bool {
     let Some(raw) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) else {
-        return true;
+        return false;
     };
     let host = raw.trim().to_ascii_lowercase();
     let hostname = if let Some(rest) = host.strip_prefix('[') {
@@ -124,6 +124,9 @@ async fn handle_mcp_post(
 }
 
 fn verify_bearer(headers: &HeaderMap, expected: &str) -> bool {
+    if expected.is_empty() {
+        return false;
+    }
     let Some(raw) = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())

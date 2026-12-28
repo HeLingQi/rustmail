@@ -124,6 +124,8 @@ impl AppPaths {
         let data_dir = data_dir.into();
         let blobs_dir = data_dir.join("blobs");
         fs::create_dir_all(&blobs_dir)?;
+        set_dir_mode_0700(&data_dir)?;
+        set_dir_mode_0700(&blobs_dir)?;
         Ok(Self {
             db_path: data_dir.join("rustmail.db"),
             key_path: data_dir.join("master.key"),
@@ -223,8 +225,9 @@ impl KeyStoreBackend for FileKeyStore {
         if !self.key_path.exists() {
             return Ok(None);
         }
-        let bytes = fs::read(&self.key_path)?;
+        let bytes = zeroize::Zeroizing::new(fs::read(&self.key_path)?);
         let arr: [u8; 32] = bytes
+            .as_slice()
             .try_into()
             .map_err(|_| CoreError::Crypto("invalid master key length on disk".into()))?;
         Ok(Some(MasterKey::from_bytes(arr)))
@@ -234,7 +237,9 @@ impl KeyStoreBackend for FileKeyStore {
         if let Some(parent) = self.key_path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let tmp = self.key_path.with_extension("tmp");
+        let tmp = self
+            .key_path
+            .with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
         write_restricted_file(&tmp, key.as_bytes())?;
         if let Err(err) = fs::rename(&tmp, &self.key_path) {
             let _ = fs::remove_file(&tmp);
@@ -255,9 +260,9 @@ pub fn load_or_create_master_key(store: &dyn KeyStoreBackend) -> Result<MasterKe
     if let Some(existing) = store.load_master_key(DEFAULT_KEY_ACCOUNT)? {
         return Ok(existing);
     }
-    let mut raw = [0u8; 32];
-    getrandom::fill(&mut raw).map_err(|e| CoreError::Crypto(format!("rng failed: {e}")))?;
-    let key = MasterKey::from_bytes(raw);
+    let mut raw = zeroize::Zeroizing::new([0u8; 32]);
+    getrandom::fill(raw.as_mut()).map_err(|e| CoreError::Crypto(format!("rng failed: {e}")))?;
+    let key = MasterKey::from_bytes(*raw);
     store.save_master_key(DEFAULT_KEY_ACCOUNT, &key)?;
     Ok(key)
 }
@@ -318,8 +323,9 @@ pub fn unlock_with_master_password(
     let raw = fs::read_to_string(&paths.enc_key_path)?;
     let env: VaultEnvelope = serde_json::from_str(&raw)
         .map_err(|e| CoreError::Crypto(format!("invalid encrypted master key: {e}")))?;
-    let bytes = decrypt_with_password(password, &env)?;
+    let bytes = zeroize::Zeroizing::new(decrypt_with_password(password, &env)?);
     let arr: [u8; 32] = bytes
+        .as_slice()
         .try_into()
         .map_err(|_| CoreError::Crypto("invalid decrypted master key length".into()))?;
     Ok(MasterKey::from_bytes(arr))
@@ -330,13 +336,17 @@ pub fn enable_master_password(
     key: &MasterKey,
     password: &str,
 ) -> Result<(), CoreError> {
-    if password.trim().len() < 6 {
-        return Err(CoreError::InvalidInput("主密码长度至少需要 6 位".into()));
+    if password.trim().chars().count() < 8 {
+        return Err(CoreError::InvalidInput(
+            "主密码长度至少需要 8 位字符".into(),
+        ));
     }
     let env = encrypt_with_password(password, key.as_bytes())?;
     let json = serde_json::to_string(&env)
         .map_err(|e| CoreError::Crypto(format!("serialize encrypted master key: {e}")))?;
-    let tmp = paths.enc_key_path.with_extension("enc.tmp");
+    let tmp = paths
+        .enc_key_path
+        .with_extension(format!("enc.{}.tmp", uuid::Uuid::new_v4()));
     write_restricted_file(&tmp, json.as_bytes())?;
     if let Err(err) = fs::rename(&tmp, &paths.enc_key_path) {
         let _ = fs::remove_file(&tmp);
@@ -354,7 +364,9 @@ pub fn apply_restored_encrypted_key(paths: &AppPaths, enc_json: &[u8]) -> Result
     let _: VaultEnvelope = serde_json::from_slice(enc_json).map_err(|e| {
         CoreError::InvalidInput(format!("invalid encrypted master key in backup: {e}"))
     })?;
-    let tmp = paths.enc_key_path.with_extension("enc.restore.tmp");
+    let tmp = paths
+        .enc_key_path
+        .with_extension(format!("enc.{}.restore.tmp", uuid::Uuid::new_v4()));
     write_restricted_file(&tmp, enc_json)?;
     if let Err(err) = fs::rename(&tmp, &paths.enc_key_path) {
         let _ = fs::remove_file(&tmp);
@@ -396,15 +408,45 @@ pub fn disable_master_password(
     Ok(mode)
 }
 
+/// Creates a randomly named `0o600` (on Unix) temporary file using `create_new(true)`
+/// to prevent symlink following and world-readable leakage in shared temp directories.
+pub fn write_restricted_temp_file(
+    dir: &Path,
+    prefix: &str,
+    ext: &str,
+    data: &[u8],
+) -> Result<PathBuf, CoreError> {
+    let clean_ext = ext.trim_start_matches('.');
+    let name = if clean_ext.is_empty() {
+        format!("{prefix}-{}", uuid::Uuid::new_v4())
+    } else {
+        format!("{prefix}-{}.{clean_ext}", uuid::Uuid::new_v4())
+    };
+    let path = dir.join(name);
+    write_restricted_file(&path, data)?;
+    Ok(path)
+}
+
 #[cfg(unix)]
-fn write_restricted_file(path: &Path, data: &[u8]) -> Result<(), CoreError> {
+fn set_dir_mode_0700(dir: &Path) -> Result<(), CoreError> {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn set_dir_mode_0700(_dir: &Path) -> Result<(), CoreError> {
+    Ok(())
+}
+
+#[cfg(unix)]
+pub fn write_restricted_file(path: &Path, data: &[u8]) -> Result<(), CoreError> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
 
     let mut file = fs::OpenOptions::new()
         .write(true)
-        .create(true)
-        .truncate(true)
+        .create_new(true)
         .mode(0o600)
         .open(path)?;
     file.write_all(data)?;
@@ -413,8 +455,14 @@ fn write_restricted_file(path: &Path, data: &[u8]) -> Result<(), CoreError> {
 }
 
 #[cfg(not(unix))]
-fn write_restricted_file(path: &Path, data: &[u8]) -> Result<(), CoreError> {
-    fs::write(path, data)?;
+pub fn write_restricted_file(path: &Path, data: &[u8]) -> Result<(), CoreError> {
+    use std::io::Write;
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)?;
+    file.write_all(data)?;
+    file.sync_all()?;
     Ok(())
 }
 

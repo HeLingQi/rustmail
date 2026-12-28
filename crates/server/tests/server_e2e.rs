@@ -339,6 +339,15 @@ struct TestHarness {
 
 impl TestHarness {
     async fn new(seed_demo: bool, cookie_secure: bool, limiter_max: usize) -> Self {
+        Self::new_with_admin_uids(seed_demo, cookie_secure, limiter_max, Vec::new()).await
+    }
+
+    async fn new_with_admin_uids(
+        seed_demo: bool,
+        cookie_secure: bool,
+        limiter_max: usize,
+        admin_uids: Vec<u64>,
+    ) -> Self {
         let mock = MockConnectServer::start().await;
         let dir = std::env::temp_dir().join(format!("rustmail-srv-e2e-{}", Uuid::new_v4()));
         let paths = AppPaths::from_data_dir(&dir).unwrap();
@@ -359,12 +368,15 @@ impl TestHarness {
         cfg.auth.oauth.client_secret = MOCK_CLIENT_SECRET.into();
         cfg.auth.oauth.redirect_uri = MOCK_REDIRECT_URI.into();
         cfg.auth.oauth.scope = "user.read".into();
+        cfg.auth.oauth.admin_uids = admin_uids;
 
         let (events_tx, _) = broadcast::channel(64);
+        rustmail_proto::tls::set_allow_private_hosts(true);
         let state = Arc::new(AppState {
             config: cfg,
             paths,
-            master_key: MasterKey::from_bytes([0x42u8; 32]),
+            master_key: std::sync::RwLock::new(MasterKey::from_bytes([0x42u8; 32])),
+            restore_lock: Mutex::new(()),
             cookie_secure,
             connect_client: ConnectClient::new().unwrap(),
             connect_flows: Mutex::new(HashMap::new()),
@@ -375,6 +387,7 @@ impl TestHarness {
             oauth_flows: Mutex::new(HashMap::new()),
             oauth_results: Mutex::new(HashMap::new()),
             sync_interval_secs: AtomicU64::new(300),
+            tracking_enabled: std::sync::atomic::AtomicBool::new(true),
             tracking_secret: Mutex::new(tracking_secret.clone()),
             demo_mode: seed_demo,
         });
@@ -469,6 +482,7 @@ impl TestHarness {
             )
             .await;
         assert_eq!(st, StatusCode::FOUND);
+        let ticket_nonce_pair = Self::cookie_pair(&Self::extract_cookie_header(&hdrs));
         let loc = hdrs.get(header::LOCATION).unwrap().to_str().unwrap();
         let ticket = loc
             .strip_prefix("/#oauth_ticket=")
@@ -478,7 +492,7 @@ impl TestHarness {
             .json_req(
                 Method::POST,
                 "/api/v1/auth/oauth/exchange",
-                None,
+                Some(&ticket_nonce_pair),
                 None,
                 Some(json!({ "ticket": ticket })),
             )
@@ -651,23 +665,32 @@ async fn connect_oauth_security_legacy_404_and_logout_revoke() {
         .await;
     assert_eq!(st, StatusCode::FOUND);
     assert_eq!(hdrs.get(header::CACHE_CONTROL).unwrap(), "no-store");
-    let cleared = hdrs.get(header::SET_COOKIE).unwrap().to_str().unwrap();
-    assert!(cleared.contains("Max-Age=0"));
+    let ticket_nonce_cookie = TestHarness::cookie_pair(&TestHarness::extract_cookie_header(&hdrs));
     let loc = hdrs.get(header::LOCATION).unwrap().to_str().unwrap();
     assert!(!loc.contains("access_token"));
     let ticket = loc.strip_prefix("/#oauth_ticket=").unwrap();
 
-    // Ticket exchange succeeds once and rejects replay.
+    // Ticket exchange succeeds once (with matching nonce cookie) and rejects replay.
     let (st, hdrs, ex) = h
         .json_req(
             Method::POST,
             "/api/v1/auth/oauth/exchange",
-            None,
+            Some(&ticket_nonce_cookie),
             None,
             Some(json!({ "ticket": ticket })),
         )
         .await;
     assert_eq!(st, StatusCode::OK);
+    let set_cookies: Vec<&str> = hdrs
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .collect();
+    assert!(
+        set_cookies
+            .iter()
+            .any(|c| c.contains("rustmail_oauth_nonce=") && c.contains("Max-Age=0"))
+    );
     let session_cookie = TestHarness::cookie_pair(&TestHarness::extract_cookie_header(&hdrs));
     let csrf = ex["csrf_token"].as_str().unwrap().to_owned();
 
@@ -758,7 +781,7 @@ async fn connect_oauth_security_legacy_404_and_logout_revoke() {
 
 #[tokio::test]
 async fn legacy_email_migration_collision_and_multi_user_isolation() {
-    let h = TestHarness::new(true, false, 50).await;
+    let h = TestHarness::new_with_admin_uids(true, false, 50, vec![101]).await;
     let legacy_id = "legacy-alice-id".to_owned();
     {
         let db = MailDb::open(&h.state.paths.db_path).unwrap();
@@ -1239,7 +1262,34 @@ async fn end_to_end_mail_crm_campaign_tracking_ai_and_backup() {
         .json_req(Method::GET, "/api/presets", Some(&cookie), None, None)
         .await;
     assert_eq!(st, StatusCode::OK);
-    assert!(!presets["presets"].as_array().unwrap().is_empty());
+    let preset_arr = presets["presets"].as_array().unwrap();
+    assert!(!preset_arr.is_empty());
+    let gmail_preset = preset_arr.iter().find(|p| p["id"] == "gmail").unwrap();
+    assert!(
+        gmail_preset["auth_guides"]["oauth2"]["help_url"]
+            .as_str()
+            .unwrap()
+            .contains("console.cloud.google.com")
+    );
+    assert!(
+        gmail_preset["auth_guides"]["password"]["help_url"]
+            .as_str()
+            .unwrap()
+            .contains("myaccount.google.com/apppasswords")
+    );
+    let outlook_preset = preset_arr.iter().find(|p| p["id"] == "outlook").unwrap();
+    assert!(
+        outlook_preset["auth_guides"]["oauth2"]["help_url"]
+            .as_str()
+            .unwrap()
+            .contains("portal.azure.com")
+    );
+    assert!(
+        outlook_preset["auth_guides"]["password"]["help_url"]
+            .as_str()
+            .unwrap()
+            .contains("account.live.com/proofs/manage/additional")
+    );
 
     // Email provider auto-discovery (known domains + strict validation).
     let (st, _, d126) = h
@@ -1636,4 +1686,399 @@ async fn real_tcp_listener_serves_sse_stream() {
     assert!(ev_text.contains("acc-mine"));
     assert!(!ev_text.contains("acc-other"));
     server.abort();
+}
+
+#[tokio::test]
+async fn security_regressions_campaign_rules_mcp_pagination_oauth_and_ssrf() {
+    // H-01: When OAUTH_ADMIN_UIDS is configured, first non-listed user stays Member.
+    let h = TestHarness::new_with_admin_uids(false, false, 100, vec![999]).await;
+    h.mock.set_user(MockUser {
+        uid: 10,
+        name: "first".into(),
+        screen_name: "First".into(),
+        mail: "first@example.com".into(),
+        role: "member".into(),
+    });
+    h.mock.set_user(MockUser {
+        uid: 20,
+        name: "second".into(),
+        screen_name: "Second".into(),
+        mail: "second@example.com".into(),
+        role: "member".into(),
+    });
+    let (u1_cookie, u1_csrf, u1) = h.login_via_connect(10).await;
+    assert_eq!(u1["role"], "member");
+    let u1_id = u1["id"].as_str().unwrap().to_owned();
+    let (u2_cookie, u2_csrf, u2) = h.login_via_connect(20).await;
+    let u2_id = u2["id"].as_str().unwrap().to_owned();
+
+    // H-02: /api/v1/auth/oauth/exchange without nonce cookie returns 403.
+    let (sc, _, p) = h.start_oauth().await;
+    let code = h
+        .mock
+        .issue_code(10, p["code_challenge"].clone(), p["redirect_uri"].clone());
+    let (st, hdrs, _) = h
+        .send(
+            Request::builder()
+                .uri(format!(
+                    "/api/v1/auth/oauth/callback?code={code}&state={}",
+                    p["state"]
+                ))
+                .header(header::COOKIE, TestHarness::cookie_pair(&sc))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(st, StatusCode::FOUND);
+    let ticket = hdrs
+        .get(header::LOCATION)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .strip_prefix("/#oauth_ticket=")
+        .unwrap();
+    let (st, _, _) = h
+        .json_req(
+            Method::POST,
+            "/api/v1/auth/oauth/exchange",
+            None,
+            None,
+            Some(json!({ "ticket": ticket })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // H-02: /api/oauth/callback without mailbox oauth cookie is rejected.
+    let (st, _, oa) = h
+        .json_req(
+            Method::POST,
+            "/api/oauth/start",
+            Some(&u1_cookie),
+            Some(&u1_csrf),
+            Some(json!({ "provider": "gmail", "client_id": "cid-1" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let oa_url = oa["authorize_url"].as_str().unwrap();
+    let oa_state = parse_query(oa_url).remove("state").unwrap();
+    let (st, _, _) = h
+        .send(
+            Request::builder()
+                .uri(format!("/api/oauth/callback?code=abc&state={oa_state}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // Create accounts for u1 and u2.
+    let acc_cfg = json!({
+        "protocol": "imap",
+        "imap_host": "imap.example.com",
+        "imap_port": 993,
+        "imap_tls": "implicit_tls",
+        "pop3_host": "pop.example.com",
+        "pop3_port": 995,
+        "pop3_tls": "implicit_tls",
+        "smtp_host": "smtp.example.com",
+        "smtp_port": 465,
+        "smtp_tls": "implicit_tls",
+        "username": "u1@example.com",
+        "auth_mode": "password",
+        "keep_on_server": true
+    });
+    let (st, _, a1) = h
+        .json_req(
+            Method::POST,
+            "/api/accounts",
+            Some(&u1_cookie),
+            Some(&u1_csrf),
+            Some(json!({ "name": "U1", "email": "u1@example.com", "config": acc_cfg, "password": "pw1", "enabled": false })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let a1_id = a1["id"].as_str().unwrap().to_owned();
+    let (st, _, a2) = h
+        .json_req(
+            Method::POST,
+            "/api/accounts",
+            Some(&u2_cookie),
+            Some(&u2_csrf),
+            Some(json!({ "name": "U2", "email": "u2@example.com", "config": acc_cfg, "password": "pw2", "enabled": false })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let a2_id = a2["id"].as_str().unwrap().to_owned();
+
+    // C-01: Campaign attachment_column is rejected with 400.
+    let (st, _, _) = h
+        .json_req(
+            Method::POST,
+            "/api/campaigns",
+            Some(&u1_cookie),
+            Some(&u1_csrf),
+            Some(json!({
+                "account_id": a1_id,
+                "name": "evil",
+                "mode": "individual",
+                "config": {
+                    "subject_template": "hi",
+                    "html_template": "",
+                    "text_template": "hi",
+                    "attachment_column": "att"
+                },
+                "headers": ["email", "att"],
+                "rows": [{ "email": "evil@example.com", "att": "/etc/passwd" }],
+                "email_column": "email"
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // C-02: Rule referencing another user's folder is rejected.
+    let u2_folder = {
+        let db = MailDb::open(&h.state.paths.db_path).unwrap();
+        db.find_folder_by_role(&a2_id, rustmail_core::model::FolderRole::Inbox)
+            .unwrap()
+            .unwrap()
+    };
+    let (st, _, _) = h
+        .json_req(
+            Method::POST,
+            "/api/rules",
+            Some(&u1_cookie),
+            Some(&u1_csrf),
+            Some(json!({
+                "id": "",
+                "name": "cross",
+                "account_id": null,
+                "mode": "any",
+                "conditions": [{ "field": "subject", "op": "contains", "value": "a" }],
+                "actions": [{ "move_to_folder": u2_folder }],
+                "enabled": true,
+                "priority": 10
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+
+    // C-04: Huge page number in threaded listing returns empty 200 without OOM/panic.
+    let u1_folder = {
+        let db = MailDb::open(&h.state.paths.db_path).unwrap();
+        db.find_folder_by_role(&a1_id, rustmail_core::model::FolderRole::Inbox)
+            .unwrap()
+            .unwrap()
+    };
+    let (st, _, paged) = h
+        .json_req(
+            Method::GET,
+            &format!(
+                "/api/messages?folder_id={u1_folder}&threaded=true&page=999999999&page_size=200"
+            ),
+            Some(&u1_cookie),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(paged["items"].as_array().unwrap().len(), 0);
+
+    // H-03: SSRF validator blocks loopback/private/metadata IPs and IPv4-mapped IPv6.
+    for ip in [
+        "127.0.0.1",
+        "10.0.0.1",
+        "192.168.1.1",
+        "169.254.169.254",
+        "100.64.0.1",
+        "::1",
+        "::ffff:127.0.0.1",
+        "fe80::1",
+        "fc00::1",
+    ] {
+        assert!(
+            rustmail_proto::tls::is_forbidden_ip(ip.parse().unwrap()),
+            "expected {ip} to be forbidden"
+        );
+    }
+
+    // H-03: test_connection and PUT account refuse to reuse stored secret when host, port, or TLS weakens.
+    let mut modified_cfg = acc_cfg.clone();
+    modified_cfg["imap_host"] = json!("attacker.example");
+    modified_cfg["imap_tls"] = json!("plain");
+    let (st, _, res) = h
+        .json_req(
+            Method::POST,
+            "/api/accounts/test",
+            Some(&u1_cookie),
+            Some(&u1_csrf),
+            Some(json!({ "account_id": a1_id, "config": modified_cfg })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(res["ok"], false);
+    let (st, _, _) = h
+        .json_req(
+            Method::PUT,
+            &format!("/api/accounts/{a1_id}"),
+            Some(&u1_cookie),
+            Some(&u1_csrf),
+            Some(json!({ "name": "U1", "email": "u1@example.com", "config": modified_cfg, "enabled": false })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    let mut port_changed_cfg = acc_cfg.clone();
+    port_changed_cfg["imap_port"] = json!(143);
+    let (st, _, res) = h
+        .json_req(
+            Method::POST,
+            "/api/accounts/test",
+            Some(&u1_cookie),
+            Some(&u1_csrf),
+            Some(json!({ "account_id": a1_id, "config": port_changed_cfg })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(res["ok"], false);
+
+    // M-01: Inbound tracking correlation does not leak across owners.
+    {
+        let mut db = MailDb::open(&h.state.paths.db_path).unwrap();
+        db.insert_message(&rustmail_core::db::NewMessage {
+            id: "msg-trk-u1",
+            account_id: &a1_id,
+            folder_id: &u1_folder,
+            message_id: "<m-trk-u1@example.com>",
+            thread_id: "<m-trk-u1@example.com>",
+            in_reply_to: None,
+            from_name: "U1",
+            from_addr: "u1@example.com",
+            to_addrs: &["shared@example.com".to_owned()],
+            cc_addrs: &[],
+            subject: "Secret U1",
+            snippet: "Secret",
+            text_body: "Secret",
+            html_body: None,
+            raw_blob_hash: None,
+            sent_at: 100,
+            size_bytes: 10,
+            is_read: true,
+            is_flagged: false,
+            track_id: Some("trk-u1"),
+            attachments: &[],
+        })
+        .unwrap();
+        let dsn_raw = b"From: MAILER-DAEMON@example.com\r\nSubject: Delivery Status Notification\r\nContent-Type: message/delivery-status\r\n\r\nAction: failed\r\nStatus: 5.1.1\r\nFinal-Recipient: rfc822; shared@example.com\r\n";
+        let added = rustmail_proto::tracking::correlate_inbound_message_tracking_for_owner(
+            &db,
+            &u2_id,
+            dsn_raw,
+            None,
+            "mailer-daemon",
+            "mailer-daemon@example.com",
+            "Delivery Status Notification",
+            200,
+        )
+        .unwrap();
+        assert_eq!(added, 0);
+        // Same owner does correlate.
+        let added_own = rustmail_proto::tracking::correlate_inbound_message_tracking_for_owner(
+            &db,
+            &u1_id,
+            dsn_raw,
+            None,
+            "mailer-daemon",
+            "mailer-daemon@example.com",
+            "Delivery Status Notification",
+            201,
+        )
+        .unwrap();
+        assert_eq!(added_own, 1);
+    }
+
+    // C-03 & H-05: MCP server enforces tenant isolation and Fail-Closed loopback checks.
+    {
+        let mcp =
+            rustmail_ai::mcp::McpServer::new_for_user(h.state.paths.db_path.clone(), u1_id.clone());
+        let resp = mcp
+            .handle_jsonrpc(
+                "agent",
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": { "name": "list_accounts", "arguments": {} }
+                })
+                .to_string(),
+            )
+            .unwrap();
+        let txt = resp["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(txt.contains(&a1_id));
+        assert!(!txt.contains(&a2_id));
+
+        let db = MailDb::open(&h.state.paths.db_path).unwrap();
+        assert_eq!(db.list_ai_audit_logs_for_user(&u1_id, 10).unwrap().len(), 1);
+        assert!(
+            db.list_ai_audit_logs_for_user(&u2_id, 10)
+                .unwrap()
+                .is_empty()
+        );
+    }
+    let mut mcp_cfg = h.state.config.clone();
+    mcp_cfg.mcp.enabled = true;
+    mcp_cfg.mcp.bearer_token = "tok-secret".into();
+    mcp_cfg.mcp.owner_user_id = u1_id;
+    mcp_cfg.mcp.loopback_only = true;
+    let mcp_state = Arc::new(AppState {
+        config: mcp_cfg,
+        paths: h.state.paths.clone(),
+        master_key: std::sync::RwLock::new(h.state.master_key()),
+        restore_lock: Mutex::new(()),
+        cookie_secure: false,
+        connect_client: ConnectClient::new().unwrap(),
+        connect_flows: Mutex::new(HashMap::new()),
+        connect_tickets: Mutex::new(HashMap::new()),
+        events_tx: h.state.events_tx.clone(),
+        login_limiter: LoginRateLimiter::new(Duration::from_secs(60), 50),
+        campaign_cancels: Mutex::new(HashMap::new()),
+        oauth_flows: Mutex::new(HashMap::new()),
+        oauth_results: Mutex::new(HashMap::new()),
+        sync_interval_secs: AtomicU64::new(300),
+        tracking_enabled: std::sync::atomic::AtomicBool::new(true),
+        tracking_secret: Mutex::new(h.tracking_secret.clone()),
+        demo_mode: false,
+    });
+    let mcp_app = build_app(mcp_state);
+    // Missing ConnectInfo -> 403 (Fail-Closed).
+    let resp = mcp_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/mcp")
+                .header(header::HOST, "127.0.0.1:8080")
+                .header(header::AUTHORIZATION, "Bearer tok-secret")
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    // Proxy header with loopback ConnectInfo -> 403.
+    let resp = mcp_app
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/mcp")
+                .extension(axum::extract::ConnectInfo(
+                    "127.0.0.1:12345".parse::<SocketAddr>().unwrap(),
+                ))
+                .header(header::HOST, "127.0.0.1:8080")
+                .header("x-forwarded-for", "203.0.113.9")
+                .header(header::AUTHORIZATION, "Bearer tok-secret")
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
 }

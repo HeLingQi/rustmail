@@ -91,7 +91,7 @@ pub fn build_fts_query(user_query: &str) -> String {
         cjk.clear();
     };
 
-    for ch in user_query.chars() {
+    for ch in user_query.chars().take(256) {
         if is_cjk(ch) {
             if !word.is_empty() {
                 terms.push(std::mem::take(&mut word));
@@ -121,6 +121,7 @@ pub fn build_fts_query(user_query: &str) -> String {
         flush_cjk(&mut cjk, &mut terms);
     }
 
+    terms.truncate(64);
     terms
         .into_iter()
         .map(|t| format!("\"{}\"", t.replace('"', "\"\"")))

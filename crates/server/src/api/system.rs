@@ -14,12 +14,12 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::Utc;
 use futures_util::Stream;
-use rustmail_core::backup::{create_backup_zip, restore_backup_zip};
+use rustmail_core::backup::{create_backup_zip, restore_backup_zip_with_options};
+use rustmail_core::storage::{FileKeyStore, load_or_create_master_key, write_restricted_temp_file};
 use serde::Deserialize;
 use serde_json::json;
 use tokio_stream::StreamExt;
 use tokio_stream::wrappers::BroadcastStream;
-use uuid::Uuid;
 
 use crate::auth::{AdminContext, AuthContext, json_error};
 use crate::state::AppState;
@@ -61,7 +61,10 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/api/events", get(events_sse))
         .route("/api/settings", get(get_settings).put(update_settings))
         .route("/api/backup/export", get(export_backup))
-        .route("/api/backup/restore", post(restore_backup))
+        .route(
+            "/api/backup/restore",
+            post(restore_backup).layer(axum::extract::DefaultBodyLimit::max(105 * 1024 * 1024)),
+        )
 }
 
 pub async fn healthz() -> impl IntoResponse {
@@ -178,12 +181,13 @@ async fn update_settings(
 async fn export_backup(State(state): State<Arc<AppState>>, _admin: AdminContext) -> Response {
     let res = tokio::task::spawn_blocking(move || {
         let db = state.open_db()?;
-        let tmp = std::env::temp_dir().join(format!("rustmail-bk-exp-{}.zip", Uuid::new_v4()));
-        create_backup_zip(&db, &state.paths.blobs_dir, &tmp, Utc::now().timestamp())
+        let tmp = write_restricted_temp_file(&std::env::temp_dir(), "rustmail-bk-exp", "zip", &[])
             .map_err(|e| e.to_string())?;
-        let bytes = std::fs::read(&tmp).map_err(|e| e.to_string())?;
+        let out = create_backup_zip(&db, &state.paths.blobs_dir, &tmp, Utc::now().timestamp())
+            .map_err(|e| e.to_string())
+            .and_then(|_| std::fs::read(&tmp).map_err(|e| e.to_string()));
         let _ = std::fs::remove_file(&tmp);
-        Ok::<_, String>(bytes)
+        out
     })
     .await;
     match res {
@@ -224,10 +228,29 @@ async fn restore_backup(
         return json_error(StatusCode::BAD_REQUEST, "缺少备份 ZIP 文件");
     };
     let res = tokio::task::spawn_blocking(move || {
-        let tmp = std::env::temp_dir().join(format!("rustmail-bk-imp-{}.zip", Uuid::new_v4()));
-        std::fs::write(&tmp, &bytes).map_err(|e| e.to_string())?;
-        let out = restore_backup_zip(&tmp, &state.paths).map_err(|e| e.to_string());
+        let _guard = state
+            .restore_lock
+            .lock()
+            .map_err(|_| "恢复锁状态异常".to_owned())?;
+        let tmp =
+            write_restricted_temp_file(&std::env::temp_dir(), "rustmail-bk-imp", "zip", &bytes)
+                .map_err(|e| e.to_string())?;
+        // Disallow encrypted master.key.enc on headless web server to avoid unrecoverable lockouts.
+        let out =
+            restore_backup_zip_with_options(&tmp, &state.paths, false).map_err(|e| e.to_string());
         let _ = std::fs::remove_file(&tmp);
+        if out.is_ok()
+            && let Ok(new_key) =
+                load_or_create_master_key(&FileKeyStore::new(&state.paths.key_path))
+        {
+            state.replace_master_key(new_key.clone());
+            if let Ok(db) = state.open_db()
+                && let Ok(trk) = db.load_tracker_config_secure(Some(&new_key))
+                && let Ok(mut sec) = state.tracking_secret.lock()
+            {
+                *sec = trk.signing_secret;
+            }
+        }
         out
     })
     .await;

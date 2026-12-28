@@ -67,23 +67,28 @@ pub fn sanitize_email_html_with_theme(
             body,
             allow_remote_images,
             &mut blocks,
-            &mut blocked_remote_images,
+            &mut 0,
             &mut is_complex_edm,
         );
-        sanitize_node_into(body, allow_remote_images, &mut body_html, &mut 0);
+        sanitize_node_into(
+            body,
+            allow_remote_images,
+            &mut body_html,
+            &mut blocked_remote_images,
+        );
     } else {
         extract_blocks(
             *doc.root_element(),
             allow_remote_images,
             &mut blocks,
-            &mut blocked_remote_images,
+            &mut 0,
             &mut is_complex_edm,
         );
         sanitize_node_into(
             *doc.root_element(),
             allow_remote_images,
             &mut body_html,
-            &mut 0,
+            &mut blocked_remote_images,
         );
     }
 
@@ -123,11 +128,10 @@ fn is_remote_url(url: &str) -> bool {
 
 fn safe_href(url: &str) -> Option<String> {
     let trimmed = url.trim();
-    let compact: String = trimmed
-        .chars()
-        .filter(|c| !c.is_control() && !c.is_whitespace())
-        .collect();
-    let lower = compact.to_ascii_lowercase();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
     if lower.starts_with("http://")
         || lower.starts_with("https://")
         || lower.starts_with("mailto:")
@@ -470,12 +474,17 @@ fn is_safe_inline_style(style: &str) -> bool {
     }
     ![
         "url(",
+        "image-set(",
+        "-webkit-image-set(",
         "@import",
         "expression(",
         "behavior:",
         "-moz-binding",
         "javascript:",
         "vbscript:",
+        "position:fixed",
+        "position:sticky",
+        "position:absolute",
     ]
     .iter()
     .any(|bad| compact.contains(bad))
@@ -492,6 +501,7 @@ fn escape_attr(s: &str) -> String {
 }
 
 const MAX_INLINE_CID_BYTES: usize = 5 * 1024 * 1024;
+const MAX_INLINE_TOTAL_BYTES: usize = 16 * 1024 * 1024;
 
 /// Safely replaces `cid:<id>` references in sanitized HTML with base64 data URIs
 /// ONLY for allowlisted raster image types (`png`/`jpeg`/`gif`/`webp`), rejecting SVG to prevent XSS.
@@ -507,6 +517,9 @@ pub fn inline_cid_images(
     }
     let mut out = sandbox_html.to_owned();
     for (raw_cid, (content_type, bytes)) in cid_map {
+        if out.len() >= MAX_INLINE_TOTAL_BYTES {
+            break;
+        }
         let mime = content_type.trim().to_ascii_lowercase();
         let safe_mime = matches!(
             mime.as_str(),
@@ -524,6 +537,16 @@ pub fn inline_cid_images(
         let double_needle = format!("src=\"cid:{escaped}\"");
         let single_needle = format!("src='cid:{escaped}'");
         let replacement = format!("src=\"{data_uri}\"");
+        let hits = out.matches(&double_needle).count() + out.matches(&single_needle).count();
+        if hits == 0 {
+            continue;
+        }
+        let projected = out
+            .len()
+            .saturating_add(hits.saturating_mul(replacement.len()));
+        if projected > MAX_INLINE_TOTAL_BYTES {
+            continue;
+        }
         out = out
             .replace(&double_needle, &replacement)
             .replace(&single_needle, &replacement);

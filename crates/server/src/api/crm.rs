@@ -30,7 +30,10 @@ pub fn router() -> Router<Arc<AppState>> {
             put(update_contact).delete(delete_contact),
         )
         .route("/api/contacts/{id}/notes", get(list_notes).post(add_note))
-        .route("/api/contacts/import-csv", post(import_csv))
+        .route(
+            "/api/contacts/import-csv",
+            post(import_csv).layer(axum::extract::DefaultBodyLimit::max(22 * 1024 * 1024)),
+        )
         .route("/api/contacts/export-csv", get(export_csv))
         .route("/api/rules", get(get_rules).post(create_rule))
         .route("/api/rules/{id}", put(update_rule).delete(delete_rule))
@@ -287,8 +290,13 @@ async fn import_csv(
     let uid = auth.user.id;
     let res = tokio::task::spawn_blocking(move || {
         let db = state.open_db()?;
-        let tmp = std::env::temp_dir().join(format!("rustmail-ct-{}.csv", Uuid::new_v4()));
-        std::fs::write(&tmp, &bytes).map_err(|e| e.to_string())?;
+        let tmp = rustmail_core::storage::write_restricted_temp_file(
+            &std::env::temp_dir(),
+            "rustmail-ct",
+            "csv",
+            &bytes,
+        )
+        .map_err(|e| e.to_string())?;
         let r = import_contacts_csv_for_user(&db, &uid, &tmp).map_err(|e| e.to_string());
         let _ = std::fs::remove_file(&tmp);
         r
@@ -305,11 +313,18 @@ async fn export_csv(State(state): State<Arc<AppState>>, auth: AuthContext) -> Re
     let uid = auth.user.id;
     let res = tokio::task::spawn_blocking(move || {
         let db = state.open_db()?;
-        let tmp = std::env::temp_dir().join(format!("rustmail-ct-exp-{}.csv", Uuid::new_v4()));
-        export_contacts_csv_for_user(&db, &uid, &tmp).map_err(|e| e.to_string())?;
-        let bytes = std::fs::read(&tmp).map_err(|e| e.to_string())?;
+        let tmp = rustmail_core::storage::write_restricted_temp_file(
+            &std::env::temp_dir(),
+            "rustmail-ct-exp",
+            "csv",
+            &[],
+        )
+        .map_err(|e| e.to_string())?;
+        let res = export_contacts_csv_for_user(&db, &uid, &tmp)
+            .map_err(|e| e.to_string())
+            .and_then(|_| std::fs::read(&tmp).map_err(|e| e.to_string()));
         let _ = std::fs::remove_file(&tmp);
-        Ok::<_, String>(bytes)
+        res
     })
     .await;
     match res {
@@ -345,6 +360,39 @@ async fn get_rules(State(state): State<Arc<AppState>>, auth: AuthContext) -> Res
     }
 }
 
+fn validate_rule_actions(
+    db: &rustmail_core::db::MailDb,
+    uid: &str,
+    rule: &MailRule,
+) -> Result<(), String> {
+    for action in &rule.actions {
+        match action {
+            rustmail_core::rules::RuleAction::MoveToFolder(folder_id) => {
+                if !db.folder_belongs_to(folder_id, uid).unwrap_or(false) {
+                    return Err("规则目标文件夹不存在".into());
+                }
+                if let Some(ref rule_acc) = rule.account_id
+                    && db
+                        .get_folder_account_id(folder_id)
+                        .ok()
+                        .flatten()
+                        .as_deref()
+                        != Some(rule_acc.as_str())
+                {
+                    return Err("规则目标文件夹必须与关联账号一致".into());
+                }
+            }
+            rustmail_core::rules::RuleAction::AddTag(tag_id)
+                if !db.tag_belongs_to(tag_id, uid).unwrap_or(false) =>
+            {
+                return Err("规则目标标签不存在".into());
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 async fn create_rule(
     State(state): State<Arc<AppState>>,
     auth: AuthContext,
@@ -366,6 +414,7 @@ async fn create_rule(
         {
             return Err("关联账号不存在".into());
         }
+        validate_rule_actions(&db, &uid, &rule)?;
         save_rule_for_user(&db, &uid, &rule).map_err(|e| e.to_string())
     })
     .await;
@@ -395,6 +444,7 @@ async fn update_rule(
         {
             return Err("账号不存在".into());
         }
+        validate_rule_actions(&db, &uid, &rule)?;
         save_rule_for_user(&db, &uid, &rule).map_err(|e| e.to_string())
     })
     .await;

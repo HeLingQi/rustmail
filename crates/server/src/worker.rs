@@ -12,7 +12,7 @@ use rustmail_core::model::AccountSecret;
 use rustmail_proto::campaign::{ClockMode, SmtpCampaignSender, run_campaign};
 use rustmail_proto::imap::IdleEvent;
 use rustmail_proto::service::{
-    decrypt_account_secret, idle_once_for_account, send_draft_for_account,
+    decrypt_account_secret_for, idle_once_for_account, send_draft_for_account,
     sync_account_to_db_with_retry,
 };
 use rustmail_proto::tracking::pull_tracking_events_to_db;
@@ -69,14 +69,17 @@ pub fn spawn_background_workers(state: Arc<AppState>, shutdown: Arc<AtomicBool>)
                 let imap_ids: std::collections::HashSet<String> =
                     tokio::task::spawn_blocking(move || {
                         MailDb::open(&db_path)
-                            .and_then(|db| db.list_accounts())
-                            .map(|accs| {
-                                accs.into_iter()
+                            .and_then(|db| {
+                                let accs = db.list_accounts()?;
+                                Ok(accs
+                                    .into_iter()
                                     .filter(|a| {
-                                        a.enabled && a.protocol.eq_ignore_ascii_case("imap")
+                                        a.enabled
+                                            && a.protocol.eq_ignore_ascii_case("imap")
+                                            && db.is_account_owner_active(&a.id).unwrap_or(false)
                                     })
                                     .map(|a| a.id)
-                                    .collect()
+                                    .collect())
                             })
                             .unwrap_or_default()
                     })
@@ -103,10 +106,11 @@ pub fn spawn_background_workers(state: Arc<AppState>, shutdown: Arc<AtomicBool>)
                     tokio::spawn(async move {
                         let mut backoff = 5u64;
                         while !g_stop.load(Ordering::Relaxed) && !acc_stop.load(Ordering::Relaxed) {
+                            let mk = st_acc.master_key();
                             let res = idle_once_for_account(
                                 &st_acc.paths.db_path,
                                 &acc_id,
-                                &st_acc.master_key,
+                                &mk,
                                 Duration::from_secs(25 * 60),
                                 &acc_stop,
                             )
@@ -178,12 +182,13 @@ pub async fn sync_all_accounts(state: Arc<AppState>) {
     let db_path = state.paths.db_path.clone();
     let ids = tokio::task::spawn_blocking(move || {
         MailDb::open(&db_path)
-            .and_then(|db| db.list_accounts())
-            .map(|list| {
-                list.into_iter()
-                    .filter(|a| a.enabled)
+            .and_then(|db| {
+                let list = db.list_accounts()?;
+                Ok(list
+                    .into_iter()
+                    .filter(|a| a.enabled && db.is_account_owner_active(&a.id).unwrap_or(false))
                     .map(|a| a.id)
-                    .collect::<Vec<_>>()
+                    .collect::<Vec<_>>())
             })
             .unwrap_or_default()
     })
@@ -225,6 +230,9 @@ async fn sync_single_account_inner(
     );
     let res = async {
         let mut db = state.open_db()?;
+        if !db.is_account_owner_active(&account_id).unwrap_or(false) {
+            return Err("账号所属用户已禁用或不存在".into());
+        }
         let owner = db
             .lookup_account_owner(&account_id)
             .ok()
@@ -237,7 +245,7 @@ async fn sync_single_account_inner(
             &mut db,
             &blobs,
             &account_id,
-            &state.master_key,
+            &state.master_key(),
             2,
             Duration::from_millis(500),
             |folder, fetched, total| {
@@ -288,8 +296,9 @@ pub async fn pull_external_tracking(state: &Arc<AppState>) -> Result<usize, Stri
         let res = match rt {
             Ok(rt) => rt.block_on(async {
                 let db = st.open_db()?;
+                let mk = st.master_key();
                 let cfg = db
-                    .load_tracker_config_secure(Some(&st.master_key))
+                    .load_tracker_config_secure(Some(&mk))
                     .map_err(|e| e.to_string())?;
                 if !cfg.enabled || cfg.api_token.trim().is_empty() {
                     return Ok(0);
@@ -315,12 +324,19 @@ pub async fn dispatch_due_scheduled_sends(state: &Arc<AppState>) {
     for item in due {
         let res = async {
             let mut db = state.open_db()?;
+            if !db
+                .is_account_owner_active(&item.account_id)
+                .unwrap_or(false)
+            {
+                return Err("账号所属用户已禁用或不存在".into());
+            }
             let blobs = BlobStore::new(&state.paths.blobs_dir).map_err(|e| e.to_string())?;
+            let mk = state.master_key();
             send_draft_for_account(
                 &mut db,
                 &blobs,
                 &item.account_id,
-                &state.master_key,
+                &mk,
                 &item.draft,
                 item.enable_tracking,
             )
@@ -364,9 +380,41 @@ pub async fn dispatch_due_scheduled_sends(state: &Arc<AppState>) {
     }
 }
 
+fn tls_rank(t: rustmail_core::model::TlsSecurity) -> u8 {
+    match t {
+        rustmail_core::model::TlsSecurity::Plain => 0,
+        rustmail_core::model::TlsSecurity::StartTls => 1,
+        rustmail_core::model::TlsSecurity::ImplicitTls => 2,
+    }
+}
+
+pub fn is_same_endpoint(
+    req_config: &rustmail_core::model::AccountConfig,
+    saved_cfg: &rustmail_core::model::AccountConfig,
+) -> bool {
+    req_config.protocol == saved_cfg.protocol
+        && req_config
+            .imap_host
+            .eq_ignore_ascii_case(&saved_cfg.imap_host)
+        && req_config.imap_port == saved_cfg.imap_port
+        && req_config
+            .pop3_host
+            .eq_ignore_ascii_case(&saved_cfg.pop3_host)
+        && req_config.pop3_port == saved_cfg.pop3_port
+        && req_config
+            .smtp_host
+            .eq_ignore_ascii_case(&saved_cfg.smtp_host)
+        && req_config.smtp_port == saved_cfg.smtp_port
+        && req_config.username == saved_cfg.username
+        && tls_rank(req_config.imap_tls) >= tls_rank(saved_cfg.imap_tls)
+        && tls_rank(req_config.pop3_tls) >= tls_rank(saved_cfg.pop3_tls)
+        && tls_rank(req_config.smtp_tls) >= tls_rank(saved_cfg.smtp_tls)
+}
+
 pub fn resolve_test_secret(
     state: &AppState,
     account_id: Option<&str>,
+    req_config: &rustmail_core::model::AccountConfig,
     secret: AccountSecret,
 ) -> Result<AccountSecret, String> {
     if secret.password.as_deref().is_some_and(|s| !s.is_empty())
@@ -381,10 +429,24 @@ pub fn resolve_test_secret(
         return Ok(secret);
     };
     let db = state.open_db()?;
-    let Some((_, _, Some(cred_ref))) = db.get_account_full(id).map_err(|e| e.to_string())? else {
+    let Some((_, saved_cfg, Some(cred_ref))) =
+        db.get_account_full(id).map_err(|e| e.to_string())?
+    else {
         return Ok(secret);
     };
-    decrypt_account_secret(&state.master_key, &cred_ref).map_err(|e| e.to_string())
+    // Prevent exfiltrating stored credentials by testing against a modified host/port/protocol or weaker TLS.
+    if !is_same_endpoint(req_config, &saved_cfg) {
+        return Err(
+            "修改服务器地址、端口、协议、用户名或降低 TLS 级别时，必须重新输入密码或授权码".into(),
+        );
+    }
+    let owner_uid = db
+        .lookup_account_owner(id)
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    let mk = state.master_key();
+    decrypt_account_secret_for(&mk, &cred_ref, id, &owner_uid).map_err(|e| e.to_string())
 }
 
 pub fn start_campaign_task(state: Arc<AppState>, campaign_id: String) -> Result<(), String> {
@@ -428,7 +490,7 @@ pub fn start_campaign_task(state: Arc<AppState>, campaign_id: String) -> Result<
                 return;
             }
         };
-        let sender = SmtpCampaignSender::new(state.paths.clone(), state.master_key.clone());
+        let sender = SmtpCampaignSender::new(state.paths.clone(), state.master_key());
         let res = match state.open_db() {
             Ok(mut db) => {
                 let cid = campaign_id.clone();

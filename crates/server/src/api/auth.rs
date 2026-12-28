@@ -12,7 +12,7 @@ use axum::routing::{get, patch, post};
 use axum::{Extension, Json, Router};
 use chrono::Utc;
 use rustmail_core::model::{PublicUser, UserRole};
-use rustmail_core::vault::{VaultEnvelope, decrypt_secret, encrypt_secret};
+use rustmail_core::vault::{VaultEnvelope, decrypt_secret_with_aad, encrypt_secret_with_aad};
 use serde::Deserialize;
 use serde_json::json;
 
@@ -265,6 +265,7 @@ async fn oauth_callback(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
+    let allow_bootstrap_admin = oa_cfg.admin_uids.is_empty();
     let demo_mode = state.demo_mode;
     let st = state.clone();
     let user_res = tokio::task::spawn_blocking(move || {
@@ -277,6 +278,7 @@ async fn oauth_callback(
                 &display_name,
                 email.as_deref(),
                 is_connect_admin,
+                allow_bootstrap_admin,
                 Utc::now().timestamp(),
             )
             .map_err(|e| e.to_string())?;
@@ -298,10 +300,16 @@ async fn oauth_callback(
         return resp;
     }
 
-    let oauth_token_enc = encrypt_secret(&state.master_key, tok.access_token.as_bytes())
-        .ok()
-        .and_then(|env| serde_json::to_string(&env).ok());
+    let mk = state.master_key();
+    let sess_aad = format!("session_oauth:{}", user.id);
+    let oauth_token_enc =
+        encrypt_secret_with_aad(&mk, tok.access_token.as_bytes(), sess_aad.as_bytes())
+            .ok()
+            .and_then(|env| serde_json::to_string(&env).ok());
     let Ok(ticket) = generate_random_token() else {
+        return redirect_login_error("ticket_failed", secure);
+    };
+    let Ok(ticket_nonce) = generate_random_token() else {
         return redirect_login_error("ticket_failed", secure);
     };
     {
@@ -316,6 +324,7 @@ async fn oauth_callback(
             ticket.clone(),
             PendingLoginTicket {
                 user_id: user.id,
+                cookie_nonce: ticket_nonce.clone(),
                 oauth_token_enc,
                 created_at: Instant::now(),
             },
@@ -331,7 +340,7 @@ async fn oauth_callback(
         )],
     )
         .into_response();
-    set_cookie_header(&mut resp, build_clear_oauth_nonce_cookie(secure));
+    set_cookie_header(&mut resp, build_oauth_nonce_cookie(&ticket_nonce, secure));
     no_store(&mut resp);
     resp
 }
@@ -379,6 +388,12 @@ async fn oauth_exchange(
     if ticket.created_at.elapsed() >= TICKET_TTL {
         return json_error(StatusCode::UNAUTHORIZED, "登录票据已过期，请重新登录");
     }
+    let Some(cookie_nonce) = extract_cookie(&headers, OAUTH_NONCE_COOKIE_NAME) else {
+        return json_error(StatusCode::FORBIDDEN, "缺少登录票据绑定 Cookie");
+    };
+    if !constant_time_eq(ticket.cookie_nonce.as_bytes(), cookie_nonce.as_bytes()) {
+        return json_error(StatusCode::FORBIDDEN, "登录票据与浏览器会话不匹配");
+    }
 
     let st = state.clone();
     let uid = ticket.user_id.clone();
@@ -412,6 +427,10 @@ async fn oauth_exchange(
                 &mut resp,
                 build_session_cookie(&raw_token, max_age, state.cookie_secure),
             );
+            set_cookie_header(
+                &mut resp,
+                build_clear_oauth_nonce_cookie(state.cookie_secure),
+            );
             no_store(&mut resp);
             resp
         }
@@ -421,10 +440,12 @@ async fn oauth_exchange(
 
 async fn logout(State(state): State<Arc<AppState>>, auth: AuthContext) -> Response {
     let token_hash = auth.session.token_hash;
+    let mk = state.master_key();
+    let sess_aad = format!("session_oauth:{}", auth.user.id);
     let oauth_tok = auth.session.oauth_token_enc.and_then(|raw| {
         let env: VaultEnvelope = serde_json::from_str(&raw).ok()?;
-        let plain = decrypt_secret(&state.master_key, &env).ok()?;
-        String::from_utf8(plain).ok()
+        let plain = decrypt_secret_with_aad(&mk, &env, sess_aad.as_bytes()).ok()?;
+        String::from_utf8(plain.to_vec()).ok()
     });
     let st = state.clone();
     let _ = tokio::task::spawn_blocking(move || {
@@ -530,7 +551,7 @@ async fn delete_user(
 ) -> Response {
     let admin_id = admin.0.user.id;
     let res = tokio::task::spawn_blocking(move || {
-        let db = state
+        let mut db = state
             .open_db()
             .map_err(|e| (e, StatusCode::INTERNAL_SERVER_ERROR))?;
         if id == admin_id {
