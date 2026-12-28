@@ -1,0 +1,238 @@
+import { defineStore } from 'pinia'
+import { ref } from 'vue'
+import { api } from '@/api/client'
+import type {
+  Account,
+  Folder,
+  MailTemplate,
+  MessageDetailResponse,
+  MessageSummary,
+  ProviderPreset,
+  SavedSearch,
+  Signature,
+  Tag,
+} from '@/types'
+
+export type ListScope =
+  | { type: 'folder'; id: string; title: string }
+  | { type: 'saved'; id: string; title: string }
+  | { type: 'tag'; id: string; title: string }
+  | { type: 'flagged'; title: string }
+
+export const useMailStore = defineStore('mail', () => {
+  const accounts = ref<Account[]>([])
+  const foldersByAccount = ref<Record<string, Folder[]>>({})
+  const tags = ref<Tag[]>([])
+  const savedSearches = ref<SavedSearch[]>([])
+  const todayUnreadCount = ref(0)
+  const unreplied3dCount = ref(0)
+  const signatures = ref<Signature[]>([])
+  const templates = ref<MailTemplate[]>([])
+  const presets = ref<ProviderPreset[]>([])
+  const oauthRedirectUri = ref('')
+
+  const activeScope = ref<ListScope>({ type: 'saved', id: 'today_unread', title: '今天未读' })
+  const filter = ref<'all' | 'unread' | 'flagged'>('all')
+  const sort = ref<'date_desc' | 'date_asc' | 'size_desc'>('date_desc')
+  const threaded = ref(false)
+  const searchQuery = ref('')
+  const page = ref(1)
+  const pageSize = ref(50)
+  const total = ref(0)
+  const messages = ref<MessageSummary[]>([])
+  const threadCounts = ref<Record<string, number>>({})
+  const selectedIds = ref<Set<string>>(new Set())
+
+  const selectedMessageId = ref<string | null>(null)
+  const detail = ref<MessageDetailResponse | null>(null)
+  const loadingList = ref(false)
+  const loadingDetail = ref(false)
+  const bootstrapped = ref(false)
+  const syncing = ref(false)
+  const syncStatus = ref('')
+  const lastOAuthResult = ref<{
+    ok: boolean
+    result_id: string | null
+    provider: string
+    message: string
+  } | null>(null)
+
+  async function loadBootstrap() {
+    try {
+      const [accRes, tagRes, ssRes, sigRes, tplRes, presetRes] = await Promise.all([
+        api.get<{ accounts: Account[] }>('/api/accounts'),
+        api.get<{ tags: Tag[] }>('/api/tags'),
+        api.get<{
+          items: SavedSearch[]
+          today_unread_count: number
+          unreplied_3d_count: number
+        }>('/api/saved-searches'),
+        api.get<{ items: Signature[] }>('/api/signatures'),
+        api.get<{ items: MailTemplate[] }>('/api/templates'),
+        api.get<{ presets: ProviderPreset[]; oauth_redirect_uri: string }>('/api/presets'),
+      ])
+      accounts.value = accRes.accounts
+      tags.value = tagRes.tags
+      savedSearches.value = ssRes.items
+      todayUnreadCount.value = ssRes.today_unread_count
+      unreplied3dCount.value = ssRes.unreplied_3d_count
+      signatures.value = sigRes.items
+      templates.value = tplRes.items
+      presets.value = presetRes.presets
+      oauthRedirectUri.value = presetRes.oauth_redirect_uri
+
+      await Promise.all(accounts.value.map((a) => loadFolders(a.id)))
+
+      if (accounts.value.length > 0 && activeScope.value.type === 'saved') {
+        const firstFolders = foldersByAccount.value[accounts.value[0].id] || []
+        const inbox = firstFolders.find((f) => f.role === 'inbox')
+        if (inbox) {
+          activeScope.value = { type: 'folder', id: inbox.id, title: inbox.name }
+        }
+      }
+      await loadMessages()
+    } finally {
+      bootstrapped.value = true
+    }
+  }
+
+  async function loadAccounts() {
+    const res = await api.get<{ accounts: Account[] }>('/api/accounts')
+    accounts.value = res.accounts
+    await Promise.all(accounts.value.map((a) => loadFolders(a.id)))
+  }
+
+  async function loadFolders(accountId: string) {
+    const res = await api.get<{ folders: Folder[] }>(`/api/accounts/${accountId}/folders`)
+    foldersByAccount.value = { ...foldersByAccount.value, [accountId]: res.folders }
+  }
+
+  async function loadTags() {
+    const res = await api.get<{ tags: Tag[] }>('/api/tags')
+    tags.value = res.tags
+  }
+
+  async function loadSavedSearches() {
+    const res = await api.get<{
+      items: SavedSearch[]
+      today_unread_count: number
+      unreplied_3d_count: number
+    }>('/api/saved-searches')
+    savedSearches.value = res.items
+    todayUnreadCount.value = res.today_unread_count
+    unreplied3dCount.value = res.unreplied_3d_count
+  }
+
+  async function loadMessages() {
+    loadingList.value = true
+    try {
+      const params = new URLSearchParams()
+      params.set('page', String(page.value))
+      params.set('page_size', String(pageSize.value))
+      params.set('filter', filter.value)
+      params.set('sort', sort.value)
+      params.set('threaded', String(threaded.value))
+      if (searchQuery.value.trim()) {
+        params.set('q', searchQuery.value.trim())
+        if (activeScope.value.type === 'folder') {
+          params.set('folder_id', activeScope.value.id)
+        }
+      } else if (activeScope.value.type === 'folder') {
+        params.set('folder_id', activeScope.value.id)
+      } else if (activeScope.value.type === 'saved') {
+        params.set('saved_search_id', activeScope.value.id)
+      } else if (activeScope.value.type === 'tag') {
+        params.set('tag_id', activeScope.value.id)
+      } else if (activeScope.value.type === 'flagged') {
+        params.set('flagged', 'true')
+      }
+      const res = await api.get<{
+        items: MessageSummary[]
+        total: number
+        thread_counts: Record<string, number>
+      }>(`/api/messages?${params.toString()}`)
+      messages.value = res.items
+      total.value = res.total
+      threadCounts.value = res.thread_counts || {}
+      selectedIds.value = new Set()
+    } finally {
+      loadingList.value = false
+    }
+  }
+
+  async function openMessage(id: string, allowRemoteImages = false, dark = false) {
+    selectedMessageId.value = id
+    loadingDetail.value = true
+    try {
+      const res = await api.get<MessageDetailResponse>(
+        `/api/messages/${encodeURIComponent(id)}?allow_remote_images=${allowRemoteImages}&dark=${dark}`,
+      )
+      detail.value = res
+      if (!res.detail.summary.is_read) {
+        await api.patch(`/api/messages/${encodeURIComponent(id)}/read`, { is_read: true })
+        res.detail.summary.is_read = true
+        const row = messages.value.find((m) => m.id === id)
+        if (row) row.is_read = true
+        loadSavedSearches().catch(() => {})
+      }
+    } finally {
+      loadingDetail.value = false
+    }
+  }
+
+  async function refreshSideCounts() {
+    await Promise.all([loadAccounts(), loadSavedSearches()])
+  }
+
+  function setScope(scope: ListScope) {
+    activeScope.value = scope
+    page.value = 1
+    searchQuery.value = ''
+    loadMessages()
+  }
+
+  const allFoldersFlat = () =>
+    Object.values(foldersByAccount.value).flat()
+
+  return {
+    accounts,
+    foldersByAccount,
+    tags,
+    savedSearches,
+    todayUnreadCount,
+    unreplied3dCount,
+    signatures,
+    templates,
+    presets,
+    oauthRedirectUri,
+    activeScope,
+    filter,
+    sort,
+    threaded,
+    searchQuery,
+    page,
+    pageSize,
+    total,
+    messages,
+    threadCounts,
+    selectedIds,
+    selectedMessageId,
+    detail,
+    loadingList,
+    loadingDetail,
+    bootstrapped,
+    syncing,
+    syncStatus,
+    lastOAuthResult,
+    loadBootstrap,
+    loadAccounts,
+    loadFolders,
+    loadTags,
+    loadSavedSearches,
+    loadMessages,
+    openMessage,
+    refreshSideCounts,
+    setScope,
+    allFoldersFlat,
+  }
+})

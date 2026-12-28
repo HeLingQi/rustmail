@@ -1,0 +1,40 @@
+# RustMail 自托管 Web 版配置示例
+# 登录认证统一走禾令奇互联 OAuth 2.0 (PKCE S256)，请通过环境变量注入凭据：
+#   OAUTH_ISSUER=https://connect.helingqi.com
+#   OAUTH_CLIENT_ID=your_client_id
+#   OAUTH_CLIENT_SECRET=your_client_secret
+#   OAUTH_REDIRECT_URI=https://mail.example.com/api/v1/auth/oauth/callback
+#   OAUTH_SCOPE=user.read
+# 可选：
+#   OAUTH_ADMIN_UIDS=1,2
+#   OAUTH_ALLOWED_UIDS=   # 留空则开放所有 Connect 用户登录（多用户按 owner_user_id 隔离）
+
+server:
+  bind_addr: "0.0.0.0:8080"
+  public_base_url: "http://localhost:8080"
+  trust_proxy: false
+  # tls:
+  #   cert_file: "/etc/rustmail/fullchain.pem"
+  #   key_file: "/etc/rustmail/privkey.pem"
+
+storage:
+  data_dir: "./data"
+  # master_key_file: "/etc/rustmail/master.key"
+
+auth:
+  session_ttl_hours: 168
+  cookie_secure: "auto"
+
+sync:
+  auto_sync_interval_mins: 5
+  imap_idle_enabled: true
+
+tracking:
+  enabled: true
+  signing_secret: ""
+  self_open_grace_secs: 60
+
+mcp:
+  enabled: false
+  bearer_token: ""
+  loopback_only: true

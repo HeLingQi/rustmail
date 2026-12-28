@@ -60,6 +60,60 @@ pub fn derive_key_from_password(
     Ok(MasterKey(out))
 }
 
+pub fn hash_password_argon2(password: &str) -> Result<String, CoreError> {
+    let salt = generate_salt()?;
+    let derived = derive_key_from_password(password, &salt)?;
+    Ok(format!(
+        "$argon2id$v=19$m=19456,t=2,p=1${}${}",
+        BASE64.encode(salt),
+        BASE64.encode(derived.as_bytes())
+    ))
+}
+
+pub fn verify_password_argon2(password: &str, encoded: &str) -> Result<bool, CoreError> {
+    let mut parts = encoded.split('$');
+    if parts.next() != Some("") || parts.next() != Some("argon2id") || parts.next() != Some("v=19")
+    {
+        return Err(CoreError::Crypto("unsupported password hash format".into()));
+    }
+    let Some(params_str) = parts.next() else {
+        return Err(CoreError::Crypto("missing argon2 params".into()));
+    };
+    let Some(salt_b64) = parts.next() else {
+        return Err(CoreError::Crypto("missing argon2 salt".into()));
+    };
+    let Some(hash_b64) = parts.next() else {
+        return Err(CoreError::Crypto("missing argon2 hash".into()));
+    };
+    if parts.next().is_some() {
+        return Err(CoreError::Crypto(
+            "trailing segments in password hash".into(),
+        ));
+    }
+    if params_str != "m=19456,t=2,p=1" {
+        return Err(CoreError::Crypto("unsupported argon2 cost params".into()));
+    }
+    let salt_bytes = BASE64
+        .decode(salt_b64)
+        .map_err(|e| CoreError::Crypto(format!("invalid salt base64: {e}")))?;
+    let salt: [u8; SALT_LEN] = salt_bytes
+        .try_into()
+        .map_err(|_| CoreError::Crypto("invalid salt length".into()))?;
+    let expected = BASE64
+        .decode(hash_b64)
+        .map_err(|e| CoreError::Crypto(format!("invalid hash base64: {e}")))?;
+    if expected.len() != 32 {
+        return Err(CoreError::Crypto("invalid hash length".into()));
+    }
+    let derived = derive_key_from_password(password, &salt)?;
+    let actual = derived.as_bytes();
+    let mut diff = 0u8;
+    for (a, b) in actual.iter().zip(expected.iter()) {
+        diff |= a ^ b;
+    }
+    Ok(diff == 0)
+}
+
 pub fn encrypt_secret(key: &MasterKey, plaintext: &[u8]) -> Result<VaultEnvelope, CoreError> {
     encrypt_secret_with_meta(key, plaintext, "direct", [0u8; SALT_LEN])
 }
@@ -213,5 +267,16 @@ mod tests {
         );
         ks.delete_master_key("default").unwrap();
         assert!(ks.load_master_key("default").unwrap().is_none());
+    }
+
+    #[test]
+    fn argon2_password_hash_and_verify() {
+        let h1 = hash_password_argon2("CorrectHorse!9").unwrap();
+        let h2 = hash_password_argon2("CorrectHorse!9").unwrap();
+        assert_ne!(h1, h2);
+        assert!(verify_password_argon2("CorrectHorse!9", &h1).unwrap());
+        assert!(!verify_password_argon2("WrongPassword", &h1).unwrap());
+        assert!(verify_password_argon2("x", "not-a-valid-hash").is_err());
+        assert!(verify_password_argon2("x", "$argon2id$v=19$m=1,t=1,p=1$aa$bb").is_err());
     }
 }

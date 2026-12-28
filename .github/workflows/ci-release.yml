@@ -12,6 +12,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: cd frontend && npm ci && npm run typecheck && npm run build
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
@@ -20,19 +26,22 @@ jobs:
       - run: cargo test --workspace
       - name: Verify crate boundaries and zero OpenSSL
         run: |
-          ! cargo tree -p rustmail-core | grep -E "rune|rustls|reqwest|tokio|axum"
-          ! cargo tree -p rustmail-ai | grep -E "rustmail-proto|rustmail-ui|rune"
-          ! cargo tree -p rustmail-tracker | grep -E "rustmail-core|rustmail-ui|rune"
+          ! cargo tree -p rustmail-core | grep -E "rustls|reqwest|tokio|axum"
+          ! cargo tree -p rustmail-ai | grep -E "rustmail-proto|rustmail-server"
+          ! cargo tree -p rustmail-tracker | grep -E "rustmail-core|rustmail-server"
           ! cargo tree --workspace | grep -i "openssl"
 
   build-linux-musl:
     if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
     needs: verify
     runs-on: ubuntu-latest
-    env:
-      RUSTMAIL_UPDATE_PUBKEY: ${{ vars.RUSTMAIL_UPDATE_PUBKEY }}
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-unknown-linux-musl
@@ -41,64 +50,20 @@ jobs:
       - name: Package Linux musl archive
         run: |
           mkdir -p dist/release
-          tar -C dist/linux-musl -czf dist/release/rustmail-linux-musl-x86_64.tar.gz rustmail-tracker rustmail-mcp SHA256SUMS.txt
+          tar -C dist/linux-musl -czf dist/release/rustmail-linux-musl-x86_64.tar.gz rustmail config.example.yaml SHA256SUMS.txt
       - uses: actions/upload-artifact@v4
         with:
           name: rustmail-linux-musl
           path: dist/release/rustmail-linux-musl-x86_64.tar.gz
 
-  build-windows:
-    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
-    needs: verify
-    runs-on: windows-latest
-    env:
-      RUSTMAIL_UPDATE_PUBKEY: ${{ vars.RUSTMAIL_UPDATE_PUBKEY }}
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - run: cargo build --release -p rustmail-ui
-      - name: Package Windows archive
-        shell: pwsh
-        run: |
-          New-Item -ItemType Directory -Force -Path dist/win-portable/data, dist/release | Out-Null
-          Copy-Item target/release/rustmail-ui.exe -Destination dist/win-portable/ -Force
-          Set-Content -Path dist/win-portable/data/.portable -Value "rustmail-portable-v1" -Encoding Ascii
-          Compress-Archive -Force -Path dist/win-portable/* -DestinationPath dist/release/rustmail-windows-x86_64.zip
-      - uses: actions/upload-artifact@v4
-        with:
-          name: rustmail-windows-x64
-          path: dist/release/rustmail-windows-x86_64.zip
-
-  build-macos:
-    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
-    needs: verify
-    runs-on: macos-latest
-    env:
-      RUSTMAIL_UPDATE_PUBKEY: ${{ vars.RUSTMAIL_UPDATE_PUBKEY }}
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - run: cargo build --release -p rustmail-ui
-      - run: |
-          mkdir -p dist/RustMail.app/Contents/MacOS dist/RustMail.app/Contents/Resources dist/release
-          cp target/release/rustmail-ui dist/RustMail.app/Contents/MacOS/
-          cp packaging/macos/Info.plist dist/RustMail.app/Contents/Info.plist
-          cp packaging/macos/AppIcon.icns dist/RustMail.app/Contents/Resources/AppIcon.icns
-          tar -C dist -czf dist/release/rustmail-macos-app.tar.gz RustMail.app
-      - uses: actions/upload-artifact@v4
-        with:
-          name: rustmail-macos-app
-          path: dist/release/rustmail-macos-app.tar.gz
-
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [build-linux-musl, build-windows, build-macos]
+    needs: [build-linux-musl]
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
       - uses: actions/download-artifact@v4
         with:
           path: release-assets
@@ -108,21 +73,6 @@ jobs:
           cd release-assets
           sha256sum rustmail-* > SHA256SUMS.txt
           cat SHA256SUMS.txt
-      - name: Sign SHA256SUMS.txt with Ed25519 (when secret configured)
-        env:
-          RUSTMAIL_RELEASE_SIGNING_KEY: ${{ secrets.RUSTMAIL_RELEASE_SIGNING_KEY }}
-          RUSTMAIL_UPDATE_PUBKEY: ${{ vars.RUSTMAIL_UPDATE_PUBKEY }}
-        run: |
-          if [ -n "$RUSTMAIL_RELEASE_SIGNING_KEY" ]; then
-            cargo run --release -p rustmail-proto --bin rustmail-sign -- sign \
-              release-assets/SHA256SUMS.txt release-assets/SHA256SUMS.txt.sig
-            if [ -n "$RUSTMAIL_UPDATE_PUBKEY" ]; then
-              cargo run --release -p rustmail-proto --bin rustmail-sign -- verify \
-                release-assets/SHA256SUMS.txt release-assets/SHA256SUMS.txt.sig "$RUSTMAIL_UPDATE_PUBKEY"
-            fi
-          else
-            echo "RUSTMAIL_RELEASE_SIGNING_KEY not configured; skipping Ed25519 manifest signature."
-          fi
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

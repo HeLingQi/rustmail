@@ -1,0 +1,644 @@
+<script setup lang="ts">
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import {
+  Clock,
+  Flag,
+  FolderPlus,
+  Mail as MailIcon,
+  Paperclip,
+  PenSquare,
+  Plus,
+  RefreshCw,
+  Reply,
+  Search,
+  Sparkles,
+  Tag as TagIcon,
+  Trash2,
+} from 'lucide-vue-next'
+import AppButton from '@/components/atoms/AppButton.vue'
+import AppBadge from '@/components/atoms/AppBadge.vue'
+import AppEmptyState from '@/components/atoms/AppEmptyState.vue'
+import AccountWizardModal from '@/components/molecules/AccountWizardModal.vue'
+import ComposeModal from '@/components/molecules/ComposeModal.vue'
+import { api } from '@/api/client'
+import { useMailStore } from '@/stores/mail'
+import { useThemeStore } from '@/stores/theme'
+import { useToastStore } from '@/stores/toast'
+import { useImeEnter } from '@/composables/useImeEnter'
+import { formatDateTime, formatTimeShort, middleTruncate, trackStatusLabel } from '@/utils/format'
+
+const mail = useMailStore()
+const theme = useThemeStore()
+const toast = useToastStore()
+const { onCompositionEnd, isSafeEnter } = useImeEnter()
+
+const wizardOpen = ref(false)
+const composeOpen = ref(false)
+const composeInit = ref({ to: '', subject: '', body: '', inReplyTo: null as string | null })
+const allowRemoteImages = ref(false)
+const readerTab = ref<'body' | 'plain' | 'corr' | 'track'>('body')
+const aiSummary = ref('')
+const aiLoading = ref(false)
+
+const mobilePane = ref<'folders' | 'list' | 'reader'>('list')
+
+const currentDetail = computed(() => mail.detail?.detail || null)
+const sanitizedHtml = computed(() => mail.detail?.sanitized_html || null)
+
+watch(
+  () => theme.isDark,
+  (isDark) => {
+    if (mail.selectedMessageId) {
+      mail.openMessage(mail.selectedMessageId, allowRemoteImages.value, isDark)
+    }
+  },
+)
+
+function openMsg(id: string) {
+  allowRemoteImages.value = false
+  aiSummary.value = ''
+  readerTab.value = 'body'
+  mail.openMessage(id, false, theme.isDark)
+  mobilePane.value = 'reader'
+}
+
+async function reloadRemoteImages() {
+  if (!mail.selectedMessageId) return
+  allowRemoteImages.value = true
+  await mail.openMessage(mail.selectedMessageId, true, theme.isDark)
+}
+
+function openCompose(reply = false) {
+  if (reply && currentDetail.value) {
+    const s = currentDetail.value.summary
+    composeInit.value = {
+      to: s.from_addr,
+      subject: s.subject.startsWith('Re:') ? s.subject : `Re: ${s.subject}`,
+      body: `\n\n--- ${s.from_name || s.from_addr} 写道 ---\n${currentDetail.value.text_body}`,
+      inReplyTo: s.message_id,
+    }
+  } else {
+    composeInit.value = { to: '', subject: '', body: '', inReplyTo: null }
+  }
+  composeOpen.value = true
+}
+
+async function syncAll() {
+  try {
+    await api.post('/api/accounts/sync-all')
+    mail.syncing = true
+    toast.info('已开始同步全部邮箱')
+  } catch (e) {
+    toast.error((e as Error).message)
+  }
+}
+
+async function toggleFlag(id: string) {
+  const res = await api.post<{ is_flagged: boolean }>(`/api/messages/${encodeURIComponent(id)}/flag`)
+  const row = mail.messages.find((m) => m.id === id)
+  if (row) row.is_flagged = res.is_flagged
+  if (currentDetail.value?.summary.id === id) {
+    currentDetail.value.summary.is_flagged = res.is_flagged
+  }
+}
+
+async function trashSelected() {
+  const id = mail.selectedMessageId
+  if (!id) return
+  await api.del(`/api/messages/${encodeURIComponent(id)}`)
+  toast.success('已移入废纸篓')
+  mail.detail = null
+  mail.selectedMessageId = null
+  await mail.loadMessages()
+  await mail.refreshSideCounts()
+}
+
+async function batchAction(action: string, targetFolderId?: string) {
+  const ids = Array.from(mail.selectedIds)
+  if (ids.length === 0) return
+  await api.post('/api/messages/batch', { ids, action, target_folder_id: targetFolderId })
+  toast.success(`已处理 ${ids.length} 封邮件`)
+  await mail.loadMessages()
+  await mail.refreshSideCounts()
+}
+
+function toggleSelectAll() {
+  if (mail.selectedIds.size === mail.messages.length && mail.messages.length > 0) {
+    mail.selectedIds = new Set()
+  } else {
+    mail.selectedIds = new Set(mail.messages.map((m) => m.id))
+  }
+}
+
+function toggleRow(id: string) {
+  const next = new Set(mail.selectedIds)
+  if (next.has(id)) next.delete(id)
+  else next.add(id)
+  mail.selectedIds = next
+}
+
+async function runSearch() {
+  mail.page = 1
+  await mail.loadMessages()
+}
+
+function onSearchKey(e: KeyboardEvent) {
+  if (isSafeEnter(e)) runSearch()
+}
+
+async function createFolderPrompt(accId: string) {
+  const name = window.prompt('请输入新文件夹名称：')
+  if (!name?.trim()) return
+  try {
+    await api.post(`/api/accounts/${accId}/folders`, { name: name.trim() })
+    await mail.loadFolders(accId)
+    toast.success('文件夹已创建')
+  } catch (e) {
+    toast.error((e as Error).message)
+  }
+}
+
+async function runAiSummary() {
+  if (!currentDetail.value) return
+  aiLoading.value = true
+  try {
+    const res = await api.post<{ output: string; model_label: string }>('/api/ai/assist', {
+      kind: 'summarize',
+      subject: currentDetail.value.summary.subject,
+      body: currentDetail.value.text_body,
+    })
+    aiSummary.value = `[${res.model_label}]\n${res.output}`
+  } catch (e) {
+    toast.error((e as Error).message)
+  } finally {
+    aiLoading.value = false
+  }
+}
+
+function onHotkeys(e: KeyboardEvent) {
+  const tag = (e.target as HTMLElement | null)?.tagName
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return
+  if (e.key === 'j' || e.key === 'k') {
+    const idx = mail.messages.findIndex((m) => m.id === mail.selectedMessageId)
+    const nextIdx =
+      e.key === 'j'
+        ? Math.min(mail.messages.length - 1, idx + 1)
+        : Math.max(0, idx <= 0 ? 0 : idx - 1)
+    if (mail.messages[nextIdx]) openMsg(mail.messages[nextIdx].id)
+  }
+}
+
+onMounted(() => window.addEventListener('keydown', onHotkeys))
+onUnmounted(() => window.removeEventListener('keydown', onHotkeys))
+</script>
+
+<template>
+  <div class="h-full flex bg-surface-1 overflow-hidden">
+    <!-- Full-viewport onboarding when no accounts are bound (mobile & desktop) -->
+    <div
+      v-if="mail.bootstrapped && mail.accounts.length === 0"
+      class="flex-1 h-full flex items-center justify-center p-6 bg-surface-0"
+    >
+      <div class="w-full max-w-md bg-surface-1 rounded-outer hairline p-7 text-center space-y-4">
+        <div class="w-12 h-12 mx-auto rounded-full bg-accent-soft text-accent flex items-center justify-center">
+          <MailIcon :size="24" />
+        </div>
+        <div class="space-y-1.5">
+          <h2 class="text-base font-semibold text-ink-primary">还没有绑定邮箱账号</h2>
+          <p class="text-xs text-ink-muted leading-relaxed">
+            输入任意邮箱地址即可自动识别服务器参数并引导完成配置（支持 QQ、163/126、企业邮箱、Gmail、Outlook、iCloud 等）
+          </p>
+        </div>
+        <AppButton variant="primary" class="px-6 h-10" @click="wizardOpen = true">
+          <Plus :size="16" />
+          添加邮箱账号
+        </AppButton>
+      </div>
+    </div>
+
+    <template v-else>
+    <!-- Pane 1: Folder Sidebar -->
+    <aside
+      class="w-60 shrink-0 h-full flex flex-col bg-surface-2 hairline-r overflow-hidden"
+      :class="mobilePane === 'folders' ? 'flex w-full md:w-60' : 'hidden md:flex'"
+    >
+      <div class="p-3 hairline-b space-y-2">
+        <div class="flex items-center gap-1.5">
+          <AppButton variant="primary" size="sm" class="flex-1" @click="openCompose(false)">
+            <PenSquare :size="14" />
+            写邮件
+          </AppButton>
+          <AppButton size="sm" :loading="mail.syncing" @click="syncAll">
+            <RefreshCw :size="14" />
+            收取
+          </AppButton>
+        </div>
+        <button
+          class="w-full h-8 px-2.5 rounded-inner text-xs text-ink-secondary hover:bg-surface-3 hover:text-ink-primary flex items-center justify-center gap-1"
+          @click="wizardOpen = true"
+        >
+          <Plus :size="14" />
+          添加邮箱账号
+        </button>
+      </div>
+
+      <div class="flex-1 overflow-y-auto p-2 space-y-4">
+        <!-- Saved Searches -->
+        <div>
+          <div class="px-2.5 py-1 text-[11px] font-medium text-ink-muted flex items-center gap-1.5">
+            <Search :size="12" />
+            搜索文件夹
+          </div>
+          <button
+            class="w-full px-2.5 py-1.5 rounded-inner text-xs flex items-center justify-between transition-colors"
+            :class="
+              mail.activeScope.type === 'saved' && mail.activeScope.id === 'today_unread'
+                ? 'bg-accent-soft text-accent font-medium'
+                : 'text-ink-secondary hover:bg-surface-3'
+            "
+            @click="mail.setScope({ type: 'saved', id: 'today_unread', title: '今天未读' }); mobilePane = 'list'"
+          >
+            <span class="inline-flex items-center gap-2"><MailIcon :size="14" />今天未读</span>
+            <span class="tabular-nums">{{ mail.todayUnreadCount }}</span>
+          </button>
+          <button
+            class="w-full px-2.5 py-1.5 rounded-inner text-xs flex items-center justify-between transition-colors"
+            :class="
+              mail.activeScope.type === 'saved' && mail.activeScope.id === 'unreplied_3d'
+                ? 'bg-accent-soft text-accent font-medium'
+                : 'text-ink-secondary hover:bg-surface-3'
+            "
+            @click="mail.setScope({ type: 'saved', id: 'unreplied_3d', title: '三天内未回复' }); mobilePane = 'list'"
+          >
+            <span class="inline-flex items-center gap-2"><Clock :size="14" />三天内未回复</span>
+            <span class="tabular-nums">{{ mail.unreplied3dCount }}</span>
+          </button>
+        </div>
+
+        <!-- Tags -->
+        <div v-if="mail.tags.length">
+          <div class="px-2.5 py-1 text-[11px] font-medium text-ink-muted flex items-center gap-1.5">
+            <TagIcon :size="12" />
+            邮件标签
+          </div>
+          <button
+            v-for="tag in mail.tags"
+            :key="tag.id"
+            class="w-full px-2.5 py-1.5 rounded-inner text-xs flex items-center gap-2 transition-colors"
+            :class="
+              mail.activeScope.type === 'tag' && mail.activeScope.id === tag.id
+                ? 'bg-accent-soft text-accent font-medium'
+                : 'text-ink-secondary hover:bg-surface-3'
+            "
+            @click="mail.setScope({ type: 'tag', id: tag.id, title: tag.name }); mobilePane = 'list'"
+          >
+            <span class="w-2.5 h-2.5 rounded-full shrink-0" :style="{ backgroundColor: tag.color }" />
+            <span class="truncate">{{ tag.name }}</span>
+          </button>
+        </div>
+
+        <!-- Accounts & Folders -->
+        <div v-if="mail.accounts.length === 0" class="mx-1 p-3.5 rounded-outer bg-surface-1 hairline space-y-2.5">
+          <div class="text-xs font-semibold text-ink-primary">尚未绑定邮箱</div>
+          <p class="text-[11px] text-ink-muted leading-relaxed">
+            添加 QQ、163、Gmail、Outlook 或企业邮箱开始收发。
+          </p>
+          <AppButton variant="primary" size="sm" class="w-full" @click="wizardOpen = true">
+            添加邮箱账号
+          </AppButton>
+        </div>
+
+        <div v-for="acc in mail.accounts" :key="acc.id" class="space-y-0.5">
+          <div class="px-2.5 py-1 flex items-center justify-between text-[11px] font-semibold text-ink-primary">
+            <span class="truncate">{{ acc.name }}</span>
+            <button
+              class="text-ink-muted hover:text-accent"
+              title="新建文件夹"
+              @click="createFolderPrompt(acc.id)"
+            >
+              <FolderPlus :size="13" />
+            </button>
+          </div>
+          <button
+            v-for="fld in mail.foldersByAccount[acc.id] || []"
+            :key="fld.id"
+            class="w-full px-2.5 py-1.5 rounded-inner text-xs flex items-center justify-between transition-colors"
+            :class="
+              mail.activeScope.type === 'folder' && mail.activeScope.id === fld.id
+                ? 'bg-accent-soft text-accent font-medium'
+                : 'text-ink-secondary hover:bg-surface-3'
+            "
+            @click="mail.setScope({ type: 'folder', id: fld.id, title: fld.name }); mobilePane = 'list'"
+          >
+            <span class="truncate">{{ fld.name }}</span>
+            <span v-if="fld.unread_count > 0" class="tabular-nums font-semibold text-accent">
+              {{ fld.unread_count }}
+            </span>
+          </button>
+        </div>
+      </div>
+
+      <div v-if="mail.syncStatus" class="px-3 py-2 text-[11px] text-accent hairline-t truncate">
+        {{ mail.syncStatus }}
+      </div>
+    </aside>
+
+    <!-- Pane 2: Message List -->
+    <section
+      class="w-80 lg:w-96 shrink-0 h-full flex flex-col bg-surface-1 hairline-r overflow-hidden"
+      :class="mobilePane === 'list' ? 'flex w-full md:w-80 lg:w-96' : 'hidden md:flex'"
+    >
+      <div class="p-2.5 hairline-b space-y-2">
+        <div class="flex items-center gap-1.5">
+          <button
+            class="md:hidden px-2 py-1 rounded-inner bg-surface-3 text-xs"
+            @click="mobilePane = 'folders'"
+          >
+            文件夹
+          </button>
+          <div class="relative flex-1">
+            <Search :size="14" class="absolute left-2.5 top-2.5 text-ink-muted pointer-events-none" />
+            <input
+              v-model="mail.searchQuery"
+              placeholder="查找邮件（支持中文全文搜索）"
+              class="w-full h-8 pl-8 pr-2.5 rounded-inner text-xs bg-surface-2 text-ink-primary placeholder:text-ink-muted hairline input-focus"
+              @compositionend="onCompositionEnd"
+              @keydown="onSearchKey"
+            />
+          </div>
+          <AppButton size="sm" variant="ghost" @click="runSearch">搜索</AppButton>
+        </div>
+
+        <div class="flex items-center justify-between gap-1 text-xs">
+          <div class="flex items-center gap-1">
+            <button
+              v-for="f in ([['all', '全部'], ['unread', '未读'], ['flagged', '旗标']] as const)"
+              :key="f[0]"
+              class="px-2 py-1 rounded-inner transition-colors"
+              :class="mail.filter === f[0] ? 'bg-accent-soft text-accent font-medium' : 'text-ink-secondary hover:bg-surface-3'"
+              @click="mail.filter = f[0]; mail.loadMessages()"
+            >
+              {{ f[1] }}
+            </button>
+            <button
+              class="px-2 py-1 rounded-inner transition-colors"
+              :class="mail.threaded ? 'bg-accent-soft text-accent font-medium' : 'text-ink-secondary hover:bg-surface-3'"
+              @click="mail.threaded = !mail.threaded; mail.loadMessages()"
+            >
+              {{ mail.threaded ? '会话' : '列表' }}
+            </button>
+          </div>
+          <button class="text-ink-muted hover:text-ink-primary" @click="toggleSelectAll">
+            {{ mail.selectedIds.size ? '取消' : '全选' }}
+          </button>
+        </div>
+
+        <div v-if="mail.selectedIds.size > 0" class="flex items-center gap-1.5 pt-1 text-xs">
+          <span class="text-ink-muted">已选 {{ mail.selectedIds.size }}</span>
+          <AppButton size="sm" variant="ghost" @click="batchAction('mark_read')">已读</AppButton>
+          <AppButton size="sm" variant="ghost" @click="batchAction('flag')">旗标</AppButton>
+          <AppButton size="sm" variant="ghost" @click="batchAction('trash')">删除</AppButton>
+        </div>
+
+        <div class="flex items-center justify-between text-[11px] text-ink-muted tabular-nums">
+          <span>{{ mail.activeScope.title }} · 共 {{ mail.total }} 封</span>
+          <div class="flex items-center gap-2">
+            <button :disabled="mail.page <= 1" class="disabled:opacity-40" @click="mail.page--; mail.loadMessages()">上一页</button>
+            <span>{{ mail.page }}</span>
+            <button
+              :disabled="mail.page * mail.pageSize >= mail.total"
+              class="disabled:opacity-40"
+              @click="mail.page++; mail.loadMessages()"
+            >
+              下一页
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <div class="flex-1 overflow-y-auto divide-y divide-[var(--border-hairline)]">
+        <AppEmptyState
+          v-if="!mail.loadingList && mail.messages.length === 0"
+          title="暂无匹配的邮件"
+          description="尝试切换文件夹、清空搜索词，或点击收取同步最新邮件。"
+        />
+        <div
+          v-for="m in mail.messages"
+          :key="m.id"
+          class="px-3 py-2.5 cursor-pointer transition-colors hover:bg-surface-2"
+          :class="mail.selectedMessageId === m.id ? 'bg-accent-soft/70' : ''"
+          @click="openMsg(m.id)"
+        >
+          <div class="flex items-center gap-2">
+            <input
+              type="checkbox"
+              :checked="mail.selectedIds.has(m.id)"
+              class="rounded shrink-0"
+              @click.stop="toggleRow(m.id)"
+            />
+            <span
+              class="w-1.5 h-1.5 rounded-full shrink-0"
+              :class="m.is_read ? 'bg-transparent' : 'bg-accent'"
+            />
+            <span class="text-xs truncate flex-1" :class="m.is_read ? 'text-ink-secondary' : 'font-semibold text-ink-primary'">
+              {{ m.from_name || m.from_addr }}
+            </span>
+            <span class="text-[11px] text-ink-muted tabular-nums shrink-0">
+              {{ formatTimeShort(m.sent_at) }}
+            </span>
+          </div>
+          <div class="mt-1 pl-6 flex items-center gap-1.5">
+            <span class="text-xs truncate flex-1" :class="m.is_read ? 'text-ink-primary' : 'font-semibold text-ink-primary'">
+              {{ m.subject || '(无主题)' }}
+            </span>
+            <Paperclip v-if="m.has_attachments" :size="12" class="text-ink-muted shrink-0" />
+            <Flag
+              :size="12"
+              class="shrink-0"
+              :class="m.is_flagged ? 'text-amber-500 fill-amber-500' : 'text-ink-muted/40 hover:text-amber-500'"
+              @click.stop="toggleFlag(m.id)"
+            />
+          </div>
+          <p class="mt-0.5 pl-6 text-[11px] text-ink-muted truncate">{{ m.snippet }}</p>
+          <div v-if="m.tags.length || m.track_status !== 'none' || (mail.threadCounts[m.thread_id] || 0) > 1" class="mt-1 pl-6 flex flex-wrap gap-1">
+            <AppBadge v-if="(mail.threadCounts[m.thread_id] || 0) > 1" tone="blue">
+              {{ mail.threadCounts[m.thread_id] }} 封会话
+            </AppBadge>
+            <AppBadge v-if="m.track_status !== 'none'" tone="green">
+              {{ trackStatusLabel(m.track_status) }}
+            </AppBadge>
+            <span
+              v-for="t in m.tags"
+              :key="t.id"
+              class="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] text-white"
+              :style="{ backgroundColor: t.color }"
+            >
+              {{ t.name }}
+            </span>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Pane 3: Reader -->
+    <section
+      class="flex-1 min-w-0 h-full flex flex-col bg-surface-1 overflow-hidden"
+      :class="mobilePane === 'reader' ? 'flex' : 'hidden md:flex'"
+    >
+      <div v-if="!currentDetail" class="flex-1 flex items-center justify-center">
+        <AppEmptyState
+          title="欢迎使用 RustMail"
+          description="从左侧列表选择一封邮件阅读，支持沙箱高保真 HTML 预览与明暗主题联动。"
+        />
+      </div>
+
+      <template v-else>
+        <div class="px-4 md:px-5 py-3.5 hairline-b space-y-2.5 shrink-0">
+          <div class="grid grid-cols-[auto_1fr] md:grid-cols-[1fr_auto] items-center md:items-start gap-x-2 gap-y-2.5">
+            <button
+              class="md:hidden inline-flex items-center text-xs font-medium text-accent whitespace-nowrap py-1"
+              @click="mobilePane = 'list'"
+            >
+              返回列表
+            </button>
+
+            <div class="flex items-center justify-end gap-1 sm:gap-1.5 shrink-0 md:col-start-2 md:row-start-1">
+              <AppButton size="sm" variant="primary" @click="openCompose(true)">
+                <Reply :size="14" />回复
+              </AppButton>
+              <AppButton size="sm" :loading="aiLoading" @click="runAiSummary">
+                <Sparkles :size="14" />AI 摘要
+              </AppButton>
+              <AppButton size="sm" variant="ghost" @click="toggleFlag(currentDetail.summary.id)">
+                <Flag
+                  :size="14"
+                  :class="currentDetail.summary.is_flagged ? 'text-amber-500 fill-amber-500' : ''"
+                />
+              </AppButton>
+              <AppButton size="sm" variant="ghost" @click="trashSelected">
+                <Trash2 :size="14" />
+              </AppButton>
+            </div>
+
+            <div class="col-span-2 md:col-span-1 md:col-start-1 md:row-start-1 min-w-0">
+              <h2 class="text-base font-semibold text-ink-primary prose-pretty break-words">
+                {{ currentDetail.summary.subject || '(无主题)' }}
+              </h2>
+              <div class="mt-1.5 text-xs text-ink-secondary flex flex-wrap gap-x-3 gap-y-1 break-all">
+                <span>发件人：{{ currentDetail.summary.from_name }} &lt;{{ currentDetail.summary.from_addr }}&gt;</span>
+                <span>收件人：{{ currentDetail.summary.to_addrs.join(', ') }}</span>
+                <span class="tabular-nums">{{ formatDateTime(currentDetail.summary.sent_at) }}</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="flex flex-wrap items-center gap-2 text-xs">
+            <button
+              v-for="tab in ([['body', '正文'], ['plain', '纯文本'], ['corr', `往来 (${mail.detail?.correspondence.length || 0})`], ['track', `追踪 (${currentDetail.track_events.length})`]] as const)"
+              :key="tab[0]"
+              class="px-2.5 py-1 rounded-inner transition-colors"
+              :class="readerTab === tab[0] ? 'bg-accent-soft text-accent font-medium' : 'text-ink-secondary hover:bg-surface-3'"
+              @click="readerTab = tab[0]"
+            >
+              {{ tab[1] }}
+            </button>
+          </div>
+
+          <div
+            v-if="(mail.detail?.blocked_remote_images || 0) > 0 && !allowRemoteImages && readerTab === 'body'"
+            class="px-3 py-2 rounded-inner bg-amber-500/10 text-amber-800 dark:text-amber-300 text-xs flex flex-wrap items-center justify-between gap-2"
+          >
+            <span>已拦截 {{ mail.detail?.blocked_remote_images }} 张外部追踪图片以保护隐私。</span>
+            <button class="underline font-medium shrink-0" @click="reloadRemoteImages">加载外部图片</button>
+          </div>
+
+          <div
+            v-if="aiSummary"
+            class="p-3 rounded-inner bg-accent-soft text-xs text-ink-primary whitespace-pre-wrap leading-relaxed"
+          >
+            {{ aiSummary }}
+          </div>
+        </div>
+
+        <div class="flex-1 min-h-0 overflow-auto flex flex-col">
+          <!-- Sandboxed HTML Email Reader (no allow-scripts, no allow-same-origin) -->
+          <iframe
+            v-if="readerTab === 'body' && sanitizedHtml"
+            class="w-full flex-1 min-h-[360px] border-0"
+            sandbox="allow-popups allow-popups-to-escape-sandbox"
+            referrerpolicy="no-referrer"
+            :srcdoc="sanitizedHtml"
+            title="邮件正文"
+          />
+          <pre
+            v-else-if="readerTab === 'body' || readerTab === 'plain'"
+            class="p-5 text-sm text-ink-primary whitespace-pre-wrap font-sans leading-relaxed"
+          >{{ currentDetail.text_body }}</pre>
+
+          <div v-else-if="readerTab === 'corr'" class="p-4 space-y-2">
+            <div
+              v-for="c in mail.detail?.correspondence || []"
+              :key="c.id"
+              class="p-3 rounded-inner bg-surface-2 hairline cursor-pointer hover:bg-surface-3"
+              @click="openMsg(c.id)"
+            >
+              <div class="flex justify-between text-xs">
+                <span class="font-medium">{{ c.subject }}</span>
+                <span class="text-ink-muted tabular-nums">{{ formatDateTime(c.sent_at) }}</span>
+              </div>
+              <p class="text-xs text-ink-muted mt-1 truncate">{{ c.snippet }}</p>
+            </div>
+          </div>
+
+          <div v-else class="p-4 space-y-2">
+            <AppEmptyState v-if="currentDetail.track_events.length === 0" title="暂无追踪事件" />
+            <div
+              v-for="ev in currentDetail.track_events"
+              :key="ev.id"
+              class="p-3 rounded-inner bg-surface-2 hairline text-xs flex items-start justify-between gap-3"
+            >
+              <div>
+                <div class="font-medium text-ink-primary">
+                  {{ ev.kind }}
+                  <span v-if="ev.is_privacy_proxy" class="text-amber-600">（隐私代理预加载）</span>
+                </div>
+                <div class="text-ink-muted mt-0.5">{{ ev.detail || ev.user_agent || '—' }}</div>
+              </div>
+              <div class="text-right text-ink-muted tabular-nums shrink-0">
+                <div>{{ formatDateTime(ev.occurred_at) }}</div>
+                <div v-if="ev.ip">{{ ev.ip }}</div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div
+          v-if="currentDetail.attachments.length"
+          class="px-5 py-2.5 bg-surface-2 hairline-t flex flex-wrap items-center gap-2 shrink-0"
+        >
+          <Paperclip :size="14" class="text-ink-muted" />
+          <a
+            v-for="att in currentDetail.attachments"
+            :key="att.id"
+            :href="`/api/attachments/${encodeURIComponent(att.id)}/download`"
+            class="px-2.5 py-1 rounded-inner bg-surface-1 hairline text-xs text-ink-primary hover:border-accent"
+          >
+            {{ middleTruncate(att.filename) }}
+          </a>
+        </div>
+      </template>
+    </section>
+    </template>
+
+    <AccountWizardModal :open="wizardOpen" @close="wizardOpen = false" @saved="mail.loadBootstrap()" />
+    <ComposeModal
+      :open="composeOpen"
+      :initial-to="composeInit.to"
+      :initial-subject="composeInit.subject"
+      :initial-body="composeInit.body"
+      :in-reply-to="composeInit.inReplyTo"
+      @close="composeOpen = false"
+      @sent="mail.loadMessages()"
+    />
+  </div>
+</template>

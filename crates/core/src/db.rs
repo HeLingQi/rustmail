@@ -14,21 +14,24 @@ use crate::ipc::{MessageFilter, MessageSort};
 use crate::model::{
     Account, AccountConfig, AiApprovalStatus, AiAuditLog, AiSettings, AttachmentListItem,
     AttachmentMeta, ComposeDraft, Contact, ContactGroup, ContactNote, Folder, FolderRole,
-    MailTemplate, MessageDetail, MessageSummary, PendingAiApproval, SavedSearch, SavedSearchKind,
-    ScheduledSend, ScheduledSendStatus, Signature, Tag, TrackStatusBadge,
+    MailTemplate, MessageDetail, MessageSummary, PendingAiApproval, PublicUser, SavedSearch,
+    SavedSearchKind, ScheduledSend, ScheduledSendStatus, Signature, Tag, TrackStatusBadge,
+    UserRecord, UserRole, WebSession,
 };
 use crate::tokenizer::{build_fts_query, tokenize_for_fts};
 
 const SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS accounts (
     id TEXT PRIMARY KEY,
+    owner_user_id TEXT NOT NULL DEFAULT '',
     name TEXT NOT NULL,
-    email TEXT NOT NULL UNIQUE,
+    email TEXT NOT NULL,
     protocol TEXT NOT NULL,
     config_json TEXT NOT NULL DEFAULT '{}',
     credential_ref TEXT,
     enabled INTEGER NOT NULL DEFAULT 1,
-    created_at INTEGER NOT NULL
+    created_at INTEGER NOT NULL,
+    UNIQUE(owner_user_id, email)
 );
 
 CREATE TABLE IF NOT EXISTS folders (
@@ -94,8 +97,10 @@ CREATE TABLE IF NOT EXISTS attachments (
 
 CREATE TABLE IF NOT EXISTS tags (
     id TEXT PRIMARY KEY,
-    name TEXT NOT NULL UNIQUE,
-    color TEXT NOT NULL
+    owner_user_id TEXT NOT NULL DEFAULT '',
+    name TEXT NOT NULL,
+    color TEXT NOT NULL,
+    UNIQUE(owner_user_id, name)
 );
 
 CREATE TABLE IF NOT EXISTS message_tags (
@@ -106,6 +111,7 @@ CREATE TABLE IF NOT EXISTS message_tags (
 
 CREATE TABLE IF NOT EXISTS rules (
     id TEXT PRIMARY KEY,
+    owner_user_id TEXT NOT NULL DEFAULT '',
     name TEXT NOT NULL,
     account_id TEXT,
     condition_json TEXT NOT NULL,
@@ -116,6 +122,7 @@ CREATE TABLE IF NOT EXISTS rules (
 
 CREATE TABLE IF NOT EXISTS saved_searches (
     id TEXT PRIMARY KEY,
+    owner_user_id TEXT NOT NULL DEFAULT '',
     name TEXT NOT NULL,
     kind TEXT NOT NULL,
     query TEXT NOT NULL DEFAULT '',
@@ -124,15 +131,19 @@ CREATE TABLE IF NOT EXISTS saved_searches (
 
 CREATE TABLE IF NOT EXISTS contact_groups (
     id TEXT PRIMARY KEY,
-    name TEXT NOT NULL UNIQUE
+    owner_user_id TEXT NOT NULL DEFAULT '',
+    name TEXT NOT NULL,
+    UNIQUE(owner_user_id, name)
 );
 
 CREATE TABLE IF NOT EXISTS contacts (
     id TEXT PRIMARY KEY,
+    owner_user_id TEXT NOT NULL DEFAULT '',
     name TEXT NOT NULL,
-    email TEXT NOT NULL UNIQUE,
+    email TEXT NOT NULL,
     company TEXT,
-    group_id TEXT REFERENCES contact_groups(id) ON DELETE SET NULL
+    group_id TEXT REFERENCES contact_groups(id) ON DELETE SET NULL,
+    UNIQUE(owner_user_id, email)
 );
 
 CREATE TABLE IF NOT EXISTS contact_notes (
@@ -144,6 +155,7 @@ CREATE TABLE IF NOT EXISTS contact_notes (
 
 CREATE TABLE IF NOT EXISTS signatures (
     id TEXT PRIMARY KEY,
+    owner_user_id TEXT NOT NULL DEFAULT '',
     account_id TEXT REFERENCES accounts(id) ON DELETE CASCADE,
     name TEXT NOT NULL,
     html_body TEXT NOT NULL,
@@ -152,6 +164,7 @@ CREATE TABLE IF NOT EXISTS signatures (
 
 CREATE TABLE IF NOT EXISTS templates (
     id TEXT PRIMARY KEY,
+    owner_user_id TEXT NOT NULL DEFAULT '',
     name TEXT NOT NULL,
     subject TEXT NOT NULL DEFAULT '',
     html_body TEXT NOT NULL
@@ -201,6 +214,7 @@ CREATE INDEX IF NOT EXISTS idx_track_events_track_time ON track_events(track_id,
 
 CREATE TABLE IF NOT EXISTS ai_audit_logs (
     id TEXT PRIMARY KEY,
+    owner_user_id TEXT NOT NULL DEFAULT '',
     client_name TEXT NOT NULL,
     tool_name TEXT NOT NULL,
     payload_json TEXT NOT NULL,
@@ -210,6 +224,7 @@ CREATE TABLE IF NOT EXISTS ai_audit_logs (
 
 CREATE TABLE IF NOT EXISTS pending_ai_approvals (
     id TEXT PRIMARY KEY,
+    owner_user_id TEXT NOT NULL DEFAULT '',
     client_name TEXT NOT NULL,
     draft_json TEXT NOT NULL,
     status TEXT NOT NULL DEFAULT 'pending',
@@ -234,6 +249,32 @@ CREATE TABLE IF NOT EXISTS scheduled_sends (
     created_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_scheduled_sends_due ON scheduled_sends(status, send_at);
+
+CREATE TABLE IF NOT EXISTS users (
+    id TEXT PRIMARY KEY,
+    username TEXT NOT NULL UNIQUE,
+    display_name TEXT NOT NULL,
+    email TEXT,
+    password_hash TEXT NOT NULL,
+    oauth_subject TEXT,
+    auth_provider TEXT NOT NULL DEFAULT 'oauth',
+    role TEXT NOT NULL DEFAULT 'member',
+    disabled INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS web_sessions (
+    token_hash TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    csrf_token TEXT NOT NULL,
+    oauth_token_enc TEXT,
+    user_agent TEXT,
+    ip_addr TEXT,
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_web_sessions_user ON web_sessions(user_id);
+CREATE INDEX IF NOT EXISTS idx_web_sessions_expires ON web_sessions(expires_at);
 "#;
 
 pub type MessageRemoteRef = (String, Option<String>, Option<String>);
@@ -297,6 +338,219 @@ impl MailDb {
         self.conn.execute_batch(SCHEMA_SQL)?;
         self.migrate_remote_uid()?;
         self.migrate_campaign_recipients()?;
+        self.migrate_oauth_and_multi_user()?;
+        Ok(())
+    }
+
+    fn table_columns(&self, table: &str) -> Result<HashSet<String>, CoreError> {
+        let mut stmt = self.conn.prepare(&format!("PRAGMA table_info({table})"))?;
+        let names = stmt.query_map([], |r| r.get::<_, String>(1))?;
+        names
+            .collect::<Result<HashSet<_>, _>>()
+            .map_err(CoreError::from)
+    }
+
+    fn table_needs_composite_unique(
+        &self,
+        table: &str,
+        single_col: &str,
+    ) -> Result<bool, CoreError> {
+        let sql: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?1",
+                params![table],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(ddl) = sql else {
+            return Ok(false);
+        };
+        let norm = ddl.to_ascii_lowercase();
+        let needle = format!("{single_col} text not null unique");
+        Ok(norm.contains(&needle) && !norm.contains("unique(owner_user_id"))
+    }
+
+    fn migrate_oauth_and_multi_user(&self) -> Result<(), CoreError> {
+        let user_cols = self.table_columns("users")?;
+        if !user_cols.contains("email") {
+            self.conn
+                .execute("ALTER TABLE users ADD COLUMN email TEXT", [])?;
+        }
+        if !user_cols.contains("oauth_subject") {
+            self.conn
+                .execute("ALTER TABLE users ADD COLUMN oauth_subject TEXT", [])?;
+        }
+        if !user_cols.contains("auth_provider") {
+            self.conn.execute(
+                "ALTER TABLE users ADD COLUMN auth_provider TEXT NOT NULL DEFAULT 'local'",
+                [],
+            )?;
+        }
+        self.conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_users_oauth_subject
+             ON users(oauth_subject) WHERE oauth_subject IS NOT NULL",
+            [],
+        )?;
+        self.conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_users_email_lower ON users(LOWER(email))",
+            [],
+        )?;
+
+        let sess_cols = self.table_columns("web_sessions")?;
+        if !sess_cols.contains("oauth_token_enc") {
+            self.conn.execute(
+                "ALTER TABLE web_sessions ADD COLUMN oauth_token_enc TEXT",
+                [],
+            )?;
+        }
+
+        // Rebuild legacy tables that had global UNIQUE constraints into per-owner composite UNIQUE.
+        let need_accounts = self.table_needs_composite_unique("accounts", "email")?;
+        let need_tags = self.table_needs_composite_unique("tags", "name")?;
+        let need_groups = self.table_needs_composite_unique("contact_groups", "name")?;
+        let need_contacts = self.table_needs_composite_unique("contacts", "email")?;
+        if need_accounts || need_tags || need_groups || need_contacts {
+            self.conn.pragma_update(None, "foreign_keys", "OFF")?;
+            let rebuild_res = self.conn.execute_batch(&format!(
+                "BEGIN IMMEDIATE;
+                 {}
+                 {}
+                 {}
+                 {}
+                 COMMIT;",
+                if need_accounts {
+                    let cols = self.table_columns("accounts")?;
+                    let owner_expr = if cols.contains("owner_user_id") {
+                        "owner_user_id"
+                    } else {
+                        "''"
+                    };
+                    format!(
+                        "CREATE TABLE accounts_new (
+                            id TEXT PRIMARY KEY,
+                            owner_user_id TEXT NOT NULL DEFAULT '',
+                            name TEXT NOT NULL,
+                            email TEXT NOT NULL,
+                            protocol TEXT NOT NULL,
+                            config_json TEXT NOT NULL DEFAULT '{{}}',
+                            credential_ref TEXT,
+                            enabled INTEGER NOT NULL DEFAULT 1,
+                            created_at INTEGER NOT NULL,
+                            UNIQUE(owner_user_id, email)
+                         );
+                         INSERT INTO accounts_new (id, owner_user_id, name, email, protocol, config_json, credential_ref, enabled, created_at)
+                         SELECT id, {owner_expr}, name, email, protocol, config_json, credential_ref, enabled, created_at FROM accounts;
+                         DROP TABLE accounts;
+                         ALTER TABLE accounts_new RENAME TO accounts;"
+                    )
+                } else {
+                    String::new()
+                },
+                if need_tags {
+                    let cols = self.table_columns("tags")?;
+                    let owner_expr = if cols.contains("owner_user_id") {
+                        "owner_user_id"
+                    } else {
+                        "''"
+                    };
+                    format!(
+                        "CREATE TABLE tags_new (
+                            id TEXT PRIMARY KEY,
+                            owner_user_id TEXT NOT NULL DEFAULT '',
+                            name TEXT NOT NULL,
+                            color TEXT NOT NULL,
+                            UNIQUE(owner_user_id, name)
+                         );
+                         INSERT INTO tags_new (id, owner_user_id, name, color)
+                         SELECT id, {owner_expr}, name, color FROM tags;
+                         DROP TABLE tags;
+                         ALTER TABLE tags_new RENAME TO tags;"
+                    )
+                } else {
+                    String::new()
+                },
+                if need_groups {
+                    let cols = self.table_columns("contact_groups")?;
+                    let owner_expr = if cols.contains("owner_user_id") {
+                        "owner_user_id"
+                    } else {
+                        "''"
+                    };
+                    format!(
+                        "CREATE TABLE contact_groups_new (
+                            id TEXT PRIMARY KEY,
+                            owner_user_id TEXT NOT NULL DEFAULT '',
+                            name TEXT NOT NULL,
+                            UNIQUE(owner_user_id, name)
+                         );
+                         INSERT INTO contact_groups_new (id, owner_user_id, name)
+                         SELECT id, {owner_expr}, name FROM contact_groups;
+                         DROP TABLE contact_groups;
+                         ALTER TABLE contact_groups_new RENAME TO contact_groups;"
+                    )
+                } else {
+                    String::new()
+                },
+                if need_contacts {
+                    let cols = self.table_columns("contacts")?;
+                    let owner_expr = if cols.contains("owner_user_id") {
+                        "owner_user_id"
+                    } else {
+                        "''"
+                    };
+                    format!(
+                        "CREATE TABLE contacts_new (
+                            id TEXT PRIMARY KEY,
+                            owner_user_id TEXT NOT NULL DEFAULT '',
+                            name TEXT NOT NULL,
+                            email TEXT NOT NULL,
+                            company TEXT,
+                            group_id TEXT REFERENCES contact_groups(id) ON DELETE SET NULL,
+                            UNIQUE(owner_user_id, email)
+                         );
+                         INSERT INTO contacts_new (id, owner_user_id, name, email, company, group_id)
+                         SELECT id, {owner_expr}, name, email, company, group_id FROM contacts;
+                         DROP TABLE contacts;
+                         ALTER TABLE contacts_new RENAME TO contacts;"
+                    )
+                } else {
+                    String::new()
+                },
+            ));
+            let _ = self.conn.pragma_update(None, "foreign_keys", "ON");
+            if let Err(e) = rebuild_res {
+                let _ = self.conn.execute_batch("ROLLBACK;");
+                return Err(e.into());
+            }
+        }
+
+        for table in [
+            "accounts",
+            "tags",
+            "contact_groups",
+            "contacts",
+            "rules",
+            "saved_searches",
+            "signatures",
+            "templates",
+            "pending_ai_approvals",
+            "ai_audit_logs",
+        ] {
+            let cols = self.table_columns(table)?;
+            if !cols.contains("owner_user_id") {
+                self.conn.execute(
+                    &format!(
+                        "ALTER TABLE {table} ADD COLUMN owner_user_id TEXT NOT NULL DEFAULT ''"
+                    ),
+                    [],
+                )?;
+            }
+            self.conn.execute(
+                &format!("CREATE INDEX IF NOT EXISTS idx_{table}_owner ON {table}(owner_user_id)"),
+                [],
+            )?;
+        }
         Ok(())
     }
 
@@ -1529,7 +1783,7 @@ impl MailDb {
         self.conn.execute(
             "INSERT INTO contacts (id, name, email, company, group_id)
              VALUES (?1, ?2, ?3, ?4, ?5)
-             ON CONFLICT(email) DO UPDATE SET name = excluded.name,
+             ON CONFLICT(owner_user_id, email) DO UPDATE SET name = excluded.name,
                  company = excluded.company, group_id = excluded.group_id",
             params![c.id, c.name, c.email, c.company, c.group_id],
         )?;
@@ -2590,6 +2844,1384 @@ impl MailDb {
             .optional()?)
     }
 
+    pub fn lookup_track_sent_at(&self, track_id: &str) -> Result<Option<i64>, CoreError> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT sent_at FROM messages WHERE track_id = ?1 ORDER BY sent_at DESC LIMIT 1",
+                params![track_id],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    pub fn lookup_track_owner(&self, track_id: &str) -> Result<Option<String>, CoreError> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT a.owner_user_id
+                 FROM messages m
+                 JOIN accounts a ON a.id = m.account_id
+                 WHERE m.track_id = ?1
+                 ORDER BY m.sent_at DESC LIMIT 1",
+                params![track_id],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    pub fn count_users(&self) -> Result<i64, CoreError> {
+        Ok(self
+            .conn
+            .query_row("SELECT COUNT(*) FROM users", [], |r| r.get(0))?)
+    }
+
+    pub fn create_user(&self, user: &UserRecord) -> Result<(), CoreError> {
+        let email = user
+            .email
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+        self.conn.execute(
+            "INSERT INTO users (id, username, display_name, email, password_hash, oauth_subject, auth_provider, role, disabled, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                user.id,
+                user.username.trim().to_ascii_lowercase(),
+                user.display_name.trim(),
+                email,
+                user.password_hash,
+                user.oauth_subject,
+                user.auth_provider,
+                user.role.as_str(),
+                i64::from(user.disabled),
+                user.created_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Atomically binds or creates a Connect OAuth user inside one transaction:
+    /// 1) lookup by `oauth_subject`,
+    /// 2) else bind legacy local row (`oauth_subject IS NULL`) matching lowercase `email`,
+    /// 3) else create a new oauth-only user with username collision fallback.
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_oauth_user(
+        &mut self,
+        oauth_subject: &str,
+        uid: u64,
+        preferred_username: &str,
+        display_name: &str,
+        email: Option<&str>,
+        force_admin: bool,
+        now: i64,
+    ) -> Result<(UserRecord, bool), CoreError> {
+        let email_norm = email
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+        let clean_display = {
+            let d = display_name.trim();
+            if d.is_empty() {
+                preferred_username.trim().to_owned()
+            } else {
+                d.chars().take(64).collect()
+            }
+        };
+        let tx = self.conn.transaction()?;
+        if let Some(mut existing) = tx
+            .query_row(
+                "SELECT id, username, display_name, email, password_hash, oauth_subject, auth_provider, role, disabled, created_at
+                 FROM users WHERE oauth_subject = ?1",
+                params![oauth_subject],
+                map_user_record,
+            )
+            .optional()?
+        {
+            let next_role = if force_admin {
+                UserRole::Admin
+            } else {
+                existing.role
+            };
+            let next_email = email_norm.clone().or(existing.email.clone());
+            tx.execute(
+                "UPDATE users SET display_name = ?2, email = ?3, role = ?4 WHERE id = ?1",
+                params![existing.id, clean_display, next_email, next_role.as_str()],
+            )?;
+            tx.commit()?;
+            existing.display_name = clean_display;
+            existing.email = next_email;
+            existing.role = next_role;
+            return Ok((existing, false));
+        }
+
+        if let Some(ref em) = email_norm
+            && let Some(mut legacy) = tx
+                .query_row(
+                    "SELECT id, username, display_name, email, password_hash, oauth_subject, auth_provider, role, disabled, created_at
+                     FROM users
+                     WHERE oauth_subject IS NULL AND (LOWER(email) = ?1 OR (email IS NULL AND LOWER(username) = ?1))
+                     LIMIT 1",
+                    params![em],
+                    map_user_record,
+                )
+                .optional()?
+        {
+            let next_role = if force_admin {
+                UserRole::Admin
+            } else {
+                legacy.role
+            };
+            tx.execute(
+                "UPDATE users
+                 SET oauth_subject = ?2, auth_provider = 'oauth', password_hash = '!oauth-only!',
+                     display_name = ?3, email = ?4, role = ?5
+                 WHERE id = ?1",
+                params![
+                    legacy.id,
+                    oauth_subject,
+                    clean_display,
+                    em,
+                    next_role.as_str()
+                ],
+            )?;
+            tx.commit()?;
+            legacy.oauth_subject = Some(oauth_subject.to_owned());
+            legacy.auth_provider = "oauth".into();
+            legacy.password_hash = "!oauth-only!".into();
+            legacy.display_name = clean_display;
+            legacy.email = Some(em.clone());
+            legacy.role = next_role;
+            return Ok((legacy, true));
+        }
+
+        let user_count: i64 = tx.query_row("SELECT COUNT(*) FROM users", [], |r| r.get(0))?;
+        let role = if force_admin || user_count == 0 {
+            UserRole::Admin
+        } else {
+            UserRole::Member
+        };
+        let base_raw = preferred_username
+            .trim()
+            .to_ascii_lowercase()
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+            .take(40)
+            .collect::<String>();
+        let base = if base_raw.len() >= 2 {
+            base_raw
+        } else {
+            format!("user_{uid}")
+        };
+        let candidates = [
+            base.clone(),
+            format!("{base}_{uid}"),
+            format!(
+                "connect_{uid}_{}",
+                &Uuid::new_v4().simple().to_string()[..6]
+            ),
+        ];
+        let mut chosen_username = None;
+        for cand in candidates {
+            let exists: Option<i64> = tx
+                .query_row(
+                    "SELECT 1 FROM users WHERE username = ?1 LIMIT 1",
+                    params![cand],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if exists.is_none() {
+                chosen_username = Some(cand);
+                break;
+            }
+        }
+        let username =
+            chosen_username.unwrap_or_else(|| format!("connect_{uid}_{}", Uuid::new_v4().simple()));
+        let rec = UserRecord {
+            id: format!("usr-{}", Uuid::new_v4().simple()),
+            username,
+            display_name: clean_display,
+            email: email_norm,
+            password_hash: "!oauth-only!".into(),
+            oauth_subject: Some(oauth_subject.to_owned()),
+            auth_provider: "oauth".into(),
+            role,
+            disabled: false,
+            created_at: now,
+        };
+        tx.execute(
+            "INSERT INTO users (id, username, display_name, email, password_hash, oauth_subject, auth_provider, role, disabled, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, ?9)",
+            params![
+                rec.id,
+                rec.username,
+                rec.display_name,
+                rec.email,
+                rec.password_hash,
+                rec.oauth_subject,
+                rec.auth_provider,
+                rec.role.as_str(),
+                rec.created_at,
+            ],
+        )?;
+        tx.commit()?;
+        Ok((rec, false))
+    }
+
+    pub fn claim_unowned_data_for_user(&mut self, user_id: &str) -> Result<(), CoreError> {
+        let tx = self.conn.transaction()?;
+        for table in [
+            "accounts",
+            "tags",
+            "contact_groups",
+            "contacts",
+            "rules",
+            "saved_searches",
+            "signatures",
+            "templates",
+            "pending_ai_approvals",
+            "ai_audit_logs",
+        ] {
+            tx.execute(
+                &format!("UPDATE {table} SET owner_user_id = ?1 WHERE owner_user_id = ''"),
+                params![user_id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn update_user_role(&self, id: &str, role: UserRole) -> Result<bool, CoreError> {
+        let changed = self.conn.execute(
+            "UPDATE users SET role = ?2 WHERE id = ?1",
+            params![id, role.as_str()],
+        )?;
+        Ok(changed == 1)
+    }
+
+    pub fn get_user_by_username(&self, username: &str) -> Result<Option<UserRecord>, CoreError> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT id, username, display_name, email, password_hash, oauth_subject, auth_provider, role, disabled, created_at
+                 FROM users WHERE username = ?1",
+                params![username.trim().to_ascii_lowercase()],
+                map_user_record,
+            )
+            .optional()?)
+    }
+
+    pub fn get_user_by_id(&self, id: &str) -> Result<Option<UserRecord>, CoreError> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT id, username, display_name, email, password_hash, oauth_subject, auth_provider, role, disabled, created_at
+                 FROM users WHERE id = ?1",
+                params![id],
+                map_user_record,
+            )
+            .optional()?)
+    }
+
+    pub fn list_users(&self) -> Result<Vec<PublicUser>, CoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, username, display_name, email, oauth_subject, password_hash, auth_provider, role, disabled, created_at
+             FROM users ORDER BY created_at ASC",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                let role_s: String = r.get(7)?;
+                Ok(PublicUser {
+                    id: r.get(0)?,
+                    username: r.get(1)?,
+                    display_name: r.get(2)?,
+                    email: r.get(3)?,
+                    oauth_subject: r.get(4)?,
+                    role: UserRole::from_db_str(&role_s),
+                    disabled: r.get::<_, i64>(8)? != 0,
+                    created_at: r.get(9)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn update_user_password(&self, id: &str, password_hash: &str) -> Result<bool, CoreError> {
+        let changed = self.conn.execute(
+            "UPDATE users SET password_hash = ?2 WHERE id = ?1",
+            params![id, password_hash],
+        )?;
+        Ok(changed == 1)
+    }
+
+    pub fn set_user_disabled(&self, id: &str, disabled: bool) -> Result<bool, CoreError> {
+        let changed = self.conn.execute(
+            "UPDATE users SET disabled = ?2 WHERE id = ?1",
+            params![id, i64::from(disabled)],
+        )?;
+        Ok(changed == 1)
+    }
+
+    pub fn count_active_admins(&self) -> Result<i64, CoreError> {
+        Ok(self.conn.query_row(
+            "SELECT COUNT(*) FROM users WHERE role = 'admin' AND disabled = 0",
+            [],
+            |r| r.get(0),
+        )?)
+    }
+
+    pub fn delete_user(&self, id: &str) -> Result<bool, CoreError> {
+        let changed = self
+            .conn
+            .execute("DELETE FROM users WHERE id = ?1", params![id])?;
+        Ok(changed == 1)
+    }
+
+    pub fn create_web_session(&self, session: &WebSession) -> Result<(), CoreError> {
+        self.conn.execute(
+            "INSERT INTO web_sessions (token_hash, user_id, csrf_token, oauth_token_enc, user_agent, ip_addr, created_at, expires_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                session.token_hash,
+                session.user_id,
+                session.csrf_token,
+                session.oauth_token_enc,
+                session.user_agent,
+                session.ip_addr,
+                session.created_at,
+                session.expires_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_valid_web_session(
+        &self,
+        token_hash: &str,
+        now: i64,
+    ) -> Result<Option<(WebSession, PublicUser)>, CoreError> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT s.token_hash, s.user_id, s.csrf_token, s.oauth_token_enc, s.user_agent, s.ip_addr,
+                        s.created_at, s.expires_at,
+                        u.id, u.username, u.display_name, u.email, u.oauth_subject, u.role, u.disabled, u.created_at
+                 FROM web_sessions s
+                 JOIN users u ON u.id = s.user_id
+                 WHERE s.token_hash = ?1 AND s.expires_at > ?2 AND u.disabled = 0",
+                params![token_hash, now],
+                |r| {
+                    let role_s: String = r.get(13)?;
+                    Ok((
+                        WebSession {
+                            token_hash: r.get(0)?,
+                            user_id: r.get(1)?,
+                            csrf_token: r.get(2)?,
+                            oauth_token_enc: r.get(3)?,
+                            user_agent: r.get(4)?,
+                            ip_addr: r.get(5)?,
+                            created_at: r.get(6)?,
+                            expires_at: r.get(7)?,
+                        },
+                        PublicUser {
+                            id: r.get(8)?,
+                            username: r.get(9)?,
+                            display_name: r.get(10)?,
+                            email: r.get(11)?,
+                            oauth_subject: r.get(12)?,
+                            role: UserRole::from_db_str(&role_s),
+                            disabled: r.get::<_, i64>(14)? != 0,
+                            created_at: r.get(15)?,
+                        },
+                    ))
+                },
+            )
+            .optional()?)
+    }
+
+    pub fn delete_web_session(&self, token_hash: &str) -> Result<(), CoreError> {
+        self.conn.execute(
+            "DELETE FROM web_sessions WHERE token_hash = ?1",
+            params![token_hash],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_user_web_sessions(&self, user_id: &str) -> Result<(), CoreError> {
+        self.conn.execute(
+            "DELETE FROM web_sessions WHERE user_id = ?1",
+            params![user_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn purge_expired_web_sessions(&self, now: i64) -> Result<usize, CoreError> {
+        Ok(self.conn.execute(
+            "DELETE FROM web_sessions WHERE expires_at <= ?1",
+            params![now],
+        )?)
+    }
+
+    pub fn set_account_owner(
+        &self,
+        account_id: &str,
+        owner_user_id: &str,
+    ) -> Result<(), CoreError> {
+        self.conn.execute(
+            "UPDATE accounts SET owner_user_id = ?2 WHERE id = ?1",
+            params![account_id, owner_user_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn account_belongs_to(
+        &self,
+        account_id: &str,
+        owner_user_id: &str,
+    ) -> Result<bool, CoreError> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT 1 FROM accounts WHERE id = ?1 AND owner_user_id = ?2 LIMIT 1",
+                params![account_id, owner_user_id],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()?
+            .is_some())
+    }
+
+    pub fn folder_belongs_to(
+        &self,
+        folder_id: &str,
+        owner_user_id: &str,
+    ) -> Result<bool, CoreError> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT 1 FROM folders f JOIN accounts a ON a.id = f.account_id
+                 WHERE f.id = ?1 AND a.owner_user_id = ?2 LIMIT 1",
+                params![folder_id, owner_user_id],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()?
+            .is_some())
+    }
+
+    pub fn message_belongs_to(
+        &self,
+        message_id: &str,
+        owner_user_id: &str,
+    ) -> Result<bool, CoreError> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT 1 FROM messages m JOIN accounts a ON a.id = m.account_id
+                 WHERE m.id = ?1 AND a.owner_user_id = ?2 LIMIT 1",
+                params![message_id, owner_user_id],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()?
+            .is_some())
+    }
+
+    pub fn attachment_belongs_to(
+        &self,
+        att_id: &str,
+        owner_user_id: &str,
+    ) -> Result<bool, CoreError> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT 1 FROM attachments att
+                 JOIN messages m ON m.id = att.message_id
+                 JOIN accounts a ON a.id = m.account_id
+                 WHERE att.id = ?1 AND a.owner_user_id = ?2 LIMIT 1",
+                params![att_id, owner_user_id],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()?
+            .is_some())
+    }
+
+    pub fn contact_belongs_to(&self, id: &str, owner_user_id: &str) -> Result<bool, CoreError> {
+        self.row_belongs_to("contacts", id, owner_user_id)
+    }
+
+    pub fn contact_group_belongs_to(
+        &self,
+        id: &str,
+        owner_user_id: &str,
+    ) -> Result<bool, CoreError> {
+        self.row_belongs_to("contact_groups", id, owner_user_id)
+    }
+
+    pub fn tag_belongs_to(&self, id: &str, owner_user_id: &str) -> Result<bool, CoreError> {
+        self.row_belongs_to("tags", id, owner_user_id)
+    }
+
+    pub fn rule_belongs_to(&self, id: &str, owner_user_id: &str) -> Result<bool, CoreError> {
+        self.row_belongs_to("rules", id, owner_user_id)
+    }
+
+    pub fn signature_belongs_to(&self, id: &str, owner_user_id: &str) -> Result<bool, CoreError> {
+        self.row_belongs_to("signatures", id, owner_user_id)
+    }
+
+    pub fn template_belongs_to(&self, id: &str, owner_user_id: &str) -> Result<bool, CoreError> {
+        self.row_belongs_to("templates", id, owner_user_id)
+    }
+
+    pub fn saved_search_belongs_to(
+        &self,
+        id: &str,
+        owner_user_id: &str,
+    ) -> Result<bool, CoreError> {
+        self.row_belongs_to("saved_searches", id, owner_user_id)
+    }
+
+    pub fn ai_approval_belongs_to(&self, id: &str, owner_user_id: &str) -> Result<bool, CoreError> {
+        self.row_belongs_to("pending_ai_approvals", id, owner_user_id)
+    }
+
+    pub fn campaign_belongs_to(
+        &self,
+        campaign_id: &str,
+        owner_user_id: &str,
+    ) -> Result<bool, CoreError> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT 1 FROM campaigns c JOIN accounts a ON a.id = c.account_id
+                 WHERE c.id = ?1 AND a.owner_user_id = ?2 LIMIT 1",
+                params![campaign_id, owner_user_id],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()?
+            .is_some())
+    }
+
+    pub fn campaign_recipient_belongs_to(
+        &self,
+        recipient_id: &str,
+        owner_user_id: &str,
+    ) -> Result<bool, CoreError> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT 1 FROM campaign_recipients r
+                 JOIN campaigns c ON c.id = r.campaign_id
+                 JOIN accounts a ON a.id = c.account_id
+                 WHERE r.id = ?1 AND a.owner_user_id = ?2 LIMIT 1",
+                params![recipient_id, owner_user_id],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()?
+            .is_some())
+    }
+
+    pub fn scheduled_send_belongs_to(
+        &self,
+        sched_id: &str,
+        owner_user_id: &str,
+    ) -> Result<bool, CoreError> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT 1 FROM scheduled_sends s JOIN accounts a ON a.id = s.account_id
+                 WHERE s.id = ?1 AND a.owner_user_id = ?2 LIMIT 1",
+                params![sched_id, owner_user_id],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()?
+            .is_some())
+    }
+
+    fn row_belongs_to(
+        &self,
+        table: &str,
+        id: &str,
+        owner_user_id: &str,
+    ) -> Result<bool, CoreError> {
+        Ok(self
+            .conn
+            .query_row(
+                &format!("SELECT 1 FROM {table} WHERE id = ?1 AND owner_user_id = ?2 LIMIT 1"),
+                params![id, owner_user_id],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()?
+            .is_some())
+    }
+
+    pub fn lookup_account_owner(&self, account_id: &str) -> Result<Option<String>, CoreError> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT owner_user_id FROM accounts WHERE id = ?1",
+                params![account_id],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    pub fn list_accounts_for_user(&self, owner_user_id: &str) -> Result<Vec<Account>, CoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT a.id, a.name, a.email, a.protocol, a.enabled,
+                    COALESCE(SUM(CASE WHEN m.is_read = 0 THEN 1 ELSE 0 END), 0),
+                    COUNT(m.id)
+             FROM accounts a
+             LEFT JOIN messages m ON m.account_id = a.id
+             WHERE a.owner_user_id = ?1
+             GROUP BY a.id
+             ORDER BY a.created_at ASC, a.id ASC",
+        )?;
+        let rows = stmt.query_map(params![owner_user_id], |r| {
+            Ok(Account {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                email: r.get(2)?,
+                protocol: r.get(3)?,
+                enabled: r.get::<_, i64>(4)? != 0,
+                unread_count: r.get(5)?,
+                total_count: r.get(6)?,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(CoreError::from)
+    }
+
+    pub fn list_campaigns_for_user(&self, owner_user_id: &str) -> Result<Vec<Campaign>, CoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT c.id, c.account_id, c.name, c.mode, c.status, c.mapping_json, c.created_at
+             FROM campaigns c
+             JOIN accounts a ON a.id = c.account_id
+             WHERE a.owner_user_id = ?1
+             ORDER BY c.created_at DESC, c.rowid DESC",
+        )?;
+        let raw_rows: Vec<(String, String, String, String, String, String, i64)> = stmt
+            .query_map(params![owner_user_id], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut out = Vec::with_capacity(raw_rows.len());
+        for (id, account_id, name, mode, status, mapping_json, created_at) in raw_rows {
+            let config: CampaignConfig = serde_json::from_str(&mapping_json).unwrap_or_default();
+            let stats = self.campaign_stats(&id)?;
+            out.push(Campaign {
+                id,
+                account_id,
+                name,
+                mode: CampaignMode::from_str_lossy(&mode),
+                status: CampaignStatus::from_str_lossy(&status),
+                config,
+                created_at,
+                stats,
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn upsert_tag_for_user(&self, owner_user_id: &str, tag: &Tag) -> Result<(), CoreError> {
+        self.conn.execute(
+            "INSERT INTO tags (id, owner_user_id, name, color)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(id) DO UPDATE SET name = excluded.name, color = excluded.color
+             WHERE tags.owner_user_id = excluded.owner_user_id",
+            params![tag.id, owner_user_id, tag.name, tag.color],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_tags_for_user(&self, owner_user_id: &str) -> Result<Vec<Tag>, CoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, name, color FROM tags WHERE owner_user_id = ?1 ORDER BY name ASC",
+        )?;
+        let rows = stmt.query_map(params![owner_user_id], |r| {
+            Ok(Tag {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                color: r.get(2)?,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(CoreError::from)
+    }
+
+    pub fn list_messages_by_tag_for_user(
+        &self,
+        owner_user_id: &str,
+        tag_id: &str,
+    ) -> Result<Vec<MessageSummary>, CoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT m.id, m.account_id, m.folder_id, m.message_id, m.thread_id,
+                    m.from_name, m.from_addr, m.to_addrs_json, m.subject, m.snippet,
+                    m.sent_at, m.size_bytes, m.is_read, m.is_flagged, m.has_attachments,
+                    m.track_id
+             FROM messages m
+             JOIN accounts a ON a.id = m.account_id
+             JOIN message_tags mt ON mt.message_id = m.id
+             WHERE a.owner_user_id = ?1 AND mt.tag_id = ?2
+             ORDER BY m.sent_at DESC",
+        )?;
+        let items = stmt
+            .query_map(params![owner_user_id, tag_id], map_summary_with_track_id)?
+            .collect::<Result<Vec<_>, _>>()?;
+        self.hydrate_summary_rows(items)
+    }
+
+    pub fn upsert_saved_search_for_user(
+        &self,
+        owner_user_id: &str,
+        ss: &SavedSearch,
+    ) -> Result<(), CoreError> {
+        let kind_s = match &ss.kind {
+            SavedSearchKind::TodayUnread => "today_unread",
+            SavedSearchKind::UnrepliedThreeDays => "unreplied_3d",
+            SavedSearchKind::Custom(_) => "custom",
+        };
+        self.conn.execute(
+            "INSERT INTO saved_searches (id, owner_user_id, name, kind, query, sort_order)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(id) DO UPDATE SET name = excluded.name, kind = excluded.kind,
+                query = excluded.query, sort_order = excluded.sort_order
+             WHERE saved_searches.owner_user_id = excluded.owner_user_id",
+            params![
+                ss.id,
+                owner_user_id,
+                ss.name,
+                kind_s,
+                ss.query,
+                ss.sort_order
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_saved_searches_for_user(
+        &self,
+        owner_user_id: &str,
+    ) -> Result<Vec<SavedSearch>, CoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, name, kind, query, sort_order FROM saved_searches
+             WHERE owner_user_id = ?1 ORDER BY sort_order ASC, id ASC",
+        )?;
+        let rows = stmt.query_map(params![owner_user_id], |r| {
+            let kind_s: String = r.get(2)?;
+            let query: String = r.get(3)?;
+            let kind = match kind_s.as_str() {
+                "today_unread" => SavedSearchKind::TodayUnread,
+                "unreplied_3d" => SavedSearchKind::UnrepliedThreeDays,
+                _ => SavedSearchKind::Custom(query.clone()),
+            };
+            Ok(SavedSearch {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                kind,
+                query,
+                sort_order: r.get(4)?,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(CoreError::from)
+    }
+
+    pub fn upsert_signature_for_user(
+        &self,
+        owner_user_id: &str,
+        sig: &Signature,
+    ) -> Result<(), CoreError> {
+        self.conn.execute(
+            "INSERT INTO signatures (id, owner_user_id, account_id, name, html_body, is_default)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(id) DO UPDATE SET account_id = excluded.account_id,
+                name = excluded.name, html_body = excluded.html_body, is_default = excluded.is_default
+             WHERE signatures.owner_user_id = excluded.owner_user_id",
+            params![
+                sig.id,
+                owner_user_id,
+                sig.account_id,
+                sig.name,
+                sig.html_body,
+                i64::from(sig.is_default),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_signatures_for_user(
+        &self,
+        owner_user_id: &str,
+    ) -> Result<Vec<Signature>, CoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, account_id, name, html_body, is_default FROM signatures
+             WHERE owner_user_id = ?1 ORDER BY is_default DESC, name ASC",
+        )?;
+        let rows = stmt.query_map(params![owner_user_id], map_signature_row)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(CoreError::from)
+    }
+
+    pub fn set_default_signature_for_user(
+        &self,
+        owner_user_id: &str,
+        sig_id: &str,
+    ) -> Result<(), CoreError> {
+        self.conn.execute(
+            "UPDATE signatures SET is_default = CASE WHEN id = ?2 THEN 1 ELSE 0 END
+             WHERE owner_user_id = ?1",
+            params![owner_user_id, sig_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn upsert_template_for_user(
+        &self,
+        owner_user_id: &str,
+        tpl: &MailTemplate,
+    ) -> Result<(), CoreError> {
+        self.conn.execute(
+            "INSERT INTO templates (id, owner_user_id, name, subject, html_body)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(id) DO UPDATE SET name = excluded.name,
+                subject = excluded.subject, html_body = excluded.html_body
+             WHERE templates.owner_user_id = excluded.owner_user_id",
+            params![tpl.id, owner_user_id, tpl.name, tpl.subject, tpl.html_body],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_templates_for_user(
+        &self,
+        owner_user_id: &str,
+    ) -> Result<Vec<MailTemplate>, CoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, name, subject, html_body FROM templates
+             WHERE owner_user_id = ?1 ORDER BY name ASC",
+        )?;
+        let rows = stmt.query_map(params![owner_user_id], |r| {
+            Ok(MailTemplate {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                subject: r.get(2)?,
+                html_body: r.get(3)?,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(CoreError::from)
+    }
+
+    pub fn upsert_contact_group_for_user(
+        &self,
+        owner_user_id: &str,
+        group: &ContactGroup,
+    ) -> Result<(), CoreError> {
+        self.conn.execute(
+            "INSERT INTO contact_groups (id, owner_user_id, name) VALUES (?1, ?2, ?3)
+             ON CONFLICT(id) DO UPDATE SET name = excluded.name
+             WHERE contact_groups.owner_user_id = excluded.owner_user_id",
+            params![group.id, owner_user_id, group.name],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_contact_groups_for_user(
+        &self,
+        owner_user_id: &str,
+    ) -> Result<Vec<ContactGroup>, CoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, name FROM contact_groups WHERE owner_user_id = ?1 ORDER BY name ASC",
+        )?;
+        let rows = stmt.query_map(params![owner_user_id], |r| {
+            Ok(ContactGroup {
+                id: r.get(0)?,
+                name: r.get(1)?,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(CoreError::from)
+    }
+
+    pub fn upsert_contact_for_user(
+        &self,
+        owner_user_id: &str,
+        c: &Contact,
+    ) -> Result<(), CoreError> {
+        self.conn.execute(
+            "INSERT INTO contacts (id, owner_user_id, name, email, company, group_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(id) DO UPDATE SET name = excluded.name, email = excluded.email,
+                company = excluded.company, group_id = excluded.group_id
+             WHERE contacts.owner_user_id = excluded.owner_user_id",
+            params![c.id, owner_user_id, c.name, c.email, c.company, c.group_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn find_contact_by_email_for_user(
+        &self,
+        owner_user_id: &str,
+        email: &str,
+    ) -> Result<Option<Contact>, CoreError> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT id, name, email, company, group_id FROM contacts
+                 WHERE owner_user_id = ?1 AND LOWER(email) = LOWER(?2) LIMIT 1",
+                params![owner_user_id, email.trim()],
+                |r| {
+                    Ok(Contact {
+                        id: r.get(0)?,
+                        name: r.get(1)?,
+                        email: r.get(2)?,
+                        company: r.get(3)?,
+                        group_id: r.get(4)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    pub fn list_contacts_for_user(
+        &self,
+        owner_user_id: &str,
+        group_id: Option<&str>,
+        query: Option<&str>,
+    ) -> Result<Vec<Contact>, CoreError> {
+        let q_like = query
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| format!("%{}%", s.to_ascii_lowercase()));
+        let gid = group_id.map(str::trim).filter(|s| !s.is_empty());
+        let mut stmt = self.conn.prepare(
+            "SELECT id, name, email, company, group_id FROM contacts
+             WHERE owner_user_id = ?1
+               AND (?2 IS NULL OR group_id = ?2)
+               AND (?3 IS NULL OR LOWER(name) LIKE ?3 OR LOWER(email) LIKE ?3 OR LOWER(COALESCE(company,'')) LIKE ?3)
+             ORDER BY name ASC, email ASC",
+        )?;
+        let rows = stmt.query_map(params![owner_user_id, gid, q_like], |r| {
+            Ok(Contact {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                email: r.get(2)?,
+                company: r.get(3)?,
+                group_id: r.get(4)?,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(CoreError::from)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_rule_raw_for_user(
+        &self,
+        owner_user_id: &str,
+        id: &str,
+        name: &str,
+        account_id: Option<&str>,
+        cond_json: &str,
+        action_json: &str,
+        enabled: bool,
+        priority: i64,
+    ) -> Result<(), CoreError> {
+        self.conn.execute(
+            "INSERT INTO rules (id, owner_user_id, name, account_id, condition_json, action_json, enabled, priority)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(id) DO UPDATE SET name = excluded.name, account_id = excluded.account_id,
+                condition_json = excluded.condition_json, action_json = excluded.action_json,
+                enabled = excluded.enabled, priority = excluded.priority
+             WHERE rules.owner_user_id = excluded.owner_user_id",
+            params![
+                id,
+                owner_user_id,
+                name,
+                account_id,
+                cond_json,
+                action_json,
+                i64::from(enabled),
+                priority,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_rules_raw_for_user(
+        &self,
+        owner_user_id: &str,
+    ) -> Result<Vec<RawRuleRow>, CoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, name, account_id, condition_json, action_json, enabled, priority
+             FROM rules WHERE owner_user_id = ?1 ORDER BY priority DESC, id ASC",
+        )?;
+        let rows = stmt.query_map(params![owner_user_id], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get::<_, i64>(5)? != 0,
+                r.get(6)?,
+            ))
+        })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(CoreError::from)
+    }
+
+    pub fn search_messages_for_user(
+        &self,
+        owner_user_id: &str,
+        query: &str,
+        folder_id: Option<&str>,
+    ) -> Result<Vec<MessageSummary>, CoreError> {
+        let fts_query = build_fts_query(query);
+        if fts_query.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT m.id, m.account_id, m.folder_id, m.message_id, m.thread_id,
+                    m.from_name, m.from_addr, m.to_addrs_json, m.subject, m.snippet,
+                    m.sent_at, m.size_bytes, m.is_read, m.is_flagged, m.has_attachments,
+                    m.track_id
+             FROM messages_fts f
+             JOIN messages m ON m.id = f.msg_id
+             JOIN accounts a ON a.id = m.account_id
+             WHERE f.tokens MATCH ?1
+               AND a.owner_user_id = ?2
+               AND (?3 IS NULL OR m.folder_id = ?3)
+             ORDER BY m.sent_at DESC
+             LIMIT 200",
+        )?;
+        let items = stmt
+            .query_map(
+                params![fts_query, owner_user_id, folder_id],
+                map_summary_with_track_id,
+            )?
+            .collect::<Result<Vec<_>, _>>()?;
+        self.hydrate_summary_rows(items)
+    }
+
+    pub fn list_saved_search_for_user(
+        &self,
+        owner_user_id: &str,
+        kind: &SavedSearchKind,
+        now_ts: i64,
+    ) -> Result<Vec<MessageSummary>, CoreError> {
+        let items = match kind {
+            SavedSearchKind::TodayUnread => {
+                let day_start = now_ts - 86_400;
+                let mut stmt = self.conn.prepare(
+                    "SELECT m.id, m.account_id, m.folder_id, m.message_id, m.thread_id,
+                            m.from_name, m.from_addr, m.to_addrs_json, m.subject, m.snippet,
+                            m.sent_at, m.size_bytes, m.is_read, m.is_flagged, m.has_attachments,
+                            m.track_id
+                     FROM messages m
+                     JOIN accounts a ON a.id = m.account_id
+                     JOIN folders f ON f.id = m.folder_id
+                     WHERE a.owner_user_id = ?1 AND f.role = 'inbox' AND m.is_read = 0 AND m.sent_at >= ?2
+                     ORDER BY m.sent_at DESC",
+                )?;
+                stmt.query_map(params![owner_user_id, day_start], map_summary_with_track_id)?
+                    .collect::<Result<Vec<_>, _>>()?
+            }
+            SavedSearchKind::UnrepliedThreeDays => {
+                let cutoff = now_ts - 3 * 86_400;
+                let mut stmt = self.conn.prepare(
+                    "SELECT m.id, m.account_id, m.folder_id, m.message_id, m.thread_id,
+                            m.from_name, m.from_addr, m.to_addrs_json, m.subject, m.snippet,
+                            m.sent_at, m.size_bytes, m.is_read, m.is_flagged, m.has_attachments,
+                            m.track_id
+                     FROM messages m
+                     JOIN accounts a ON a.id = m.account_id
+                     JOIN folders f ON f.id = m.folder_id
+                     WHERE a.owner_user_id = ?1 AND f.role = 'inbox' AND m.sent_at >= ?2
+                       AND NOT EXISTS (
+                           SELECT 1 FROM messages s
+                           JOIN folders sf ON sf.id = s.folder_id
+                           WHERE sf.role = 'sent' AND s.account_id = m.account_id AND s.thread_id = m.thread_id
+                       )
+                     ORDER BY m.sent_at DESC",
+                )?;
+                stmt.query_map(params![owner_user_id, cutoff], map_summary_with_track_id)?
+                    .collect::<Result<Vec<_>, _>>()?
+            }
+            SavedSearchKind::Custom(q) => {
+                return self.search_messages_for_user(owner_user_id, q, None);
+            }
+        };
+        self.hydrate_summary_rows(items)
+    }
+
+    pub fn list_flagged_messages_for_user(
+        &self,
+        owner_user_id: &str,
+    ) -> Result<Vec<MessageSummary>, CoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT m.id, m.account_id, m.folder_id, m.message_id, m.thread_id,
+                    m.from_name, m.from_addr, m.to_addrs_json, m.subject, m.snippet,
+                    m.sent_at, m.size_bytes, m.is_read, m.is_flagged, m.has_attachments,
+                    m.track_id
+             FROM messages m
+             JOIN accounts a ON a.id = m.account_id
+             WHERE a.owner_user_id = ?1 AND m.is_flagged = 1
+             ORDER BY m.sent_at DESC",
+        )?;
+        let items = stmt
+            .query_map(params![owner_user_id], map_summary_with_track_id)?
+            .collect::<Result<Vec<_>, _>>()?;
+        self.hydrate_summary_rows(items)
+    }
+
+    pub fn list_correspondence_for_user(
+        &self,
+        owner_user_id: &str,
+        addr: &str,
+        limit: usize,
+    ) -> Result<Vec<MessageSummary>, CoreError> {
+        let needle = addr.trim().to_ascii_lowercase();
+        let like_needle = format!("%\"{needle}\"%");
+        let mut stmt = self.conn.prepare(
+            "SELECT m.id, m.account_id, m.folder_id, m.message_id, m.thread_id,
+                    m.from_name, m.from_addr, m.to_addrs_json, m.subject, m.snippet,
+                    m.sent_at, m.size_bytes, m.is_read, m.is_flagged, m.has_attachments,
+                    m.track_id
+             FROM messages m
+             JOIN accounts a ON a.id = m.account_id
+             WHERE a.owner_user_id = ?1
+               AND (LOWER(m.from_addr) = ?2 OR LOWER(m.to_addrs_json) LIKE ?3)
+             ORDER BY m.sent_at DESC LIMIT ?4",
+        )?;
+        let items = stmt
+            .query_map(
+                params![owner_user_id, needle, like_needle, limit as i64],
+                map_summary_with_track_id,
+            )?
+            .collect::<Result<Vec<_>, _>>()?;
+        self.hydrate_summary_rows(items)
+    }
+
+    pub fn list_thread_messages_for_user(
+        &self,
+        owner_user_id: &str,
+        thread_id: &str,
+    ) -> Result<Vec<MessageSummary>, CoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT m.id, m.account_id, m.folder_id, m.message_id, m.thread_id,
+                    m.from_name, m.from_addr, m.to_addrs_json, m.subject, m.snippet,
+                    m.sent_at, m.size_bytes, m.is_read, m.is_flagged, m.has_attachments,
+                    m.track_id
+             FROM messages m
+             JOIN accounts a ON a.id = m.account_id
+             WHERE a.owner_user_id = ?1 AND m.thread_id = ?2
+             ORDER BY m.sent_at ASC",
+        )?;
+        let items = stmt
+            .query_map(params![owner_user_id, thread_id], map_summary_with_track_id)?
+            .collect::<Result<Vec<_>, _>>()?;
+        self.hydrate_summary_rows(items)
+    }
+
+    pub fn list_pending_scheduled_sends_for_user(
+        &self,
+        owner_user_id: &str,
+    ) -> Result<Vec<ScheduledSend>, CoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT s.id, s.account_id, s.outbox_msg_id, s.draft_json, s.enable_tracking,
+                    s.send_at, s.status, s.last_error, s.created_at
+             FROM scheduled_sends s
+             JOIN accounts a ON a.id = s.account_id
+             WHERE a.owner_user_id = ?1 AND s.status = 'pending'
+             ORDER BY s.send_at ASC",
+        )?;
+        let rows = stmt.query_map(params![owner_user_id], map_scheduled_send_row)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row??);
+        }
+        Ok(out)
+    }
+
+    pub fn list_attachment_items_for_user(
+        &self,
+        owner_user_id: &str,
+        query: Option<&str>,
+    ) -> Result<Vec<AttachmentListItem>, CoreError> {
+        let q_like = query
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| format!("%{}%", s.to_ascii_lowercase()));
+        let mut stmt = self.conn.prepare(
+            "SELECT att.id, att.message_id, att.filename, att.content_type, att.size_bytes,
+                    att.blob_hash, att.content_id, att.is_inline,
+                    m.subject, m.from_name, m.sent_at
+             FROM attachments att
+             JOIN messages m ON m.id = att.message_id
+             JOIN accounts a ON a.id = m.account_id
+             WHERE a.owner_user_id = ?1 AND att.is_inline = 0
+               AND (?2 IS NULL OR LOWER(att.filename) LIKE ?2 OR LOWER(m.subject) LIKE ?2)
+             ORDER BY m.sent_at DESC
+             LIMIT 200",
+        )?;
+        let rows = stmt.query_map(params![owner_user_id, q_like], |r| {
+            Ok(AttachmentListItem {
+                meta: AttachmentMeta {
+                    id: r.get(0)?,
+                    message_id: r.get(1)?,
+                    filename: r.get(2)?,
+                    content_type: r.get(3)?,
+                    size_bytes: r.get(4)?,
+                    blob_hash: r.get(5)?,
+                    content_id: r.get(6)?,
+                    is_inline: r.get::<_, i64>(7)? != 0,
+                },
+                subject: r.get(8)?,
+                from_name: r.get(9)?,
+                sent_at: r.get(10)?,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(CoreError::from)
+    }
+
+    pub fn list_tracked_messages_for_user(
+        &self,
+        owner_user_id: &str,
+        limit: usize,
+    ) -> Result<Vec<MessageSummary>, CoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT m.id, m.account_id, m.folder_id, m.message_id, m.thread_id,
+                    m.from_name, m.from_addr, m.to_addrs_json, m.subject, m.snippet,
+                    m.sent_at, m.size_bytes, m.is_read, m.is_flagged, m.has_attachments,
+                    m.track_id
+             FROM messages m
+             JOIN accounts a ON a.id = m.account_id
+             WHERE a.owner_user_id = ?1 AND m.track_id IS NOT NULL
+             ORDER BY m.sent_at DESC
+             LIMIT ?2",
+        )?;
+        let items = stmt
+            .query_map(
+                params![owner_user_id, limit as i64],
+                map_summary_with_track_id,
+            )?
+            .collect::<Result<Vec<_>, _>>()?;
+        self.hydrate_summary_rows(items)
+    }
+
+    pub fn list_recent_track_events_for_user(
+        &self,
+        owner_user_id: &str,
+        limit: usize,
+    ) -> Result<Vec<TrackEvent>, CoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT DISTINCT e.id, e.track_id, e.kind, e.occurred_at, e.ip, e.location,
+                    e.user_agent, e.detail, e.is_privacy_proxy
+             FROM track_events e
+             JOIN messages m ON m.track_id = e.track_id
+             JOIN accounts a ON a.id = m.account_id
+             WHERE a.owner_user_id = ?1
+             ORDER BY e.occurred_at DESC
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![owner_user_id, limit as i64], map_track_event_row)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(CoreError::from)
+    }
+
+    pub fn list_ai_approvals_for_user(
+        &self,
+        owner_user_id: &str,
+        status_filter: Option<AiApprovalStatus>,
+        limit: usize,
+    ) -> Result<Vec<PendingAiApproval>, CoreError> {
+        let raw_rows: Vec<(String, String, String, String, i64, Option<i64>)> = if let Some(st) =
+            status_filter
+        {
+            let mut stmt = self.conn.prepare(
+                "SELECT id, client_name, draft_json, status, created_at, resolved_at
+                 FROM pending_ai_approvals
+                 WHERE owner_user_id = ?1 AND status = ?2
+                 ORDER BY created_at DESC, rowid DESC LIMIT ?3",
+            )?;
+            let rows = stmt.query_map(params![owner_user_id, st.as_str(), limit as i64], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            })?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        } else {
+            let mut stmt = self.conn.prepare(
+                "SELECT id, client_name, draft_json, status, created_at, resolved_at
+                 FROM pending_ai_approvals
+                 WHERE owner_user_id = ?1
+                 ORDER BY CASE status WHEN 'pending' THEN 0 ELSE 1 END, created_at DESC, rowid DESC
+                 LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(params![owner_user_id, limit as i64], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            })?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        raw_rows
+            .into_iter()
+            .map(decode_ai_approval_row)
+            .collect::<Result<Vec<_>, _>>()
+    }
+
+    pub fn list_ai_audit_logs_for_user(
+        &self,
+        owner_user_id: &str,
+        limit: usize,
+    ) -> Result<Vec<AiAuditLog>, CoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, client_name, tool_name, payload_json, result_summary, created_at
+             FROM ai_audit_logs
+             WHERE owner_user_id = ?1
+             ORDER BY created_at DESC, rowid DESC LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![owner_user_id, limit as i64], |r| {
+            Ok(AiAuditLog {
+                id: r.get(0)?,
+                client_name: r.get(1)?,
+                tool_name: r.get(2)?,
+                payload_json: r.get(3)?,
+                result_summary: r.get(4)?,
+                created_at: r.get(5)?,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(CoreError::from)
+    }
+
+    pub fn insert_ai_audit_log_for_user(
+        &self,
+        owner_user_id: &str,
+        log: &AiAuditLog,
+    ) -> Result<(), CoreError> {
+        self.conn.execute(
+            "INSERT INTO ai_audit_logs (id, owner_user_id, client_name, tool_name, payload_json, result_summary, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                log.id,
+                owner_user_id,
+                log.client_name,
+                log.tool_name,
+                log.payload_json,
+                log.result_summary,
+                log.created_at,
+            ],
+        )?;
+        Ok(())
+    }
+
     pub fn list_tracked_messages(&self, limit: usize) -> Result<Vec<MessageSummary>, CoreError> {
         let mut stmt = self.conn.prepare(
             "SELECT m.id, m.account_id, m.folder_id, m.message_id, m.thread_id,
@@ -3389,7 +5021,7 @@ impl MailDb {
         rows.collect::<Result<Vec<_>, _>>().map_err(CoreError::from)
     }
 
-    fn load_track_events(&self, track_id: &str) -> Result<Vec<TrackEvent>, CoreError> {
+    pub fn load_track_events(&self, track_id: &str) -> Result<Vec<TrackEvent>, CoreError> {
         let mut stmt = self.conn.prepare(
             "SELECT id, track_id, kind, occurred_at, ip, location, user_agent, detail, is_privacy_proxy
              FROM track_events WHERE track_id = ?1 ORDER BY occurred_at DESC",
@@ -3397,6 +5029,22 @@ impl MailDb {
         let rows = stmt.query_map(params![track_id], map_track_event_row)?;
         rows.collect::<Result<Vec<_>, _>>().map_err(CoreError::from)
     }
+}
+
+fn map_user_record(r: &rusqlite::Row<'_>) -> rusqlite::Result<UserRecord> {
+    let role_s: String = r.get(7)?;
+    Ok(UserRecord {
+        id: r.get(0)?,
+        username: r.get(1)?,
+        display_name: r.get(2)?,
+        email: r.get(3)?,
+        password_hash: r.get(4)?,
+        oauth_subject: r.get(5)?,
+        auth_provider: r.get(6)?,
+        role: UserRole::from_db_str(&role_s),
+        disabled: r.get::<_, i64>(8)? != 0,
+        created_at: r.get(9)?,
+    })
 }
 
 fn map_signature_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Signature> {
@@ -4145,5 +5793,159 @@ mod tests {
             .unwrap();
         assert_eq!(page_sz.len(), thread_total);
         assert!(page_sz[0].0.size_bytes >= page_sz[thread_total - 1].0.size_bytes);
+    }
+
+    #[test]
+    fn users_and_web_sessions_atomic_bootstrap() {
+        let db = MailDb::open_in_memory().unwrap();
+        assert_eq!(db.count_users().unwrap(), 0);
+        let admin = UserRecord {
+            id: "u-admin".into(),
+            username: "Admin".into(),
+            display_name: "管理员".into(),
+            email: Some("admin@example.com".into()),
+            password_hash: "hash-1".into(),
+            oauth_subject: None,
+            auth_provider: "local".into(),
+            role: UserRole::Admin,
+            disabled: false,
+            created_at: 100,
+        };
+        db.create_user(&admin).unwrap();
+        assert_eq!(
+            db.get_user_by_username("admin").unwrap().unwrap().id,
+            "u-admin"
+        );
+        assert_eq!(db.count_active_admins().unwrap(), 1);
+
+        let member = UserRecord {
+            id: "u-mem".into(),
+            username: "alice".into(),
+            display_name: "Alice".into(),
+            email: Some("alice@example.com".into()),
+            password_hash: "hash-2".into(),
+            oauth_subject: None,
+            auth_provider: "local".into(),
+            role: UserRole::Member,
+            disabled: false,
+            created_at: 101,
+        };
+        db.create_user(&member).unwrap();
+        assert_eq!(db.list_users().unwrap().len(), 2);
+
+        let sess = WebSession {
+            token_hash: "tok-hash".into(),
+            user_id: "u-mem".into(),
+            csrf_token: "csrf-1".into(),
+            oauth_token_enc: None,
+            user_agent: Some("UA".into()),
+            ip_addr: Some("127.0.0.1".into()),
+            created_at: 100,
+            expires_at: 500,
+        };
+        db.create_web_session(&sess).unwrap();
+        assert!(db.get_valid_web_session("tok-hash", 200).unwrap().is_some());
+        assert!(db.get_valid_web_session("tok-hash", 600).unwrap().is_none());
+        db.set_user_disabled("u-mem", true).unwrap();
+        assert!(db.get_valid_web_session("tok-hash", 200).unwrap().is_none());
+        assert_eq!(db.purge_expired_web_sessions(600).unwrap(), 1);
+        assert!(db.delete_user("u-mem").unwrap());
+    }
+
+    #[test]
+    fn oauth_user_migration_collision_and_multi_user_isolation() {
+        let mut db = MailDb::open_in_memory().unwrap();
+        // Legacy local user bound by lowercase email.
+        let legacy = UserRecord {
+            id: "u-legacy".into(),
+            username: "ming".into(),
+            display_name: "Old Ming".into(),
+            email: Some("Ming@Example.com".into()),
+            password_hash: "old-hash".into(),
+            oauth_subject: None,
+            auth_provider: "local".into(),
+            role: UserRole::Admin,
+            disabled: false,
+            created_at: 10,
+        };
+        db.create_user(&legacy).unwrap();
+        db.upsert_account("acc-old", "旧邮箱", "ming@example.com", "imap", true, 10)
+            .unwrap();
+
+        let (bound, migrated) = db
+            .upsert_oauth_user(
+                "user:101",
+                101,
+                "ming",
+                "周明",
+                Some("ming@example.com"),
+                false,
+                20,
+            )
+            .unwrap();
+        assert!(migrated);
+        assert_eq!(bound.id, "u-legacy");
+        assert_eq!(bound.oauth_subject.as_deref(), Some("user:101"));
+        assert_eq!(bound.password_hash, "!oauth-only!");
+        db.claim_unowned_data_for_user(&bound.id).unwrap();
+        assert!(db.account_belongs_to("acc-old", "u-legacy").unwrap());
+
+        // Repeat login hits same record without migration.
+        let (again, mig2) = db
+            .upsert_oauth_user(
+                "user:101",
+                101,
+                "ming",
+                "周明新",
+                Some("ming@example.com"),
+                false,
+                30,
+            )
+            .unwrap();
+        assert!(!mig2);
+        assert_eq!(again.id, "u-legacy");
+        assert_eq!(again.display_name, "周明新");
+
+        // Second user with colliding preferred username gets fallback username.
+        let (u2, mig3) = db
+            .upsert_oauth_user(
+                "user:202",
+                202,
+                "ming",
+                "另一位明",
+                Some("other@example.com"),
+                false,
+                40,
+            )
+            .unwrap();
+        assert!(!mig3);
+        assert_ne!(u2.id, "u-legacy");
+        assert_eq!(u2.username, "ming_202");
+        assert_eq!(u2.role, UserRole::Member);
+
+        // Both users can create identically named tags/contacts independently.
+        db.upsert_tag_for_user(
+            "u-legacy",
+            &Tag {
+                id: "t-a".into(),
+                name: "VIP".into(),
+                color: "#111".into(),
+            },
+        )
+        .unwrap();
+        db.upsert_tag_for_user(
+            &u2.id,
+            &Tag {
+                id: "t-b".into(),
+                name: "VIP".into(),
+                color: "#222".into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(db.list_tags_for_user("u-legacy").unwrap().len(), 1);
+        assert_eq!(db.list_tags_for_user(&u2.id).unwrap().len(), 1);
+        assert!(!db.tag_belongs_to("t-a", &u2.id).unwrap());
+        assert!(!db.account_belongs_to("acc-old", &u2.id).unwrap());
+        assert!(db.list_accounts_for_user(&u2.id).unwrap().is_empty());
     }
 }

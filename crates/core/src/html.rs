@@ -43,6 +43,14 @@ const STRIPPED_TAGS: &[&str] = &[
 ];
 
 pub fn sanitize_email_html(raw_html: &str, allow_remote_images: bool) -> SanitizedHtml {
+    sanitize_email_html_with_theme(raw_html, allow_remote_images, false)
+}
+
+pub fn sanitize_email_html_with_theme(
+    raw_html: &str,
+    allow_remote_images: bool,
+    dark: bool,
+) -> SanitizedHtml {
     let doc = Html::parse_document(raw_html);
     let mut blocks = Vec::new();
     let mut blocked_remote_images = 0usize;
@@ -88,10 +96,15 @@ pub fn sanitize_email_html(raw_html: &str, allow_remote_images: bool) -> Sanitiz
     } else {
         "data: cid:"
     };
+    let theme_css = if dark {
+        ":root{color-scheme:dark;}html,body{font-family:-apple-system,BlinkMacSystemFont,'Noto Sans CJK SC',sans-serif;line-height:1.6;background:#182231;color:#E8EEF5;padding:20px;margin:0;}table{border-collapse:collapse;width:100%;margin:12px 0;}th,td{border:1px solid #2A3648;padding:8px 10px;text-align:left;}th{background:#1E2A3B;color:#E8EEF5;}blockquote{border-left:3px solid #3B82F6;margin:10px 0;padding:4px 12px;color:#CBD5E1;background:#1C2737;}a{color:#60A5FA;}"
+    } else {
+        "body{font-family:-apple-system,BlinkMacSystemFont,'Noto Sans CJK SC',sans-serif;line-height:1.6;color:#1f2937;padding:20px;margin:0;}table{border-collapse:collapse;width:100%;margin:12px 0;}th,td{border:1px solid #d1d5db;padding:8px 10px;text-align:left;}th{background:#f3f4f6;}blockquote{border-left:3px solid #2563eb;margin:10px 0;padding:4px 12px;color:#4b5563;background:#f8fafc;}a{color:#1570d8;}"
+    };
     let sandbox_document = format!(
         "<!doctype html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\">\
          <meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; script-src 'none'; object-src 'none'; form-action 'none'; base-uri 'none'; img-src {img_src_csp}; style-src 'unsafe-inline';\">\
-         <style>body{{font-family:-apple-system,BlinkMacSystemFont,'Noto Sans CJK SC',sans-serif;line-height:1.6;color:#1f2937;padding:20px;margin:0;}}table{{border-collapse:collapse;width:100%;margin:12px 0;}}th,td{{border:1px solid #d1d5db;padding:8px 10px;text-align:left;}}th{{background:#f3f4f6;}}blockquote{{border-left:3px solid #2563eb;margin:10px 0;padding:4px 12px;color:#4b5563;background:#f8fafc;}}a{{color:#1570d8;}}</style>\
+         <style>{theme_css}</style>\
          </head><body>{body_html}</body></html>"
     );
 
@@ -620,5 +633,16 @@ mod tests {
         assert!(!res.sandbox_document.contains("evil.example"));
         assert!(!res.sandbox_document.contains(r"ur\6c"));
         assert!(res.sandbox_document.contains("color:#333;padding:8px"));
+    }
+
+    #[test]
+    fn emits_dark_theme_css_when_requested() {
+        let light = sanitize_email_html_with_theme("<p>Hello</p>", false, false);
+        assert!(!light.sandbox_document.contains("color-scheme:dark"));
+        assert!(light.sandbox_document.contains("color:#1f2937"));
+
+        let dark = sanitize_email_html_with_theme("<p>Hello</p>", false, true);
+        assert!(dark.sandbox_document.contains("color-scheme:dark"));
+        assert!(dark.sandbox_document.contains("background:#182231"));
     }
 }

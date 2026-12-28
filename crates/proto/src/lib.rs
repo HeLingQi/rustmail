@@ -76,8 +76,8 @@ pub const PROVIDER_PRESETS: &[ProviderPreset] = &[
     },
     ProviderPreset {
         id: "netease_163",
-        label: "网易 163 / 126 邮箱",
-        domains: &["163.com", "126.com", "yeah.net"],
+        label: "网易 163 邮箱",
+        domains: &["163.com"],
         imap_host: "imap.163.com",
         imap_port: 993,
         imap_tls: TlsMode::ImplicitTls,
@@ -85,6 +85,36 @@ pub const PROVIDER_PRESETS: &[ProviderPreset] = &[
         pop3_port: 995,
         pop3_tls: TlsMode::ImplicitTls,
         smtp_host: "smtp.163.com",
+        smtp_port: 465,
+        smtp_tls: TlsMode::ImplicitTls,
+        auth: AuthKind::PasswordOrAuthCode,
+    },
+    ProviderPreset {
+        id: "netease_126",
+        label: "网易 126 邮箱",
+        domains: &["126.com"],
+        imap_host: "imap.126.com",
+        imap_port: 993,
+        imap_tls: TlsMode::ImplicitTls,
+        pop3_host: "pop.126.com",
+        pop3_port: 995,
+        pop3_tls: TlsMode::ImplicitTls,
+        smtp_host: "smtp.126.com",
+        smtp_port: 465,
+        smtp_tls: TlsMode::ImplicitTls,
+        auth: AuthKind::PasswordOrAuthCode,
+    },
+    ProviderPreset {
+        id: "netease_yeah",
+        label: "网易 Yeah 邮箱",
+        domains: &["yeah.net"],
+        imap_host: "imap.yeah.net",
+        imap_port: 993,
+        imap_tls: TlsMode::ImplicitTls,
+        pop3_host: "pop.yeah.net",
+        pop3_port: 995,
+        pop3_tls: TlsMode::ImplicitTls,
+        smtp_host: "smtp.yeah.net",
         smtp_port: 465,
         smtp_tls: TlsMode::ImplicitTls,
         auth: AuthKind::PasswordOrAuthCode,
@@ -135,6 +165,51 @@ pub const PROVIDER_PRESETS: &[ProviderPreset] = &[
         auth: AuthKind::PasswordOrAuthCode,
     },
     ProviderPreset {
+        id: "feishu",
+        label: "飞书邮箱",
+        domains: &["feishu.cn"],
+        imap_host: "imap.feishu.cn",
+        imap_port: 993,
+        imap_tls: TlsMode::ImplicitTls,
+        pop3_host: "pop.feishu.cn",
+        pop3_port: 995,
+        pop3_tls: TlsMode::ImplicitTls,
+        smtp_host: "smtp.feishu.cn",
+        smtp_port: 465,
+        smtp_tls: TlsMode::ImplicitTls,
+        auth: AuthKind::PasswordOrAuthCode,
+    },
+    ProviderPreset {
+        id: "icloud",
+        label: "Apple iCloud",
+        domains: &["icloud.com", "me.com", "mac.com"],
+        imap_host: "imap.mail.me.com",
+        imap_port: 993,
+        imap_tls: TlsMode::ImplicitTls,
+        pop3_host: "pop.mail.me.com",
+        pop3_port: 995,
+        pop3_tls: TlsMode::ImplicitTls,
+        smtp_host: "smtp.mail.me.com",
+        smtp_port: 587,
+        smtp_tls: TlsMode::StartTls,
+        auth: AuthKind::PasswordOrAuthCode,
+    },
+    ProviderPreset {
+        id: "sina",
+        label: "新浪邮箱",
+        domains: &["sina.com", "sina.cn", "vip.sina.com"],
+        imap_host: "imap.sina.com",
+        imap_port: 993,
+        imap_tls: TlsMode::ImplicitTls,
+        pop3_host: "pop.sina.com",
+        pop3_port: 995,
+        pop3_tls: TlsMode::ImplicitTls,
+        smtp_host: "smtp.sina.com",
+        smtp_port: 465,
+        smtp_tls: TlsMode::ImplicitTls,
+        auth: AuthKind::PasswordOrAuthCode,
+    },
+    ProviderPreset {
         id: "gmail",
         label: "Google Gmail",
         domains: &["gmail.com", "googlemail.com"],
@@ -152,7 +227,7 @@ pub const PROVIDER_PRESETS: &[ProviderPreset] = &[
     ProviderPreset {
         id: "outlook",
         label: "Microsoft Outlook",
-        domains: &["outlook.com", "hotmail.com", "live.com"],
+        domains: &["outlook.com", "hotmail.com", "live.com", "msn.com"],
         imap_host: "outlook.office365.com",
         imap_port: 993,
         imap_tls: TlsMode::ImplicitTls,
@@ -172,6 +247,34 @@ pub fn match_preset_for_email(email: &str) -> Option<&'static ProviderPreset> {
     PROVIDER_PRESETS
         .iter()
         .find(|p| p.domains.iter().any(|d| *d == domain))
+}
+
+/// Matches a DNS MX host against built-in enterprise/cloud mail provider presets.
+pub fn match_preset_for_mx(mx_host: &str) -> Option<&'static ProviderPreset> {
+    let host = mx_host.trim().trim_end_matches('.').to_ascii_lowercase();
+    let ends_with_any = |suffixes: &[&str]| {
+        suffixes
+            .iter()
+            .any(|s| host == *s || host.ends_with(&format!(".{s}")))
+    };
+    let id = if ends_with_any(&["qq.com"]) {
+        "tencent_exmail"
+    } else if ends_with_any(&["mxhichina.com", "qiye.aliyun.com", "aliyun.com"]) {
+        "aliyun_mail"
+    } else if ends_with_any(&["qiye.163.com", "mxmail.netease.com", "icoremail.net"]) {
+        "netease_qiye"
+    } else if ends_with_any(&["feishu.cn", "larksuite.com"]) {
+        "feishu"
+    } else if ends_with_any(&["google.com", "googlemail.com"]) {
+        "gmail"
+    } else if ends_with_any(&["protection.outlook.com", "outlook.com"]) {
+        "outlook"
+    } else if ends_with_any(&["icloud.com", "me.com"]) {
+        "icloud"
+    } else {
+        return None;
+    };
+    preset_by_id(id)
 }
 
 /// Looks up a built-in provider preset by stable identifier (used for enterprise custom domains).
@@ -233,6 +336,46 @@ mod tests {
 
         let netease = match_preset_for_email("hr@163.com").unwrap();
         assert_eq!(netease.id, "netease_163");
+
+        let netease126 = match_preset_for_email("hr@126.com").unwrap();
+        assert_eq!(netease126.id, "netease_126");
+        assert_eq!(netease126.imap_host, "imap.126.com");
+
+        let icloud = match_preset_for_email("me@icloud.com").unwrap();
+        assert_eq!(icloud.id, "icloud");
+        assert_eq!(icloud.imap_host, "imap.mail.me.com");
+        assert_eq!(icloud.smtp_port, 587);
+        assert_eq!(icloud.smtp_tls, TlsMode::StartTls);
+
+        let feishu = match_preset_for_email("ops@feishu.cn").unwrap();
+        assert_eq!(feishu.id, "feishu");
+
+        assert_eq!(
+            match_preset_for_mx("mxbiz1.qq.com.").unwrap().id,
+            "tencent_exmail"
+        );
+        assert_eq!(
+            match_preset_for_mx("mxn.mxhichina.com.").unwrap().id,
+            "aliyun_mail"
+        );
+        assert_eq!(
+            match_preset_for_mx("qiye163mx01.mxmail.netease.com.")
+                .unwrap()
+                .id,
+            "netease_qiye"
+        );
+        assert_eq!(
+            match_preset_for_mx("aspmx.l.google.com.").unwrap().id,
+            "gmail"
+        );
+        assert_eq!(
+            match_preset_for_mx("foo.mail.protection.outlook.com.")
+                .unwrap()
+                .id,
+            "outlook"
+        );
+        assert_eq!(match_preset_for_mx("mx1.feishu.cn.").unwrap().id, "feishu");
+        assert!(match_preset_for_mx("mail.custom-corp.example.").is_none());
 
         assert!(match_preset_for_email("user@custom-company.example").is_none());
         assert!(match_preset_for_email("not-an-email").is_none());

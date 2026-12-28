@@ -6,7 +6,7 @@ members = [
     "crates/proto",
     "crates/tracker-server",
     "crates/ai",
-    "crates/ui",
+    "crates/server",
 ]
 
 [workspace.package]
@@ -21,21 +21,22 @@ rustmail-core = { path = "crates/core" }
 rustmail-proto = { path = "crates/proto" }
 rustmail-ai = { path = "crates/ai" }
 
-rune = { git = "https://github.com/anomalyco/rune", rev = "fe9b5cfd5409a32d66958d3ecad4645197ae2c75" }
-rune-kit = { git = "https://github.com/anomalyco/rune", rev = "fe9b5cfd5409a32d66958d3ecad4645197ae2c75", default-features = false }
-
 aes-gcm = "0.11"
 argon2 = "0.6"
-axum = "0.8"
+axum = { version = "0.8", features = ["multipart"] }
 base64 = "0.23"
 calamine = "0.41"
 chrono = { version = "0.4", features = ["serde"] }
 csv = "1"
 dirs = "6"
 ego-tree = "0.10"
+futures-util = "0.3"
 getrandom = "0.4"
 hex = "0.4"
 hmac = "0.13"
+hyper = { version = "1", features = ["server", "http1", "http2"] }
+hyper-util = { version = "0.1", features = ["tokio", "server-auto", "service"] }
+include_dir = "0.7"
 keyring = { version = "3.6", default-features = false }
 mail-builder = "2"
 mail-parser = { version = "1.0", features = ["full_encoding"] }
@@ -46,12 +47,16 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 rustls-pki-types = "1"
 scraper = { version = "0.24", default-features = false }
 serde = { version = "1", features = ["derive"] }
+serde-saphyr = "3"
 serde_json = "1"
 sha2 = "0.11"
 thiserror = "2"
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "net", "io-util", "io-std", "time"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "net", "io-util", "io-std", "time", "signal"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+tokio-stream = { version = "0.1", features = ["sync"] }
+tower = "0.5"
 tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1", features = ["v4", "serde"] }
 webpki-roots = "1"
 zeroize = "1"

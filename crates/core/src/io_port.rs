@@ -168,6 +168,14 @@ pub fn export_folder_to_mbox(
 
 /// Imports contacts from CSV supporting both Chinese (畅邮/QQ邮箱) and English headers.
 pub fn import_contacts_csv(db: &MailDb, path: &Path) -> Result<usize, CoreError> {
+    import_contacts_csv_for_user(db, "", path)
+}
+
+pub fn import_contacts_csv_for_user(
+    db: &MailDb,
+    owner_user_id: &str,
+    path: &Path,
+) -> Result<usize, CoreError> {
     let mut rdr = csv::ReaderBuilder::new()
         .flexible(true)
         .trim(csv::Trim::All)
@@ -200,7 +208,7 @@ pub fn import_contacts_csv(db: &MailDb, path: &Path) -> Result<usize, CoreError>
         return Err(CoreError::InvalidInput("CSV 缺少邮箱/Email 列".into()));
     };
 
-    let existing_groups = db.list_contact_groups()?;
+    let existing_groups = db.list_contact_groups_for_user(owner_user_id)?;
     let mut group_map: std::collections::HashMap<String, String> = existing_groups
         .into_iter()
         .map(|g| (g.name, g.id))
@@ -237,10 +245,13 @@ pub fn import_contacts_csv(db: &MailDb, path: &Path) -> Result<usize, CoreError>
                     Some(id.clone())
                 } else {
                     let id = format!("grp-{}", Uuid::new_v4().simple());
-                    db.upsert_contact_group(&ContactGroup {
-                        id: id.clone(),
-                        name: gname.to_owned(),
-                    })?;
+                    db.upsert_contact_group_for_user(
+                        owner_user_id,
+                        &ContactGroup {
+                            id: id.clone(),
+                            name: gname.to_owned(),
+                        },
+                    )?;
                     group_map.insert(gname.to_owned(), id.clone());
                     Some(id)
                 }
@@ -248,17 +259,20 @@ pub fn import_contacts_csv(db: &MailDb, path: &Path) -> Result<usize, CoreError>
                 None
             };
 
-            let existing = db.find_contact_by_email(email)?;
+            let existing = db.find_contact_by_email_for_user(owner_user_id, email)?;
             let contact_id = existing
                 .map(|c| c.id)
                 .unwrap_or_else(|| format!("ct-{}", Uuid::new_v4().simple()));
-            db.upsert_contact(&Contact {
-                id: contact_id.clone(),
-                name: name.to_owned(),
-                email: email.to_owned(),
-                company,
-                group_id,
-            })?;
+            db.upsert_contact_for_user(
+                owner_user_id,
+                &Contact {
+                    id: contact_id.clone(),
+                    name: name.to_owned(),
+                    email: email.to_owned(),
+                    company,
+                    group_id,
+                },
+            )?;
             if let Some(note) = note_col
                 .and_then(|i| rec.get(i))
                 .map(str::trim)
@@ -282,15 +296,23 @@ fn sanitize_csv_cell(s: &str) -> std::borrow::Cow<'_, str> {
 }
 
 pub fn export_contacts_csv(db: &MailDb, dest: &Path) -> Result<usize, CoreError> {
+    export_contacts_csv_for_user(db, "", dest)
+}
+
+pub fn export_contacts_csv_for_user(
+    db: &MailDb,
+    owner_user_id: &str,
+    dest: &Path,
+) -> Result<usize, CoreError> {
     if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent)?;
     }
     let groups: std::collections::HashMap<String, String> = db
-        .list_contact_groups()?
+        .list_contact_groups_for_user(owner_user_id)?
         .into_iter()
         .map(|g| (g.id, g.name))
         .collect();
-    let contacts = db.list_contacts(None, None)?;
+    let contacts = db.list_contacts_for_user(owner_user_id, None, None)?;
     let mut wtr = csv::Writer::from_path(dest)
         .map_err(|e| CoreError::InvalidInput(format!("create csv failed: {e}")))?;
     wtr.write_record(["姓名", "邮箱", "公司", "分组", "备注"])

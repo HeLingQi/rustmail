@@ -1,0 +1,1013 @@
+#![forbid(unsafe_code)]
+
+use std::sync::Arc;
+use std::time::Instant;
+
+use axum::extract::{Path, Query, State};
+use axum::http::StatusCode;
+use axum::http::header::{CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use chrono::Utc;
+use rustmail_core::model::{AccountAuthMode, AccountConfig, AccountSecret};
+use rustmail_proto::oauth::{
+    build_authorize_url, endpoint_for_provider, exchange_code, generate_pkce_pair,
+};
+use rustmail_proto::service::{
+    decrypt_account_secret, encrypt_account_secret, test_account_connection,
+};
+use rustmail_proto::{
+    PROVIDER_PRESETS, ProviderPreset, TlsMode, match_preset_for_email, match_preset_for_mx,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use uuid::Uuid;
+
+use crate::auth::{AuthContext, constant_time_eq, json_error};
+use crate::state::{AppState, CompletedOAuthResult, PendingOAuthFlow, ServerEvent};
+use crate::worker::{resolve_test_secret, sync_single_account};
+
+pub fn router() -> Router<Arc<AppState>> {
+    Router::new()
+        .route("/api/presets", get(list_presets))
+        .route("/api/accounts", get(list_accounts).post(save_account))
+        .route(
+            "/api/accounts/{id}",
+            get(get_account).put(update_account).delete(delete_account),
+        )
+        .route("/api/accounts/discover", post(discover_account))
+        .route("/api/accounts/test", post(test_connection))
+        .route("/api/accounts/sync-all", post(trigger_sync_all))
+        .route("/api/accounts/{id}/sync", post(trigger_sync_one))
+        .route("/api/oauth/start", post(oauth_start))
+        .route("/api/oauth/callback", get(oauth_callback))
+}
+
+#[derive(Serialize)]
+struct PresetDto {
+    id: &'static str,
+    label: &'static str,
+    domains: &'static [&'static str],
+    imap_host: &'static str,
+    imap_port: u16,
+    imap_tls: &'static str,
+    pop3_host: &'static str,
+    pop3_port: u16,
+    pop3_tls: &'static str,
+    smtp_host: &'static str,
+    smtp_port: u16,
+    smtp_tls: &'static str,
+    auth_mode: &'static str,
+    guide_steps: &'static [&'static str],
+    help_url: &'static str,
+}
+
+fn tls_mode_str(m: TlsMode) -> &'static str {
+    match m {
+        TlsMode::ImplicitTls => "implicit_tls",
+        TlsMode::StartTls => "start_tls",
+    }
+}
+
+fn preset_guide(id: &str) -> (&'static [&'static str], &'static str) {
+    match id {
+        "qq" => (
+            &[
+                "登录 QQ 邮箱网页版，进入「设置」下的「账号」",
+                "向下找到「POP3/IMAP/SMTP/Exchange/CardDAV/CalDAV 服务」",
+                "开启 IMAP/SMTP 服务，按短信提示生成 16 位授权码并粘贴到下方",
+            ],
+            "https://service.mail.qq.com/",
+        ),
+        "netease_163" => (
+            &[
+                "登录 163 邮箱网页版，进入「设置」下的「POP3/SMTP/IMAP」",
+                "开启「IMAP/SMTP 服务」",
+                "在「新增授权密码」中生成客户端授权码并填写",
+            ],
+            "https://mail.163.com/",
+        ),
+        "netease_126" => (
+            &[
+                "登录 126 邮箱网页版，进入「设置」下的「POP3/SMTP/IMAP」",
+                "开启「IMAP/SMTP 服务」",
+                "在「新增授权密码」中生成客户端授权码并填写",
+            ],
+            "https://mail.126.com/",
+        ),
+        "netease_yeah" => (
+            &[
+                "登录 Yeah 邮箱网页版，进入「设置」下的「POP3/SMTP/IMAP」",
+                "开启「IMAP/SMTP 服务」并生成客户端授权密码",
+            ],
+            "https://www.yeah.net/",
+        ),
+        "tencent_exmail" => (
+            &[
+                "登录腾讯企业邮箱，进入「设置」下的「客户端设置」",
+                "开启 IMAP/SMTP 服务",
+                "若启用了安全登录，请使用生成的客户端专用密码",
+            ],
+            "https://exmail.qq.com/",
+        ),
+        "netease_qiye" => (
+            &[
+                "登录网易企业邮箱，进入「设置」下的「客户端设置」",
+                "确认已由管理员开放 IMAP/SMTP 服务",
+                "填写客户端授权码或邮箱密码",
+            ],
+            "https://qiye.163.com/",
+        ),
+        "aliyun_mail" => (
+            &[
+                "登录阿里企业邮箱，进入「设置」下的「账户与安全」",
+                "开启 POP/IMAP/SMTP 服务并生成三方客户端安全密码",
+            ],
+            "https://qiye.aliyun.com/",
+        ),
+        "feishu" => (
+            &[
+                "登录飞书邮箱网页版，进入「设置」下的「三方邮箱客户端登录」",
+                "开启 IMAP/SMTP 并生成专用密码",
+                "若管理员未开放，请联系企业管理员启用",
+            ],
+            "https://www.feishu.cn/mail",
+        ),
+        "icloud" => (
+            &[
+                "访问 Apple 账户中心并登录（需开启双重认证）",
+                "在「登录与安全」下的「App 专用密码」中生成专用密码",
+                "将生成的专用密码填入下方（不要使用 Apple ID 登录密码）",
+            ],
+            "https://account.apple.com/",
+        ),
+        "sina" => (
+            &[
+                "登录新浪邮箱网页版，进入「设置」下的「客户端 POP/IMAP/SMTP」",
+                "开启 IMAP4/SMTP 服务并生成授权码",
+            ],
+            "https://mail.sina.com.cn/",
+        ),
+        "gmail" => (
+            &[
+                "在 Google Cloud Console 创建 OAuth 2.0 Web 客户端凭据",
+                "将下方回调地址加入已授权的重定向 URI",
+                "填入 Client ID（及可选 Client Secret）后点击「发起 OAuth2 授权」",
+            ],
+            "https://console.cloud.google.com/apis/credentials",
+        ),
+        "outlook" => (
+            &[
+                "在 Microsoft Entra ID 注册应用（支持个人/工作账号）",
+                "将下方回调地址配置为 Web 重定向 URI，添加 IMAP/SMTP 权限",
+                "填入 Client ID（及可选 Client Secret）后发起 OAuth2 授权",
+            ],
+            "https://portal.azure.com/",
+        ),
+        _ => (
+            &["向邮箱服务商确认 IMAP/POP3/SMTP 服务器地址与加密方式"],
+            "",
+        ),
+    }
+}
+
+fn preset_to_dto(p: &'static ProviderPreset) -> PresetDto {
+    let (guide_steps, help_url) = preset_guide(p.id);
+    PresetDto {
+        id: p.id,
+        label: p.label,
+        domains: p.domains,
+        imap_host: p.imap_host,
+        imap_port: p.imap_port,
+        imap_tls: tls_mode_str(p.imap_tls),
+        pop3_host: p.pop3_host,
+        pop3_port: p.pop3_port,
+        pop3_tls: tls_mode_str(p.pop3_tls),
+        smtp_host: p.smtp_host,
+        smtp_port: p.smtp_port,
+        smtp_tls: tls_mode_str(p.smtp_tls),
+        auth_mode: match p.auth {
+            rustmail_proto::AuthKind::PasswordOrAuthCode => "password",
+            rustmail_proto::AuthKind::OAuth2 => "oauth2",
+        },
+        guide_steps,
+        help_url,
+    }
+}
+
+fn tls_security_from_proto(m: TlsMode) -> rustmail_core::model::TlsSecurity {
+    match m {
+        TlsMode::ImplicitTls => rustmail_core::model::TlsSecurity::ImplicitTls,
+        TlsMode::StartTls => rustmail_core::model::TlsSecurity::StartTls,
+    }
+}
+
+fn config_from_preset(p: &ProviderPreset, email: &str) -> AccountConfig {
+    let auth_mode = match p.auth {
+        rustmail_proto::AuthKind::PasswordOrAuthCode => AccountAuthMode::Password,
+        rustmail_proto::AuthKind::OAuth2 => AccountAuthMode::OAuth2,
+    };
+    AccountConfig {
+        protocol: rustmail_core::model::AccountProtocol::Imap,
+        imap_host: p.imap_host.to_owned(),
+        imap_port: p.imap_port,
+        imap_tls: tls_security_from_proto(p.imap_tls),
+        pop3_host: p.pop3_host.to_owned(),
+        pop3_port: p.pop3_port,
+        pop3_tls: tls_security_from_proto(p.pop3_tls),
+        smtp_host: p.smtp_host.to_owned(),
+        smtp_port: p.smtp_port,
+        smtp_tls: tls_security_from_proto(p.smtp_tls),
+        username: email.to_owned(),
+        auth_mode,
+        keep_on_server: true,
+        oauth_provider: if auth_mode == AccountAuthMode::OAuth2 {
+            Some(p.id.to_owned())
+        } else {
+            None
+        },
+        oauth_client_id: None,
+    }
+}
+
+fn is_valid_mail_domain(domain: &str) -> bool {
+    if domain.len() < 3
+        || domain.len() > 253
+        || !domain.contains('.')
+        || domain.contains("..")
+        || domain.starts_with('.')
+        || domain.ends_with('.')
+        || domain.starts_with('-')
+        || domain.ends_with('-')
+        || domain.parse::<std::net::IpAddr>().is_ok()
+    {
+        return false;
+    }
+    domain.split('.').all(|label| {
+        !label.is_empty()
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    })
+}
+
+async fn resolve_mx_hosts_doh(domain: &str) -> Vec<String> {
+    let Ok(client) = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_secs(2))
+        .build()
+    else {
+        return Vec::new();
+    };
+    let endpoints = [
+        format!("https://cloudflare-dns.com/dns-query?name={domain}&type=MX"),
+        format!("https://dns.alidns.com/resolve?name={domain}&type=MX"),
+    ];
+    for url in endpoints {
+        let Ok(resp) = client
+            .get(&url)
+            .header("Accept", "application/dns-json")
+            .send()
+            .await
+        else {
+            continue;
+        };
+        if !resp.status().is_success() {
+            continue;
+        }
+        let Ok(body) = resp.json::<serde_json::Value>().await else {
+            continue;
+        };
+        let mut records: Vec<(u32, String)> = body
+            .get("Answer")
+            .and_then(|v| v.as_array())
+            .into_iter()
+            .flatten()
+            .filter(|item| item.get("type").and_then(|t| t.as_u64()) == Some(15))
+            .filter_map(|item| {
+                let data = item.get("data")?.as_str()?.trim();
+                let (prio_str, host_raw) = data.split_once(' ')?;
+                let prio = prio_str.trim().parse::<u32>().ok()?;
+                let host = host_raw.trim().trim_end_matches('.').to_ascii_lowercase();
+                if host.is_empty() {
+                    None
+                } else {
+                    Some((prio, host))
+                }
+            })
+            .collect();
+        if !records.is_empty() {
+            records.sort_by_key(|(prio, _)| *prio);
+            return records.into_iter().map(|(_, host)| host).collect();
+        }
+    }
+    Vec::new()
+}
+
+#[derive(Debug, Deserialize)]
+struct DiscoverAccountRequest {
+    email: String,
+}
+
+async fn discover_account(_auth: AuthContext, Json(req): Json<DiscoverAccountRequest>) -> Response {
+    let email = req.email.trim().to_ascii_lowercase();
+    let Some((local, domain)) = email.rsplit_once('@') else {
+        return json_error(StatusCode::BAD_REQUEST, "请输入有效的邮箱地址");
+    };
+    if local.is_empty() || !is_valid_mail_domain(domain) {
+        return json_error(StatusCode::BAD_REQUEST, "邮箱地址或域名格式无效");
+    }
+
+    if let Some(p) = match_preset_for_email(&email) {
+        return (
+            StatusCode::OK,
+            Json(json!({
+                "detected_by": "domain",
+                "mx_host": serde_json::Value::Null,
+                "preset": preset_to_dto(p),
+                "suggested_name": p.label,
+                "config": config_from_preset(p, &email),
+            })),
+        )
+            .into_response();
+    }
+
+    let mx_hosts = resolve_mx_hosts_doh(domain).await;
+    for host in &mx_hosts {
+        if let Some(p) = match_preset_for_mx(host) {
+            return (
+                StatusCode::OK,
+                Json(json!({
+                    "detected_by": "mx",
+                    "mx_host": host,
+                    "preset": preset_to_dto(p),
+                    "suggested_name": format!("{} ({domain})", p.label),
+                    "config": config_from_preset(p, &email),
+                })),
+            )
+                .into_response();
+        }
+    }
+
+    let heuristic = AccountConfig {
+        protocol: rustmail_core::model::AccountProtocol::Imap,
+        imap_host: format!("imap.{domain}"),
+        imap_port: 993,
+        imap_tls: rustmail_core::model::TlsSecurity::ImplicitTls,
+        pop3_host: format!("pop.{domain}"),
+        pop3_port: 995,
+        pop3_tls: rustmail_core::model::TlsSecurity::ImplicitTls,
+        smtp_host: format!("smtp.{domain}"),
+        smtp_port: 465,
+        smtp_tls: rustmail_core::model::TlsSecurity::ImplicitTls,
+        username: email.clone(),
+        auth_mode: AccountAuthMode::Password,
+        keep_on_server: true,
+        oauth_provider: None,
+        oauth_client_id: None,
+    };
+    (
+        StatusCode::OK,
+        Json(json!({
+            "detected_by": "heuristic",
+            "mx_host": mx_hosts.first(),
+            "preset": serde_json::Value::Null,
+            "suggested_name": domain,
+            "config": heuristic,
+        })),
+    )
+        .into_response()
+}
+
+async fn list_presets(State(state): State<Arc<AppState>>, _auth: AuthContext) -> Response {
+    let presets: Vec<PresetDto> = PROVIDER_PRESETS.iter().map(preset_to_dto).collect();
+    let oauth_redirect_uri = format!("{}/api/oauth/callback", state.config.server.public_base_url);
+    (
+        StatusCode::OK,
+        Json(json!({
+            "presets": presets,
+            "oauth_redirect_uri": oauth_redirect_uri,
+        })),
+    )
+        .into_response()
+}
+
+async fn list_accounts(State(state): State<Arc<AppState>>, auth: AuthContext) -> Response {
+    let uid = auth.user.id;
+    let res = tokio::task::spawn_blocking(move || {
+        let db = state.open_db()?;
+        db.list_accounts_for_user(&uid).map_err(|e| e.to_string())
+    })
+    .await;
+    match res {
+        Ok(Ok(accounts)) => (StatusCode::OK, Json(json!({ "accounts": accounts }))).into_response(),
+        _ => json_error(StatusCode::INTERNAL_SERVER_ERROR, "读取邮箱账号失败"),
+    }
+}
+
+async fn get_account(
+    State(state): State<Arc<AppState>>,
+    auth: AuthContext,
+    Path(id): Path<String>,
+) -> Response {
+    let uid = auth.user.id;
+    let res = tokio::task::spawn_blocking(move || {
+        let db = state.open_db()?;
+        if !db.account_belongs_to(&id, &uid).unwrap_or(false) {
+            return Ok::<_, String>(None);
+        }
+        let Some((account, config, cred_ref)) =
+            db.get_account_full(&id).map_err(|e| e.to_string())?
+        else {
+            return Ok::<_, String>(None);
+        };
+        let (has_password, has_oauth_tokens, has_oauth_client_secret) = match cred_ref.as_deref() {
+            Some(raw) => match decrypt_account_secret(&state.master_key, raw) {
+                Ok(sec) => (
+                    sec.password.as_deref().is_some_and(|s| !s.is_empty()),
+                    sec.oauth_access_token
+                        .as_deref()
+                        .is_some_and(|s| !s.is_empty())
+                        || sec
+                            .oauth_refresh_token
+                            .as_deref()
+                            .is_some_and(|s| !s.is_empty()),
+                    sec.oauth_client_secret
+                        .as_deref()
+                        .is_some_and(|s| !s.is_empty()),
+                ),
+                Err(_) => (false, false, false),
+            },
+            None => (false, false, false),
+        };
+        Ok(Some(json!({
+            "account": account,
+            "config": config,
+            "has_password": has_password,
+            "has_oauth_tokens": has_oauth_tokens,
+            "has_oauth_client_secret": has_oauth_client_secret,
+        })))
+    })
+    .await;
+    match res {
+        Ok(Ok(Some(payload))) => (StatusCode::OK, Json(payload)).into_response(),
+        Ok(Ok(None)) => json_error(StatusCode::NOT_FOUND, "账号不存在"),
+        _ => json_error(StatusCode::INTERNAL_SERVER_ERROR, "读取账号详情失败"),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct SaveAccountRequest {
+    id: Option<String>,
+    name: String,
+    email: String,
+    config: AccountConfig,
+    #[serde(default)]
+    password: Option<String>,
+    #[serde(default)]
+    oauth_client_secret: Option<String>,
+    #[serde(default)]
+    oauth_result_id: Option<String>,
+    #[serde(default = "default_enabled")]
+    enabled: bool,
+}
+
+fn default_enabled() -> bool {
+    true
+}
+
+fn consume_oauth_result(
+    state: &AppState,
+    result_id: &str,
+    user_id: &str,
+) -> Result<CompletedOAuthResult, String> {
+    let mut guard = state
+        .oauth_results
+        .lock()
+        .map_err(|_| "oauth lock poisoned".to_owned())?;
+    let Some(existing) = guard.get(result_id) else {
+        return Err("OAuth2 授权凭据已过期或不存在，请重新授权".into());
+    };
+    if existing.user_id != user_id {
+        return Err("无权使用其他用户的 OAuth2 授权凭据".into());
+    }
+    let res = guard
+        .remove(result_id)
+        .ok_or_else(|| "OAuth2 授权凭据已过期或不存在，请重新授权".to_owned())?;
+    if res.created_at.elapsed().as_secs() > 600 {
+        return Err("OAuth2 授权凭据已过期，请重新授权".into());
+    }
+    Ok(res)
+}
+
+async fn save_account(
+    State(state): State<Arc<AppState>>,
+    auth: AuthContext,
+    Json(req): Json<SaveAccountRequest>,
+) -> Response {
+    save_account_inner(state, &auth.user.id, req.id.clone(), req, true).await
+}
+
+async fn update_account(
+    State(state): State<Arc<AppState>>,
+    auth: AuthContext,
+    Path(id): Path<String>,
+    Json(req): Json<SaveAccountRequest>,
+) -> Response {
+    save_account_inner(state, &auth.user.id, Some(id), req, false).await
+}
+
+const MAX_MAILBOX_OAUTH_ENTRIES: usize = 1024;
+
+fn is_update_id(explicit_id: Option<&str>) -> bool {
+    explicit_id.is_some_and(|s| !s.trim().is_empty())
+}
+
+async fn save_account_inner(
+    state: Arc<AppState>,
+    user_id: &str,
+    explicit_id: Option<String>,
+    req: SaveAccountRequest,
+    trigger_sync: bool,
+) -> Response {
+    let email = req.email.trim().to_owned();
+    if !email.contains('@') || email.len() > 254 {
+        return json_error(StatusCode::BAD_REQUEST, "请输入有效的邮箱地址");
+    }
+    let name = if req.name.trim().is_empty() {
+        email.clone()
+    } else {
+        req.name.trim().chars().take(64).collect()
+    };
+
+    let oauth_res = match req
+        .oauth_result_id
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    {
+        Some(rid) => match consume_oauth_result(&state, rid.trim(), user_id) {
+            Ok(v) => Some(v),
+            Err(e) => return json_error(StatusCode::BAD_REQUEST, e),
+        },
+        None => None,
+    };
+
+    let is_update = is_update_id(explicit_id.as_deref());
+    let acc_id = explicit_id
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| format!("acc-{}", Uuid::new_v4().simple()));
+    let acc_id_ret = acc_id.clone();
+    let owner_uid = user_id.to_owned();
+    let st = state.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let db = st.open_db()?;
+        if is_update && !db.account_belongs_to(&acc_id, &owner_uid).unwrap_or(false) {
+            return Err("账号不存在".into());
+        }
+        let existing_secret = db
+            .get_account_full(&acc_id)
+            .map_err(|e| e.to_string())?
+            .and_then(|(_, _, cred)| cred)
+            .and_then(|raw| decrypt_account_secret(&st.master_key, &raw).ok());
+
+        let mut next_secret = existing_secret.unwrap_or_default();
+        let mut touched_secret = false;
+
+        if let Some(pw) = req.password.filter(|s| !s.is_empty()) {
+            next_secret.password = Some(pw);
+            touched_secret = true;
+        }
+        if let Some(cs) = req.oauth_client_secret.filter(|s| !s.is_empty()) {
+            next_secret.oauth_client_secret = Some(cs);
+            touched_secret = true;
+        }
+        let mut config = req.config;
+        if let Some(oauth) = oauth_res {
+            next_secret.oauth_access_token = Some(oauth.access_token);
+            if oauth.refresh_token.is_some() {
+                next_secret.oauth_refresh_token = oauth.refresh_token;
+            }
+            next_secret.oauth_expires_at = Some(oauth.expires_at);
+            if oauth.client_secret.is_some() {
+                next_secret.oauth_client_secret = oauth.client_secret;
+            }
+            config.auth_mode = AccountAuthMode::OAuth2;
+            config.oauth_provider = Some(oauth.provider);
+            config.oauth_client_id = Some(oauth.client_id);
+            touched_secret = true;
+        }
+
+        let cred_ref = if touched_secret {
+            Some(encrypt_account_secret(&st.master_key, &next_secret).map_err(|e| e.to_string())?)
+        } else {
+            None
+        };
+
+        db.save_account_full(
+            &acc_id,
+            &name,
+            &email,
+            &config,
+            cred_ref.as_deref(),
+            req.enabled,
+            Utc::now().timestamp(),
+        )
+        .map_err(|e| e.to_string())?;
+        db.set_account_owner(&acc_id, &owner_uid)
+            .map_err(|e| e.to_string())?;
+        db.ensure_default_folders(&acc_id)
+            .map_err(|e| e.to_string())?;
+        Ok::<_, String>(acc_id)
+    })
+    .await;
+
+    match res {
+        Ok(Ok(id)) => {
+            if trigger_sync && req.enabled {
+                let st_sync = state.clone();
+                let id_sync = id.clone();
+                tokio::spawn(async move {
+                    let _ = sync_single_account(st_sync, id_sync).await;
+                });
+            }
+            (StatusCode::OK, Json(json!({ "id": acc_id_ret }))).into_response()
+        }
+        Ok(Err(e)) if e == "账号不存在" => json_error(StatusCode::NOT_FOUND, e),
+        Ok(Err(e)) if e.contains("UNIQUE") => json_error(StatusCode::CONFLICT, "该邮箱地址已存在"),
+        Ok(Err(e)) => json_error(StatusCode::BAD_REQUEST, e),
+        Err(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "保存账号失败"),
+    }
+}
+
+async fn delete_account(
+    State(state): State<Arc<AppState>>,
+    auth: AuthContext,
+    Path(id): Path<String>,
+) -> Response {
+    let uid = auth.user.id;
+    let res = tokio::task::spawn_blocking(move || {
+        let db = state.open_db()?;
+        if !db.account_belongs_to(&id, &uid).unwrap_or(false) {
+            return Err("账号不存在".into());
+        }
+        db.delete_account(&id).map_err(|e| e.to_string())
+    })
+    .await;
+    match res {
+        Ok(Ok(())) => (StatusCode::OK, Json(json!({ "ok": true }))).into_response(),
+        Ok(Err(e)) if e == "账号不存在" => json_error(StatusCode::NOT_FOUND, e),
+        Ok(Err(e)) => json_error(StatusCode::BAD_REQUEST, e),
+        Err(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "删除账号失败"),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct TestConnectionRequest {
+    account_id: Option<String>,
+    config: AccountConfig,
+    #[serde(default)]
+    password: Option<String>,
+    #[serde(default)]
+    oauth_client_secret: Option<String>,
+    #[serde(default)]
+    oauth_result_id: Option<String>,
+}
+
+async fn test_connection(
+    State(state): State<Arc<AppState>>,
+    auth: AuthContext,
+    Json(req): Json<TestConnectionRequest>,
+) -> Response {
+    let mut secret = AccountSecret {
+        password: req.password.filter(|s| !s.is_empty()),
+        oauth_client_secret: req.oauth_client_secret.filter(|s| !s.is_empty()),
+        ..AccountSecret::default()
+    };
+    if let Some(rid) = req
+        .oauth_result_id
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        && let Ok(guard) = state.oauth_results.lock()
+        && let Some(oauth) = guard.get(rid.trim())
+    {
+        if oauth.user_id != auth.user.id {
+            return json_error(StatusCode::FORBIDDEN, "无权使用其他用户的 OAuth2 授权凭据");
+        }
+        secret.oauth_access_token = Some(oauth.access_token.clone());
+        secret.oauth_refresh_token = oauth.refresh_token.clone();
+        secret.oauth_expires_at = Some(oauth.expires_at);
+        if secret.oauth_client_secret.is_none() {
+            secret.oauth_client_secret = oauth.client_secret.clone();
+        }
+    }
+
+    if let Some(ref acc_id) = req.account_id
+        && !state
+            .open_db()
+            .ok()
+            .and_then(|db| db.account_belongs_to(acc_id, &auth.user.id).ok())
+            .unwrap_or(false)
+    {
+        return json_error(StatusCode::NOT_FOUND, "账号不存在");
+    }
+    let resolved = match resolve_test_secret(&state, req.account_id.as_deref(), secret) {
+        Ok(s) => s,
+        Err(e) => {
+            return (StatusCode::OK, Json(json!({ "ok": false, "message": e }))).into_response();
+        }
+    };
+    match test_account_connection(&req.config, &resolved).await {
+        Ok(message) => (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "message": message })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::OK,
+            Json(json!({ "ok": false, "message": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn trigger_sync_one(
+    State(state): State<Arc<AppState>>,
+    auth: AuthContext,
+    Path(id): Path<String>,
+) -> Response {
+    let owned = state
+        .open_db()
+        .ok()
+        .and_then(|db| db.account_belongs_to(&id, &auth.user.id).ok())
+        .unwrap_or(false);
+    if !owned {
+        return json_error(StatusCode::NOT_FOUND, "账号不存在");
+    }
+    tokio::spawn(async move {
+        let _ = sync_single_account(state, id).await;
+    });
+    (StatusCode::ACCEPTED, Json(json!({ "ok": true }))).into_response()
+}
+
+async fn trigger_sync_all(State(state): State<Arc<AppState>>, auth: AuthContext) -> Response {
+    let uid = auth.user.id;
+    let st_db = state.clone();
+    let ids = tokio::task::spawn_blocking(move || {
+        st_db
+            .open_db()
+            .and_then(|db| db.list_accounts_for_user(&uid).map_err(|e| e.to_string()))
+            .map(|list| {
+                list.into_iter()
+                    .filter(|a| a.enabled)
+                    .map(|a| a.id)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default()
+    })
+    .await
+    .unwrap_or_default();
+    let st = state;
+    tokio::spawn(async move {
+        for id in ids {
+            let _ = sync_single_account(st.clone(), id).await;
+        }
+    });
+    (StatusCode::ACCEPTED, Json(json!({ "ok": true }))).into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct OAuthStartRequest {
+    provider: String,
+    client_id: String,
+    #[serde(default)]
+    client_secret: Option<String>,
+}
+
+async fn oauth_start(
+    State(state): State<Arc<AppState>>,
+    auth: AuthContext,
+    Json(req): Json<OAuthStartRequest>,
+) -> Response {
+    let provider = req.provider.trim().to_ascii_lowercase();
+    let Some(endpoint) = endpoint_for_provider(&provider) else {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            format!("不支持的 OAuth2 提供商：{provider}"),
+        );
+    };
+    let client_id = req.client_id.trim().to_owned();
+    if client_id.is_empty() {
+        return json_error(StatusCode::BAD_REQUEST, "请填写 OAuth2 Client ID");
+    }
+    let redirect_uri = format!("{}/api/oauth/callback", state.config.server.public_base_url);
+    let pkce = generate_pkce_pair();
+    let authorize_url = build_authorize_url(endpoint, &client_id, &redirect_uri, &pkce);
+    {
+        let Ok(mut guard) = state.oauth_flows.lock() else {
+            return json_error(StatusCode::INTERNAL_SERVER_ERROR, "oauth state lock error");
+        };
+        guard.retain(|_, f| f.created_at.elapsed().as_secs() < 600);
+        if guard.len() >= MAX_MAILBOX_OAUTH_ENTRIES {
+            return json_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "当前授权请求过多，请稍后再试",
+            );
+        }
+        guard.insert(
+            pkce.state,
+            PendingOAuthFlow {
+                user_id: auth.user.id,
+                provider,
+                client_id,
+                client_secret: req.client_secret.filter(|s| !s.is_empty()),
+                redirect_uri: redirect_uri.clone(),
+                verifier: pkce.verifier,
+                created_at: Instant::now(),
+            },
+        );
+    }
+    (
+        StatusCode::OK,
+        Json(json!({
+            "authorize_url": authorize_url,
+            "redirect_uri": redirect_uri,
+        })),
+    )
+        .into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct OAuthCallbackQuery {
+    code: Option<String>,
+    state: Option<String>,
+    error: Option<String>,
+}
+
+fn oauth_html_response(status: StatusCode, title: &str, message: &str) -> Response {
+    let esc_title = escape_html(title);
+    let esc_msg = escape_html(message);
+    let body = format!(
+        "<!doctype html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\"><title>{esc_title}</title>\
+         <style>body{{font-family:system-ui,sans-serif;padding:40px;text-align:center;color:#1e293b;background:#f8fafc;}}</style>\
+         </head><body><h2>{esc_title}</h2><p>{esc_msg}</p><p>您可以关闭此标签页返回 RustMail。</p></body></html>"
+    );
+    (
+        status,
+        [
+            (
+                CONTENT_TYPE,
+                axum::http::HeaderValue::from_static("text/html; charset=utf-8"),
+            ),
+            (
+                CONTENT_SECURITY_POLICY,
+                axum::http::HeaderValue::from_static(
+                    "default-src 'none'; style-src 'unsafe-inline'",
+                ),
+            ),
+            (
+                CACHE_CONTROL,
+                axum::http::HeaderValue::from_static("no-store"),
+            ),
+        ],
+        body,
+    )
+        .into_response()
+}
+
+fn escape_html(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+async fn oauth_callback(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<OAuthCallbackQuery>,
+) -> Response {
+    let Some(provided_state) = q.state.as_deref() else {
+        return oauth_html_response(StatusCode::BAD_REQUEST, "授权校验失败", "缺少 state 参数。");
+    };
+    let flow = {
+        let Ok(mut guard) = state.oauth_flows.lock() else {
+            return oauth_html_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "授权失败",
+                "服务内部状态异常。",
+            );
+        };
+        let matched_key = guard
+            .keys()
+            .find(|k| constant_time_eq(k.as_bytes(), provided_state.as_bytes()))
+            .cloned();
+        matched_key.and_then(|k| guard.remove(&k))
+    };
+    let Some(flow) = flow else {
+        return oauth_html_response(
+            StatusCode::BAD_REQUEST,
+            "授权校验失败",
+            "OAuth2 state 不匹配或已过期（可能存在 CSRF 风险），请重新发起授权。",
+        );
+    };
+    if flow.created_at.elapsed().as_secs() > 600 {
+        state.emit_to(
+            flow.user_id.clone(),
+            ServerEvent::OAuthFinished {
+                ok: false,
+                result_id: None,
+                provider: flow.provider,
+                message: "OAuth2 授权超时，请重新发起".into(),
+            },
+        );
+        return oauth_html_response(
+            StatusCode::BAD_REQUEST,
+            "授权超时",
+            "请回到 RustMail 重新发起登录。",
+        );
+    }
+    if let Some(err) = q.error {
+        let msg = format!("OAuth2 服务商返回错误：{err}");
+        state.emit_to(
+            flow.user_id.clone(),
+            ServerEvent::OAuthFinished {
+                ok: false,
+                result_id: None,
+                provider: flow.provider,
+                message: msg.clone(),
+            },
+        );
+        return oauth_html_response(StatusCode::BAD_REQUEST, "授权被拒绝", &msg);
+    }
+    let Some(code) = q.code.filter(|c| !c.is_empty()) else {
+        return oauth_html_response(StatusCode::BAD_REQUEST, "授权失败", "缺少授权码 code。");
+    };
+    let Some(endpoint) = endpoint_for_provider(&flow.provider) else {
+        return oauth_html_response(StatusCode::BAD_REQUEST, "授权失败", "不支持的提供商。");
+    };
+
+    match exchange_code(
+        endpoint.token_url,
+        &flow.client_id,
+        flow.client_secret.as_deref(),
+        &code,
+        &flow.redirect_uri,
+        &flow.verifier,
+    )
+    .await
+    {
+        Ok(tok) => {
+            let result_id = format!("oa-{}", Uuid::new_v4().simple());
+            let expires_at = Utc::now().timestamp() + tok.expires_in.unwrap_or(3600);
+            let owner_uid = flow.user_id.clone();
+            if let Ok(mut guard) = state.oauth_results.lock() {
+                guard.retain(|_, r| r.created_at.elapsed().as_secs() < 600);
+                if guard.len() >= MAX_MAILBOX_OAUTH_ENTRIES {
+                    return oauth_html_response(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "授权队列已满",
+                        "请稍后重试。",
+                    );
+                }
+                guard.insert(
+                    result_id.clone(),
+                    CompletedOAuthResult {
+                        user_id: flow.user_id,
+                        provider: flow.provider.clone(),
+                        client_id: flow.client_id,
+                        client_secret: flow.client_secret,
+                        access_token: tok.access_token,
+                        refresh_token: tok.refresh_token,
+                        expires_at,
+                        created_at: Instant::now(),
+                    },
+                );
+            }
+            state.emit_to(
+                owner_uid,
+                ServerEvent::OAuthFinished {
+                    ok: true,
+                    result_id: Some(result_id),
+                    provider: flow.provider,
+                    message: "OAuth2 授权成功，可测试连接或保存账号".into(),
+                },
+            );
+            oauth_html_response(StatusCode::OK, "授权成功", "已将加密凭据传回 RustMail。")
+        }
+        Err(e) => {
+            let msg = format!("换取令牌失败：{e}");
+            state.emit_to(
+                flow.user_id,
+                ServerEvent::OAuthFinished {
+                    ok: false,
+                    result_id: None,
+                    provider: flow.provider,
+                    message: msg.clone(),
+                },
+            );
+            oauth_html_response(StatusCode::BAD_GATEWAY, "授权失败", &msg)
+        }
+    }
+}

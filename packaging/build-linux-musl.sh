@@ -10,16 +10,17 @@ export CC_x86_64_unknown_linux_musl="${CC_x86_64_unknown_linux_musl:-x86_64-linu
 
 mkdir -p "$OUT_DIR"
 
-cargo build --release --target "$TARGET" -p rustmail-tracker -p rustmail-ai --bin rustmail-tracker --bin rustmail-mcp
+(cd frontend && npm ci --no-audit --no-fund && npm run typecheck && npm run build)
 
-for bin in rustmail-tracker rustmail-mcp; do
-  src="target/$TARGET/release/$bin"
-  dst="$OUT_DIR/$bin"
-  cp "$src" "$dst"
-  chmod 0755 "$dst"
-  file "$dst"
-  ldd "$dst" 2>&1 || true
-done
+cargo build --release --target "$TARGET" -p rustmail-server --bin rustmail
 
-(cd "$OUT_DIR" && sha256sum rustmail-tracker rustmail-mcp > SHA256SUMS.txt)
+src="target/$TARGET/release/rustmail"
+dst="$OUT_DIR/rustmail"
+cp "$src" "$dst"
+cp config.example.yaml "$OUT_DIR/config.example.yaml"
+chmod 0755 "$dst"
+file "$dst"
+ldd "$dst" 2>&1 || true
+
+(cd "$OUT_DIR" && sha256sum rustmail config.example.yaml > SHA256SUMS.txt)
 cat "$OUT_DIR/SHA256SUMS.txt"

@@ -1,5 +1,9 @@
 /target
 /dist
+/data
+/config.yaml
+/frontend/node_modules
+/frontend/dist
 *.db-wal
 *.db-shm
 .DS_Store

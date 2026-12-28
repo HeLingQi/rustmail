@@ -68,6 +68,14 @@ pub struct RuleMatchReport {
 }
 
 pub fn save_rule(db: &MailDb, rule: &MailRule) -> Result<(), CoreError> {
+    save_rule_for_user(db, "", rule)
+}
+
+pub fn save_rule_for_user(
+    db: &MailDb,
+    owner_user_id: &str,
+    rule: &MailRule,
+) -> Result<(), CoreError> {
     let cond_payload = serde_json::json!({
         "mode": rule.mode,
         "conditions": rule.conditions,
@@ -76,7 +84,8 @@ pub fn save_rule(db: &MailDb, rule: &MailRule) -> Result<(), CoreError> {
         .map_err(|e| CoreError::InvalidInput(format!("serialize rule conditions: {e}")))?;
     let action_json = serde_json::to_string(&rule.actions)
         .map_err(|e| CoreError::InvalidInput(format!("serialize rule actions: {e}")))?;
-    db.upsert_rule_raw(
+    db.upsert_rule_raw_for_user(
+        owner_user_id,
         &rule.id,
         &rule.name,
         rule.account_id.as_deref(),
@@ -88,7 +97,14 @@ pub fn save_rule(db: &MailDb, rule: &MailRule) -> Result<(), CoreError> {
 }
 
 pub fn list_rules(db: &MailDb) -> Result<Vec<MailRule>, CoreError> {
-    let rows = db.list_rules_raw()?;
+    decode_rule_rows(db.list_rules_raw()?)
+}
+
+pub fn list_rules_for_user(db: &MailDb, owner_user_id: &str) -> Result<Vec<MailRule>, CoreError> {
+    decode_rule_rows(db.list_rules_raw_for_user(owner_user_id)?)
+}
+
+fn decode_rule_rows(rows: Vec<crate::db::RawRuleRow>) -> Result<Vec<MailRule>, CoreError> {
     let mut rules = Vec::with_capacity(rows.len());
     for (id, name, account_id, cond_json, action_json, enabled, priority) in rows {
         let cond_val: serde_json::Value = serde_json::from_str(&cond_json)
@@ -218,6 +234,23 @@ fn apply_rules_slice_to_message(
 
 pub fn run_rules_on_folder(db: &MailDb, folder_id: &str) -> Result<RuleMatchReport, CoreError> {
     let rules = list_rules(db)?;
+    run_rules_slice_on_folder(db, folder_id, &rules)
+}
+
+pub fn run_rules_on_folder_for_user(
+    db: &MailDb,
+    owner_user_id: &str,
+    folder_id: &str,
+) -> Result<RuleMatchReport, CoreError> {
+    let rules = list_rules_for_user(db, owner_user_id)?;
+    run_rules_slice_on_folder(db, folder_id, &rules)
+}
+
+fn run_rules_slice_on_folder(
+    db: &MailDb,
+    folder_id: &str,
+    rules: &[MailRule],
+) -> Result<RuleMatchReport, CoreError> {
     let messages = db.list_messages_in_folder(
         folder_id,
         crate::ipc::MessageFilter::All,
@@ -225,7 +258,7 @@ pub fn run_rules_on_folder(db: &MailDb, folder_id: &str) -> Result<RuleMatchRepo
     )?;
     let mut total = RuleMatchReport::default();
     for m in messages {
-        let sub = apply_rules_slice_to_message(db, &m.id, &rules)?;
+        let sub = apply_rules_slice_to_message(db, &m.id, rules)?;
         total.evaluated_messages += sub.evaluated_messages;
         total.matched_rules += sub.matched_rules;
         total.executed_actions += sub.executed_actions;

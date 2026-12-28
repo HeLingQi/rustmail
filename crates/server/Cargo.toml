@@ -1,0 +1,43 @@
+[package]
+name = "rustmail-server"
+edition.workspace = true
+rust-version.workspace = true
+version.workspace = true
+license.workspace = true
+
+[lib]
+name = "rustmail_server"
+path = "src/lib.rs"
+
+[[bin]]
+name = "rustmail"
+path = "src/main.rs"
+
+[dependencies]
+axum.workspace = true
+base64.workspace = true
+chrono.workspace = true
+futures-util.workspace = true
+getrandom.workspace = true
+hex.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+include_dir.workspace = true
+reqwest.workspace = true
+rustls.workspace = true
+rustls-pki-types.workspace = true
+rustmail-ai.workspace = true
+rustmail-core.workspace = true
+rustmail-proto.workspace = true
+rustmail-tracking.workspace = true
+serde.workspace = true
+serde-saphyr.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+tokio-stream.workspace = true
+tower.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
