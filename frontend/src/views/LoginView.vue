@@ -40,7 +40,7 @@ async function handleLogin() {
 </script>
 
 <template>
-  <div class="min-h-full flex items-center justify-center p-6 bg-surface-0">
+  <div class="min-h-full flex items-center justify-center px-6 pt-[calc(1.5rem+env(safe-area-inset-top))] pb-[calc(1.5rem+env(safe-area-inset-bottom))] bg-surface-0">
     <div class="w-full max-w-[380px] bg-surface-1 rounded-outer hairline shadow-lg p-8 flex flex-col items-center gap-6">
       <div class="flex flex-col items-center gap-3">
         <img src="/favicon.svg" alt="RustMail" class="w-12 h-12 rounded-inner" />

@@ -128,7 +128,7 @@ pub async fn serve_spa(uri: Uri) -> Response {
         let mime = content_type_for_path(raw_path);
         let cache = if raw_path.starts_with("assets/") {
             "public, max-age=31536000, immutable"
-        } else if raw_path == "index.html" {
+        } else if matches!(raw_path, "index.html" | "sw.js" | "manifest.webmanifest") {
             "no-cache"
         } else {
             "public, max-age=3600"
@@ -171,6 +171,7 @@ fn content_type_for_path(path: &str) -> &'static str {
         "js" | "mjs" => "text/javascript; charset=utf-8",
         "css" => "text/css; charset=utf-8",
         "json" | "map" => "application/json; charset=utf-8",
+        "webmanifest" => "application/manifest+json; charset=utf-8",
         "svg" => "image/svg+xml",
         "png" => "image/png",
         "jpg" | "jpeg" => "image/jpeg",

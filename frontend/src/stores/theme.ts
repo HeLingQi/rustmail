@@ -18,6 +18,9 @@ export const useThemeStore = defineStore('theme', () => {
 
   function applyClass() {
     document.documentElement.classList.toggle('dark', isDark.value)
+    document
+      .querySelector('meta[name="theme-color"]')
+      ?.setAttribute('content', isDark.value ? '#11161f' : '#f4f6f9')
   }
 
   function setMode(next: ThemeMode, persistServer = true) {

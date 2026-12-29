@@ -3,8 +3,13 @@ import { useAuthStore } from '@/stores/auth'
 import { useMailStore } from '@/stores/mail'
 import { useNavStore } from '@/stores/nav'
 import { useToastStore } from '@/stores/toast'
-import { onMounted, onUnmounted } from 'vue'
+import { computed, onMounted, onUnmounted, watch } from 'vue'
 import NavRail from '@/components/molecules/NavRail.vue'
+
+type BadgingNavigator = Navigator & {
+  setAppBadge?: (count?: number) => Promise<void>
+  clearAppBadge?: () => Promise<void>
+}
 
 const auth = useAuthStore()
 const mail = useMailStore()
@@ -12,13 +17,30 @@ const nav = useNavStore()
 const toast = useToastStore()
 
 let sse: EventSource | null = null
+let hiddenAt = 0
+let lastResumeRefresh = 0
 
-onMounted(async () => {
-  await Promise.all([
-    mail.loadBootstrap().catch((e) => toast.error(e.message)),
-    nav.hydrateFromServer().catch(() => {}),
-  ])
+const totalInboxUnread = computed(() => {
+  let sum = 0
+  for (const folders of Object.values(mail.foldersByAccount)) {
+    for (const f of folders) {
+      if (f.role === 'inbox') sum += f.unread_count || 0
+    }
+  }
+  return sum
+})
 
+watch(totalInboxUnread, (count) => {
+  const bnav = navigator as BadgingNavigator
+  if (count > 0 && typeof bnav.setAppBadge === 'function') {
+    bnav.setAppBadge(count).catch(() => {})
+  } else if (count === 0 && typeof bnav.clearAppBadge === 'function') {
+    bnav.clearAppBadge().catch(() => {})
+  }
+})
+
+function connectSse() {
+  sse?.close()
   sse = new EventSource('/api/events')
   sse.onmessage = (ev) => {
     try {
@@ -53,9 +75,52 @@ onMounted(async () => {
       // Ignore keepalive or non-JSON frames.
     }
   }
+}
+
+function resumeSync(forceReconnect = false) {
+  const now = Date.now()
+  if (
+    forceReconnect ||
+    !sse ||
+    sse.readyState === EventSource.CLOSED ||
+    (hiddenAt > 0 && now - hiddenAt > 30_000)
+  ) {
+    connectSse()
+  }
+  hiddenAt = 0
+  if (now - lastResumeRefresh >= 15_000) {
+    lastResumeRefresh = now
+    mail.refreshSideCounts().catch(() => {})
+    mail.loadMessages().catch(() => {})
+  }
+}
+
+function onVisibilityChange() {
+  if (document.visibilityState === 'hidden') {
+    hiddenAt = Date.now()
+  } else if (document.visibilityState === 'visible') {
+    resumeSync(false)
+  }
+}
+
+function onOnline() {
+  resumeSync(true)
+}
+
+onMounted(async () => {
+  await Promise.all([
+    mail.loadBootstrap().catch((e) => toast.error(e.message)),
+    nav.hydrateFromServer().catch(() => {}),
+  ])
+  lastResumeRefresh = Date.now()
+  connectSse()
+  document.addEventListener('visibilitychange', onVisibilityChange)
+  window.addEventListener('online', onOnline)
 })
 
 onUnmounted(() => {
+  document.removeEventListener('visibilitychange', onVisibilityChange)
+  window.removeEventListener('online', onOnline)
   sse?.close()
   sse = null
 })
@@ -64,7 +129,7 @@ onUnmounted(() => {
 <template>
   <div v-if="auth.authenticated" class="h-full flex bg-surface-0 text-ink-primary overflow-hidden">
     <NavRail />
-    <main class="flex-1 min-w-0 h-full pb-[calc(3.5rem+env(safe-area-inset-bottom))] md:pb-0 overflow-hidden">
+    <main class="flex-1 min-w-0 h-full pt-[env(safe-area-inset-top)] pb-[calc(3.5rem+env(safe-area-inset-bottom))] md:pt-0 md:pb-0 overflow-hidden">
       <RouterView />
     </main>
   </div>

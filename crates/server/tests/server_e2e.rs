@@ -1567,6 +1567,82 @@ async fn end_to_end_mail_crm_campaign_tracking_ai_and_backup() {
     );
     assert!(body.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]));
 
+    // Installable PWA manifest, service worker, and mobile icons.
+    let (st, hdrs, body) = h
+        .send(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/manifest.webmanifest")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(
+        hdrs.get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.starts_with("application/manifest+json"))
+    );
+    assert_eq!(
+        hdrs.get(header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-cache")
+    );
+    let manifest: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(manifest["display"], "standalone");
+    assert_eq!(manifest["start_url"], "/mail");
+
+    let (st, hdrs, body) = h
+        .send(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/sw.js")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(
+        hdrs.get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.starts_with("text/javascript"))
+    );
+    assert_eq!(
+        hdrs.get(header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-cache")
+    );
+    assert!(
+        String::from_utf8(body)
+            .unwrap()
+            .contains("rustmail-shell-v1")
+    );
+
+    for icon_path in [
+        "/icons/apple-touch-icon.png",
+        "/icons/icon-maskable-512.png",
+    ] {
+        let (st, hdrs, body) = h
+            .send(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(icon_path)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK, "{icon_path}");
+        assert_eq!(
+            hdrs.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()),
+            Some("image/png"),
+            "{icon_path}"
+        );
+        assert!(
+            body.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]),
+            "{icon_path}"
+        );
+    }
+
     let (st, _, flag_res) = h
         .json_req(
             Method::POST,
