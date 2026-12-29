@@ -7,6 +7,7 @@ import AppBadge from '@/components/atoms/AppBadge.vue'
 import AppInput from '@/components/atoms/AppInput.vue'
 import AppEmptyState from '@/components/atoms/AppEmptyState.vue'
 import { formatDateTime } from '@/utils/format'
+import { renderMarkdown } from '@/utils/markdown'
 import type { AiAuditLog, PendingAiApproval } from '@/types'
 
 const toast = useToastStore()
@@ -23,7 +24,7 @@ function wrapApprovalHtml(raw: string): string {
 const assistKind = ref('summarize')
 const subject = ref('')
 const body = ref('')
-const output = ref('')
+const output = ref<{ modelLabel: string; content: string } | null>(null)
 const running = ref(false)
 
 async function load() {
@@ -43,7 +44,7 @@ async function runAssist() {
       subject: subject.value,
       body: body.value,
     })
-    output.value = `[${res.model_label}]\n${res.output}`
+    output.value = { modelLabel: res.model_label, content: res.output }
   } catch (e) {
     toast.error((e as Error).message)
   } finally {
@@ -93,7 +94,13 @@ onMounted(load)
           class="w-full p-3 rounded-inner text-sm bg-surface-1 hairline input-focus"
         />
         <AppButton variant="primary" :loading="running" @click="runAssist">执行 AI 处理</AppButton>
-        <pre v-if="output" class="p-3 rounded-inner bg-surface-2 text-xs whitespace-pre-wrap font-sans leading-relaxed">{{ output }}</pre>
+        <div v-if="output" class="rounded-inner bg-surface-2 hairline overflow-hidden">
+          <div class="px-3 py-1.5 text-[11px] text-ink-muted hairline-b flex items-center justify-between gap-2">
+            <span class="font-medium text-ink-secondary">处理结果</span>
+            <span class="truncate">{{ output.modelLabel }}</span>
+          </div>
+          <div class="p-3 md-body" v-html="renderMarkdown(output.content)" />
+        </div>
       </div>
 
       <div class="bg-surface-1 rounded-outer hairline p-4 space-y-3">

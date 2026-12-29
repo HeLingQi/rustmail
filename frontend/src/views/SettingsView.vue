@@ -28,6 +28,7 @@ import { useMailStore } from '@/stores/mail'
 import { MAX_NAV_TABS, MIN_NAV_TABS, type NavTabKey, useNavStore } from '@/stores/nav'
 import { useThemeStore } from '@/stores/theme'
 import { useToastStore } from '@/stores/toast'
+import { useHorizontalSwipe } from '@/composables/useHorizontalSwipe'
 import {
   APP_BUILD_ID,
   APP_VERSION,
@@ -238,6 +239,39 @@ function closeMobileDetail() {
   mobileDetailOpen.value = false
   creatingIn.value = null
 }
+
+// Mobile right-swipe on detail subpage returns smoothly to the grouped settings menu.
+const detailDragging = ref(false)
+const detailDragX = ref(0)
+
+const detailHomeStyle = computed(() => {
+  if (!detailDragging.value) return undefined
+  const progress = Math.min(1, detailDragX.value / Math.max(1, window.innerWidth))
+  return { transform: `translate3d(${Math.round(-32 * (1 - progress))}px, 0, 0)` }
+})
+
+const detailPanelStyle = computed(() =>
+  detailDragging.value ? { transform: `translate3d(${detailDragX.value}px, 0, 0)` } : undefined,
+)
+
+function resetDetailSwipe() {
+  detailDragging.value = false
+  detailDragX.value = 0
+}
+
+const detailSwipe = useHorizontalSwipe({
+  canStart: (dx) => window.innerWidth < 768 && mobileDetailOpen.value && dx > 0,
+  onMove: (dx) => {
+    detailDragging.value = true
+    detailDragX.value = Math.max(0, Math.min(window.innerWidth, dx))
+  },
+  onEnd: (dx, vx) => {
+    const shouldClose = dx > 76 || (vx > 0.45 && dx > 30)
+    resetDetailSwipe()
+    if (shouldClose) closeMobileDetail()
+  },
+  onCancel: resetDetailSwipe,
+})
 
 function toggleCreate(key: SectionKey) {
   creatingIn.value = creatingIn.value === key ? null : key
@@ -574,12 +608,14 @@ onMounted(load)
   <div class="relative h-full flex bg-surface-0 overflow-hidden">
     <!-- Left Rail / Mobile Settings Home: Grouped Menu (no stacked forms) -->
     <aside
-      class="pane-slide relative z-10 md:static md:z-auto w-full md:w-72 shrink-0 h-full overflow-y-auto overscroll-y-contain bg-surface-0 md:bg-surface-2 md:hairline-r px-4 py-4 md:p-3 space-y-4 md:transition-none md:transform-none"
-      :class="
+      class="relative z-10 md:static md:z-auto w-full md:w-72 shrink-0 h-full overflow-y-auto overscroll-y-contain bg-surface-0 md:bg-surface-2 md:hairline-r px-4 py-4 md:p-3 space-y-4 md:transition-none md:transform-none"
+      :class="[
+        detailDragging ? '' : 'pane-slide',
         mobileDetailOpen
           ? '-translate-x-8 opacity-90 pointer-events-none md:translate-x-0 md:opacity-100 md:pointer-events-auto'
-          : 'translate-x-0 opacity-100'
-      "
+          : 'translate-x-0 opacity-100',
+      ]"
+      :style="detailHomeStyle"
     >
       <div class="flex items-center justify-between px-1">
         <h1 class="text-xl md:text-base font-semibold text-ink-primary">设置</h1>
@@ -658,12 +694,18 @@ onMounted(load)
 
     <!-- Right Detail / Mobile Drill-Down Subpage -->
     <section
-      class="pane-slide absolute inset-0 z-20 md:static md:z-auto flex-1 min-w-0 h-full flex flex-col bg-surface-0 overflow-hidden will-change-transform md:transition-none md:transform-none"
-      :class="
+      class="absolute inset-0 z-20 md:static md:z-auto flex-1 min-w-0 h-full flex flex-col bg-surface-0 overflow-hidden will-change-transform md:transition-none md:transform-none"
+      :class="[
+        detailDragging ? '' : 'pane-slide',
         mobileDetailOpen
           ? 'translate-x-0 opacity-100 shadow-2xl md:shadow-none pointer-events-auto'
-          : 'translate-x-full opacity-95 pointer-events-none md:translate-x-0 md:opacity-100 md:pointer-events-auto'
-      "
+          : 'translate-x-full opacity-95 pointer-events-none md:translate-x-0 md:opacity-100 md:pointer-events-auto',
+      ]"
+      :style="detailPanelStyle"
+      @touchstart.passive="detailSwipe.onTouchStart"
+      @touchmove="detailSwipe.onTouchMove"
+      @touchend.passive="detailSwipe.onTouchEnd"
+      @touchcancel.passive="detailSwipe.onTouchCancel"
     >
       <!-- Sticky Subpage Header -->
       <header class="shrink-0 h-13 min-h-[52px] px-3 md:px-6 bg-surface-1 hairline-b flex items-center justify-between gap-2">

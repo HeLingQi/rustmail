@@ -9,6 +9,7 @@ import {
   FolderPlus,
   Loader2,
   Mail as MailIcon,
+  MailOpen,
   Paperclip,
   PenSquare,
   Plus,
@@ -18,6 +19,7 @@ import {
   Sparkles,
   Tag as TagIcon,
   Trash2,
+  X,
 } from 'lucide-vue-next'
 import AppButton from '@/components/atoms/AppButton.vue'
 import AppBadge from '@/components/atoms/AppBadge.vue'
@@ -29,7 +31,9 @@ import { useMailStore } from '@/stores/mail'
 import { useThemeStore } from '@/stores/theme'
 import { useToastStore } from '@/stores/toast'
 import { useImeEnter } from '@/composables/useImeEnter'
+import { useHorizontalSwipe } from '@/composables/useHorizontalSwipe'
 import { formatDateTime, formatTimeShort, middleTruncate, trackStatusLabel } from '@/utils/format'
+import { renderMarkdown } from '@/utils/markdown'
 
 const mail = useMailStore()
 const theme = useThemeStore()
@@ -41,10 +45,242 @@ const composeOpen = ref(false)
 const composeInit = ref({ to: '', subject: '', body: '', inReplyTo: null as string | null })
 const allowRemoteImages = ref(true)
 const readerTab = ref<'body' | 'plain' | 'corr' | 'track'>('body')
-const aiSummary = ref('')
+const aiSummary = ref<{ modelLabel: string; content: string } | null>(null)
 const aiLoading = ref(false)
 
 const mobilePane = ref<'folders' | 'list' | 'reader'>('list')
+
+// Mobile horizontal swipe gestures (pane pull/push + mail row quick actions).
+const PANE_SWIPE_THRESHOLD = 76
+const PANE_FLICK_VX = 0.45
+const PANE_FLICK_MIN_DX = 30
+const ROW_ACTION_WIDTH = 180
+
+const isMobileViewport = () => window.innerWidth < 768
+const activePaneDrag = ref<'none' | 'close-reader' | 'close-folders' | 'open-folders'>('none')
+const readerDragX = ref(0)
+const foldersDragX = ref(0)
+const openFoldersDragX = ref(0)
+
+const swipedRowId = ref<string | null>(null)
+const draggingRowId = ref<string | null>(null)
+const closingRowId = ref<string | null>(null)
+const rowDragOffset = ref(0)
+let rowCloseTimer: ReturnType<typeof setTimeout> | null = null
+let activeTouchRowId: string | null = null
+let listSwipeMode: 'none' | 'open-folders' | 'swipe-row' | 'close-row' = 'none'
+let listSwipeStartOffset = 0
+let suppressClickUntil = 0
+
+function closeSwipedRow() {
+  if (!swipedRowId.value) return
+  if (rowCloseTimer) clearTimeout(rowCloseTimer)
+  closingRowId.value = swipedRowId.value
+  swipedRowId.value = null
+  rowCloseTimer = setTimeout(() => {
+    closingRowId.value = null
+    rowCloseTimer = null
+  }, 280)
+}
+
+function rowOffset(id: string): number {
+  if (draggingRowId.value === id) return rowDragOffset.value
+  if (swipedRowId.value === id) return -ROW_ACTION_WIDTH
+  return 0
+}
+
+function rowSlideStyle(id: string) {
+  const x = rowOffset(id)
+  return x !== 0 ? { transform: `translate3d(${x}px, 0, 0)` } : undefined
+}
+
+const pane1Style = computed(() => {
+  if (activePaneDrag.value === 'close-folders') {
+    return { transform: `translate3d(${foldersDragX.value}px, 0, 0)` }
+  }
+  if (activePaneDrag.value === 'open-folders') {
+    return { transform: `translate3d(calc(-100% + ${openFoldersDragX.value}px), 0, 0)` }
+  }
+  return undefined
+})
+
+const pane2Style = computed(() => {
+  const vw = Math.max(1, window.innerWidth)
+  if (activePaneDrag.value === 'close-reader') {
+    const progress = Math.min(1, readerDragX.value / vw)
+    return { transform: `translate3d(${Math.round(-32 * (1 - progress))}px, 0, 0)` }
+  }
+  if (activePaneDrag.value === 'close-folders') {
+    const progress = Math.min(1, Math.abs(foldersDragX.value) / vw)
+    return { transform: `translate3d(${Math.round(32 * (1 - progress))}px, 0, 0)` }
+  }
+  if (activePaneDrag.value === 'open-folders') {
+    const progress = Math.min(1, openFoldersDragX.value / vw)
+    return { transform: `translate3d(${Math.round(32 * progress)}px, 0, 0)` }
+  }
+  return undefined
+})
+
+const pane3Style = computed(() => {
+  if (activePaneDrag.value === 'close-reader') {
+    return { transform: `translate3d(${readerDragX.value}px, 0, 0)` }
+  }
+  return undefined
+})
+
+function resetPaneDrag() {
+  activePaneDrag.value = 'none'
+  readerDragX.value = 0
+  foldersDragX.value = 0
+  openFoldersDragX.value = 0
+}
+
+const readerSwipe = useHorizontalSwipe({
+  canStart: (dx) => isMobileViewport() && mobilePane.value === 'reader' && dx > 0,
+  onMove: (dx) => {
+    activePaneDrag.value = 'close-reader'
+    readerDragX.value = Math.max(0, Math.min(window.innerWidth, dx))
+  },
+  onEnd: (dx, vx) => {
+    const shouldClose = dx > PANE_SWIPE_THRESHOLD || (vx > PANE_FLICK_VX && dx > PANE_FLICK_MIN_DX)
+    resetPaneDrag()
+    if (shouldClose) mobilePane.value = 'list'
+  },
+  onCancel: resetPaneDrag,
+})
+
+const foldersSwipe = useHorizontalSwipe({
+  canStart: (dx) => isMobileViewport() && mobilePane.value === 'folders' && dx < 0,
+  onMove: (dx) => {
+    activePaneDrag.value = 'close-folders'
+    foldersDragX.value = Math.min(0, Math.max(-window.innerWidth, dx))
+  },
+  onEnd: (dx, vx) => {
+    const shouldClose =
+      dx < -PANE_SWIPE_THRESHOLD || (vx < -PANE_FLICK_VX && dx < -PANE_FLICK_MIN_DX)
+    resetPaneDrag()
+    if (shouldClose) mobilePane.value = 'list'
+  },
+  onCancel: resetPaneDrag,
+})
+
+const listSwipe = useHorizontalSwipe({
+  canStart: (dx) => {
+    if (ptrActive) return false
+    if (dx > 0) {
+      return Boolean(swipedRowId.value) || (isMobileViewport() && mobilePane.value === 'list')
+    }
+    if (dx < 0) {
+      return activeTouchRowId !== null || Boolean(swipedRowId.value)
+    }
+    return false
+  },
+  onMove: (dx) => {
+    ptrTracking = false
+    if (listSwipeMode === 'none') {
+      if (dx > 0 && swipedRowId.value) {
+        listSwipeMode = 'close-row'
+        draggingRowId.value = swipedRowId.value
+        listSwipeStartOffset = -ROW_ACTION_WIDTH
+      } else if (dx > 0 && isMobileViewport() && mobilePane.value === 'list') {
+        listSwipeMode = 'open-folders'
+        activePaneDrag.value = 'open-folders'
+      } else if (dx < 0 && activeTouchRowId) {
+        if (swipedRowId.value && swipedRowId.value !== activeTouchRowId) {
+          closeSwipedRow()
+        }
+        listSwipeMode = 'swipe-row'
+        draggingRowId.value = activeTouchRowId
+        listSwipeStartOffset = swipedRowId.value === activeTouchRowId ? -ROW_ACTION_WIDTH : 0
+      } else {
+        return
+      }
+    }
+
+    if (listSwipeMode === 'open-folders') {
+      openFoldersDragX.value = Math.max(0, Math.min(window.innerWidth, dx))
+      return
+    }
+    const raw = listSwipeStartOffset + dx
+    if (raw >= 0) {
+      rowDragOffset.value = 0
+    } else if (raw < -ROW_ACTION_WIDTH) {
+      rowDragOffset.value = -ROW_ACTION_WIDTH - Math.round((-ROW_ACTION_WIDTH - raw) * 0.25)
+    } else {
+      rowDragOffset.value = raw
+    }
+  },
+  onEnd: (dx, vx) => {
+    const mode = listSwipeMode
+    const rowId = draggingRowId.value
+    const finalOffset = rowDragOffset.value
+    listSwipeMode = 'none'
+    draggingRowId.value = null
+    rowDragOffset.value = 0
+    suppressClickUntil = Date.now() + 260
+
+    if (mode === 'open-folders') {
+      const shouldOpen = dx > PANE_SWIPE_THRESHOLD || (vx > PANE_FLICK_VX && dx > PANE_FLICK_MIN_DX)
+      resetPaneDrag()
+      if (shouldOpen) mobilePane.value = 'folders'
+      return
+    }
+    if ((mode === 'swipe-row' || mode === 'close-row') && rowId) {
+      const shouldOpen = finalOffset <= -56 || (vx < -PANE_FLICK_VX && finalOffset <= -24)
+      if (shouldOpen) {
+        if (rowCloseTimer) {
+          clearTimeout(rowCloseTimer)
+          rowCloseTimer = null
+        }
+        closingRowId.value = null
+        swipedRowId.value = rowId
+      } else if (swipedRowId.value === rowId) {
+        closeSwipedRow()
+      }
+    }
+  },
+  onCancel: () => {
+    listSwipeMode = 'none'
+    draggingRowId.value = null
+    rowDragOffset.value = 0
+    resetPaneDrag()
+  },
+})
+
+function onListTouchStart(e: TouchEvent, rowId: string | null) {
+  activeTouchRowId = rowId
+  listSwipeMode = 'none'
+  onPtrStart(e)
+  listSwipe.onTouchStart(e)
+}
+
+function onListTouchMove(e: TouchEvent) {
+  listSwipe.onTouchMove(e)
+  if (listSwipeMode === 'none') {
+    onPtrMove(e)
+  }
+}
+
+function onListTouchEnd() {
+  listSwipe.onTouchEnd()
+  onPtrEnd()
+  activeTouchRowId = null
+}
+
+function onListTouchCancel() {
+  listSwipe.onTouchCancel()
+  onPtrEnd()
+  activeTouchRowId = null
+}
+
+function onRowClick(id: string) {
+  if (Date.now() < suppressClickUntil) return
+  if (swipedRowId.value) {
+    closeSwipedRow()
+    return
+  }
+  openMsg(id)
+}
 
 // Mobile pull-to-refresh state on Pane 2 message list (GPU translate3d only).
 const listScrollRef = ref<HTMLElement | null>(null)
@@ -148,6 +384,7 @@ function onPtrEnd() {
 }
 
 async function triggerPullRefresh() {
+  closeSwipedRow()
   if (ptrCleanupTimer) {
     clearTimeout(ptrCleanupTimer)
     ptrCleanupTimer = null
@@ -233,7 +470,7 @@ watch(
 
 function openMsg(id: string) {
   allowRemoteImages.value = true
-  aiSummary.value = ''
+  aiSummary.value = null
   readerTab.value = 'body'
   mail.openMessage(id, true, theme.isDark).catch((e) => {
     toast.error((e as Error).message || '加载邮件失败')
@@ -277,24 +514,53 @@ async function syncAll() {
 }
 
 async function toggleFlag(id: string) {
-  const res = await api.post<{ is_flagged: boolean }>(`/api/messages/${encodeURIComponent(id)}/flag`)
-  const row = mail.messages.find((m) => m.id === id)
-  if (row) row.is_flagged = res.is_flagged
-  if (currentDetail.value?.summary.id === id) {
-    currentDetail.value.summary.is_flagged = res.is_flagged
+  try {
+    const res = await api.post<{ is_flagged: boolean }>(`/api/messages/${encodeURIComponent(id)}/flag`)
+    const row = mail.messages.find((m) => m.id === id)
+    if (row) row.is_flagged = res.is_flagged
+    if (currentDetail.value?.summary.id === id) {
+      currentDetail.value.summary.is_flagged = res.is_flagged
+    }
+  } catch (e) {
+    toast.error((e as Error).message || '操作失败')
+  }
+}
+
+async function toggleReadFromRow(id: string, currentRead: boolean) {
+  closeSwipedRow()
+  try {
+    await mail.setReadState(id, !currentRead)
+  } catch (e) {
+    toast.error((e as Error).message || '操作失败')
+  }
+}
+
+async function toggleFlagFromRow(id: string) {
+  closeSwipedRow()
+  await toggleFlag(id)
+}
+
+async function trashMessage(id: string) {
+  try {
+    await api.del(`/api/messages/${encodeURIComponent(id)}`)
+    toast.success('已移入废纸篓')
+    if (swipedRowId.value === id) closeSwipedRow()
+    if (mail.selectedMessageId === id) {
+      mail.detail = null
+      mail.selectedMessageId = null
+      mobilePane.value = 'list'
+    }
+    await mail.loadMessages()
+    await mail.refreshSideCounts()
+  } catch (e) {
+    toast.error((e as Error).message || '删除失败')
   }
 }
 
 async function trashSelected() {
   const id = mail.selectedMessageId
   if (!id) return
-  await api.del(`/api/messages/${encodeURIComponent(id)}`)
-  toast.success('已移入废纸篓')
-  mail.detail = null
-  mail.selectedMessageId = null
-  mobilePane.value = 'list'
-  await mail.loadMessages()
-  await mail.refreshSideCounts()
+  await trashMessage(id)
 }
 
 async function batchAction(action: string, targetFolderId?: string) {
@@ -351,7 +617,7 @@ async function runAiSummary() {
       subject: currentDetail.value.summary.subject,
       body: currentDetail.value.text_body,
     })
-    aiSummary.value = `[${res.model_label}]\n${res.output}`
+    aiSummary.value = { modelLabel: res.model_label, content: res.output }
   } catch (e) {
     toast.error((e as Error).message)
   } finally {
@@ -376,6 +642,7 @@ onMounted(() => window.addEventListener('keydown', onHotkeys))
 onUnmounted(() => {
   ptrUnmounted = true
   if (ptrCleanupTimer) clearTimeout(ptrCleanupTimer)
+  if (rowCloseTimer) clearTimeout(rowCloseTimer)
   ptrStopWatch?.()
   window.removeEventListener('keydown', onHotkeys)
 })
@@ -408,8 +675,18 @@ onUnmounted(() => {
     <template v-else>
     <!-- Pane 1: Folder Sidebar -->
     <aside
-      class="pane-slide absolute inset-0 z-20 md:static md:z-auto w-full md:w-60 shrink-0 h-full flex flex-col bg-surface-2 hairline-r overflow-hidden will-change-transform md:transition-none md:transform-none"
-      :class="mobilePane === 'folders' ? 'translate-x-0 opacity-100 shadow-2xl md:shadow-none pointer-events-auto' : '-translate-x-full opacity-95 pointer-events-none md:translate-x-0 md:opacity-100 md:pointer-events-auto'"
+      class="absolute inset-0 z-20 md:static md:z-auto w-full md:w-60 shrink-0 h-full flex flex-col bg-surface-2 hairline-r overflow-hidden will-change-transform md:transition-none md:transform-none"
+      :class="[
+        activePaneDrag === 'close-folders' || activePaneDrag === 'open-folders' ? '' : 'pane-slide',
+        mobilePane === 'folders'
+          ? 'translate-x-0 opacity-100 shadow-2xl md:shadow-none pointer-events-auto'
+          : '-translate-x-full opacity-95 pointer-events-none md:translate-x-0 md:opacity-100 md:pointer-events-auto',
+      ]"
+      :style="pane1Style"
+      @touchstart.passive="foldersSwipe.onTouchStart"
+      @touchmove="foldersSwipe.onTouchMove"
+      @touchend.passive="foldersSwipe.onTouchEnd"
+      @touchcancel.passive="foldersSwipe.onTouchCancel"
     >
       <div class="p-3 hairline-b space-y-2">
         <div class="flex items-center gap-1.5">
@@ -534,14 +811,16 @@ onUnmounted(() => {
 
     <!-- Pane 2: Message List -->
     <section
-      class="pane-slide relative z-10 md:static md:z-auto w-full md:w-80 lg:w-96 shrink-0 h-full flex flex-col bg-surface-1 hairline-r overflow-hidden md:transition-none md:transform-none"
-      :class="
+      class="relative z-10 md:static md:z-auto w-full md:w-80 lg:w-96 shrink-0 h-full flex flex-col bg-surface-1 hairline-r overflow-hidden md:transition-none md:transform-none"
+      :class="[
+        activePaneDrag !== 'none' ? '' : 'pane-slide',
         mobilePane === 'reader'
           ? '-translate-x-8 opacity-90 md:translate-x-0 md:opacity-100'
           : mobilePane === 'folders'
             ? 'translate-x-8 opacity-90 md:translate-x-0 md:opacity-100'
-            : 'translate-x-0 opacity-100'
-      "
+            : 'translate-x-0 opacity-100',
+      ]"
+      :style="pane2Style"
     >
       <div class="p-2.5 hairline-b space-y-2">
         <div class="flex items-center gap-1.5">
@@ -666,13 +945,14 @@ onUnmounted(() => {
 
         <div
           ref="listScrollRef"
-          class="relative z-10 h-full overflow-y-auto overscroll-y-contain bg-surface-1 divide-y divide-[var(--border-hairline)]"
+          class="relative z-10 h-full overflow-y-auto overflow-x-hidden overscroll-y-contain bg-surface-1 divide-y divide-[var(--border-hairline)]"
           :class="ptrDragging ? '' : 'pane-slide'"
           :style="ptrState !== 'idle' || ptrOffset > 0 ? { transform: `translate3d(0, ${ptrOffset}px, 0)` } : undefined"
-          @touchstart.passive="onPtrStart"
-          @touchmove="onPtrMove"
-          @touchend.passive="onPtrEnd"
-          @touchcancel.passive="onPtrEnd"
+          @scroll.passive="closeSwipedRow"
+          @touchstart.passive="onListTouchStart($event, null)"
+          @touchmove="onListTouchMove"
+          @touchend.passive="onListTouchEnd"
+          @touchcancel.passive="onListTouchCancel"
         >
           <AppEmptyState
             v-if="!mail.loadingList && mail.messages.length === 0"
@@ -682,56 +962,98 @@ onUnmounted(() => {
           <div
             v-for="m in mail.messages"
             :key="m.id"
-            class="px-3 py-2.5 cursor-pointer select-none transition-[background-color,transform] duration-150 hover:bg-surface-2 active:bg-surface-3 active:scale-[0.992]"
-            :class="mail.selectedMessageId === m.id ? 'bg-accent-soft/70' : ''"
-            @click="openMsg(m.id)"
+            class="relative overflow-hidden bg-surface-1"
+            @touchstart.passive.stop="onListTouchStart($event, m.id)"
           >
-            <div class="flex items-center gap-2">
-              <input
-                type="checkbox"
-                :checked="mail.selectedIds.has(m.id)"
-                class="rounded shrink-0"
-                @click.stop="toggleRow(m.id)"
-              />
-              <span
-                class="w-1.5 h-1.5 rounded-full shrink-0 transition-[opacity,transform,background-color] duration-200"
-                :class="m.is_read ? 'bg-transparent opacity-0 scale-0' : 'bg-accent opacity-100 scale-100'"
-              />
-              <span class="text-xs truncate flex-1" :class="m.is_read ? 'text-ink-secondary' : 'font-semibold text-ink-primary'">
-                {{ m.from_name || m.from_addr }}
-              </span>
-              <span class="text-[11px] text-ink-muted tabular-nums shrink-0">
-                {{ formatTimeShort(m.sent_at) }}
-              </span>
-            </div>
-            <div class="mt-1 pl-6 flex items-center gap-1.5">
-              <span class="text-xs truncate flex-1" :class="m.is_read ? 'text-ink-primary' : 'font-semibold text-ink-primary'">
-                {{ m.subject || '(无主题)' }}
-              </span>
-              <Paperclip v-if="m.has_attachments" :size="12" class="text-ink-muted shrink-0" />
-              <Flag
-                :size="12"
-                class="shrink-0 transition-transform duration-150 active:scale-125"
-                :class="m.is_flagged ? 'text-amber-500 fill-amber-500' : 'text-ink-muted/40 hover:text-amber-500'"
-                @click.stop="toggleFlag(m.id)"
-              />
-            </div>
-            <p class="mt-0.5 pl-6 text-[11px] text-ink-muted truncate">{{ m.snippet }}</p>
-            <div v-if="m.tags.length || m.track_status !== 'none' || (mail.threadCounts[m.thread_id] || 0) > 1" class="mt-1 pl-6 flex flex-wrap gap-1">
-              <AppBadge v-if="(mail.threadCounts[m.thread_id] || 0) > 1" tone="blue">
-                {{ mail.threadCounts[m.thread_id] }} 封会话
-              </AppBadge>
-              <AppBadge v-if="m.track_status !== 'none'" tone="green">
-                {{ trackStatusLabel(m.track_status) }}
-              </AppBadge>
-              <span
-                v-for="t in m.tags"
-                :key="t.id"
-                class="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] text-white"
-                :style="{ backgroundColor: t.color }"
+            <!-- On-demand Swipe Quick Actions (mounted only while swiping/open/closing) -->
+            <div
+              v-if="swipedRowId === m.id || draggingRowId === m.id || closingRowId === m.id"
+              class="absolute inset-y-0 right-0 flex items-stretch z-0"
+              :style="{ width: `${ROW_ACTION_WIDTH}px` }"
+            >
+              <button
+                type="button"
+                class="flex-1 bg-blue-600 text-white text-[11px] font-medium flex flex-col items-center justify-center gap-0.5 active:opacity-85"
+                @click.stop="toggleReadFromRow(m.id, m.is_read)"
               >
-                {{ t.name }}
-              </span>
+                <MailOpen v-if="!m.is_read" :size="15" />
+                <MailIcon v-else :size="15" />
+                <span>{{ m.is_read ? '未读' : '已读' }}</span>
+              </button>
+              <button
+                type="button"
+                class="flex-1 bg-amber-500 text-white text-[11px] font-medium flex flex-col items-center justify-center gap-0.5 active:opacity-85"
+                @click.stop="toggleFlagFromRow(m.id)"
+              >
+                <Flag :size="15" :class="m.is_flagged ? 'fill-white' : ''" />
+                <span>{{ m.is_flagged ? '取消' : '旗标' }}</span>
+              </button>
+              <button
+                type="button"
+                class="flex-1 bg-red-600 text-white text-[11px] font-medium flex flex-col items-center justify-center gap-0.5 active:opacity-85"
+                @click.stop="trashMessage(m.id)"
+              >
+                <Trash2 :size="15" />
+                <span>删除</span>
+              </button>
+            </div>
+
+            <div
+              class="relative z-10 px-3 py-2.5 cursor-pointer select-none bg-surface-1 hover:bg-surface-2 active:bg-surface-3"
+              :class="[
+                draggingRowId === m.id ? '' : 'pane-slide transition-[background-color,transform] duration-150',
+                mail.selectedMessageId === m.id ? 'bg-accent-soft/70' : '',
+              ]"
+              :style="rowSlideStyle(m.id)"
+              @click="onRowClick(m.id)"
+            >
+              <div class="flex items-center gap-2">
+                <input
+                  type="checkbox"
+                  :checked="mail.selectedIds.has(m.id)"
+                  class="rounded shrink-0"
+                  @click.stop="toggleRow(m.id)"
+                />
+                <span
+                  class="w-1.5 h-1.5 rounded-full shrink-0 transition-[opacity,transform,background-color] duration-200"
+                  :class="m.is_read ? 'bg-transparent opacity-0 scale-0' : 'bg-accent opacity-100 scale-100'"
+                />
+                <span class="text-xs truncate flex-1" :class="m.is_read ? 'text-ink-secondary' : 'font-semibold text-ink-primary'">
+                  {{ m.from_name || m.from_addr }}
+                </span>
+                <span class="text-[11px] text-ink-muted tabular-nums shrink-0">
+                  {{ formatTimeShort(m.sent_at) }}
+                </span>
+              </div>
+              <div class="mt-1 pl-6 flex items-center gap-1.5">
+                <span class="text-xs truncate flex-1" :class="m.is_read ? 'text-ink-primary' : 'font-semibold text-ink-primary'">
+                  {{ m.subject || '(无主题)' }}
+                </span>
+                <Paperclip v-if="m.has_attachments" :size="12" class="text-ink-muted shrink-0" />
+                <Flag
+                  :size="12"
+                  class="shrink-0 transition-transform duration-150 active:scale-125"
+                  :class="m.is_flagged ? 'text-amber-500 fill-amber-500' : 'text-ink-muted/40 hover:text-amber-500'"
+                  @click.stop="toggleFlag(m.id)"
+                />
+              </div>
+              <p class="mt-0.5 pl-6 text-[11px] text-ink-muted truncate">{{ m.snippet }}</p>
+              <div v-if="m.tags.length || m.track_status !== 'none' || (mail.threadCounts[m.thread_id] || 0) > 1" class="mt-1 pl-6 flex flex-wrap gap-1">
+                <AppBadge v-if="(mail.threadCounts[m.thread_id] || 0) > 1" tone="blue">
+                  {{ mail.threadCounts[m.thread_id] }} 封会话
+                </AppBadge>
+                <AppBadge v-if="m.track_status !== 'none'" tone="green">
+                  {{ trackStatusLabel(m.track_status) }}
+                </AppBadge>
+                <span
+                  v-for="t in m.tags"
+                  :key="t.id"
+                  class="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] text-white"
+                  :style="{ backgroundColor: t.color }"
+                >
+                  {{ t.name }}
+                </span>
+              </div>
             </div>
           </div>
         </div>
@@ -740,9 +1062,25 @@ onUnmounted(() => {
 
     <!-- Pane 3: Reader -->
     <section
-      class="pane-slide absolute inset-0 z-20 md:static md:z-auto flex-1 min-w-0 h-full flex flex-col bg-surface-1 overflow-hidden will-change-transform md:transition-none md:transform-none"
-      :class="mobilePane === 'reader' ? 'translate-x-0 opacity-100 shadow-2xl md:shadow-none pointer-events-auto' : 'translate-x-full opacity-95 pointer-events-none md:translate-x-0 md:opacity-100 md:pointer-events-auto'"
+      class="absolute inset-0 z-20 md:static md:z-auto flex-1 min-w-0 h-full flex flex-col bg-surface-1 overflow-hidden will-change-transform md:transition-none md:transform-none"
+      :class="[
+        activePaneDrag === 'close-reader' ? '' : 'pane-slide',
+        mobilePane === 'reader'
+          ? 'translate-x-0 opacity-100 shadow-2xl md:shadow-none pointer-events-auto'
+          : 'translate-x-full opacity-95 pointer-events-none md:translate-x-0 md:opacity-100 md:pointer-events-auto',
+      ]"
+      :style="pane3Style"
+      @touchstart.passive="readerSwipe.onTouchStart"
+      @touchmove="readerSwipe.onTouchMove"
+      @touchend.passive="readerSwipe.onTouchEnd"
+      @touchcancel.passive="readerSwipe.onTouchCancel"
     >
+      <!-- Left-edge swipe zone so right-swipe back works even over the sandboxed email iframe -->
+      <div
+        v-if="mobilePane === 'reader'"
+        class="md:hidden absolute left-0 top-0 bottom-0 w-6 z-30"
+        aria-hidden="true"
+      />
       <div v-if="!headerSummary" class="flex-1 flex items-center justify-center">
         <AppEmptyState
           title="欢迎使用 RustMail"
@@ -814,9 +1152,24 @@ onUnmounted(() => {
           <Transition name="fade-up">
             <div
               v-if="aiSummary"
-              class="p-3 rounded-inner bg-accent-soft text-xs text-ink-primary whitespace-pre-wrap leading-relaxed"
+              class="rounded-inner bg-accent-soft/80 hairline overflow-hidden"
             >
-              {{ aiSummary }}
+              <div class="px-3 py-1.5 flex items-center justify-between gap-2 text-[11px] hairline-b">
+                <span class="inline-flex items-center gap-1 font-medium text-accent min-w-0">
+                  <Sparkles :size="12" class="shrink-0" />
+                  <span>AI 摘要</span>
+                  <span class="text-ink-muted font-normal truncate">· {{ aiSummary.modelLabel }}</span>
+                </span>
+                <button
+                  type="button"
+                  class="p-0.5 rounded text-ink-muted hover:text-ink-primary hover:bg-surface-3/60 shrink-0"
+                  aria-label="收起 AI 摘要"
+                  @click="aiSummary = null"
+                >
+                  <X :size="13" />
+                </button>
+              </div>
+              <div class="px-3 py-2.5 md-body max-h-60 overflow-y-auto" v-html="renderMarkdown(aiSummary.content)" />
             </div>
           </Transition>
         </div>

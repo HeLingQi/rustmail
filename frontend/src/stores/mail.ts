@@ -260,6 +260,45 @@ export const useMailStore = defineStore('mail', () => {
     await Promise.all([loadAccounts(), loadSavedSearches()])
   }
 
+  async function setReadState(id: string, isRead: boolean) {
+    const row = messages.value.find((m) => m.id === id)
+    const targetSummary =
+      row || (detail.value?.detail.summary.id === id ? detail.value.detail.summary : null)
+    const prevRead = targetSummary ? targetSummary.is_read : !isRead
+    const changed = prevRead !== isRead
+
+    if (row) row.is_read = isRead
+    if (detail.value?.detail.summary.id === id) {
+      detail.value.detail.summary.is_read = isRead
+    }
+    if (changed && targetSummary) {
+      adjustUnreadCount(
+        targetSummary.account_id,
+        targetSummary.folder_id,
+        isRead ? -1 : 1,
+        targetSummary.sent_at,
+      )
+    }
+
+    try {
+      await api.patch(`/api/messages/${encodeURIComponent(id)}/read`, { is_read: isRead })
+      if (targetSummary) {
+        loadFolders(targetSummary.account_id).catch(() => {})
+      }
+      loadSavedSearches().catch(() => {})
+    } catch (err) {
+      if (row) row.is_read = prevRead
+      if (detail.value?.detail.summary.id === id) {
+        detail.value.detail.summary.is_read = prevRead
+      }
+      if (targetSummary) {
+        loadFolders(targetSummary.account_id).catch(() => {})
+      }
+      loadSavedSearches().catch(() => {})
+      throw err
+    }
+  }
+
   function setScope(scope: ListScope) {
     activeScope.value = scope
     page.value = 1
@@ -309,6 +348,7 @@ export const useMailStore = defineStore('mail', () => {
     loadSavedSearches,
     loadMessages,
     openMessage,
+    setReadState,
     refreshSideCounts,
     setScope,
     allFoldersFlat,
