@@ -1,4 +1,4 @@
-const CACHE_NAME = 'rustmail-shell-v1'
+const CACHE_NAME = 'rustmail-shell-v2'
 const MAX_ASSET_CACHE_ENTRIES = 24
 const PRECACHE_URLS = [
   '/manifest.webmanifest',
@@ -8,7 +8,7 @@ const PRECACHE_URLS = [
   '/icons/apple-touch-icon.png',
 ]
 
-const BYPASS_PREFIXES = ['/api/', '/o/', '/c/', '/mcp', '/privacy', '/terms']
+const BYPASS_PREFIXES = ['/api/', '/o/', '/c/', '/mcp', '/privacy', '/terms', '/version.json']
 
 const OFFLINE_HTML = `<!doctype html>
 <html lang="zh-CN">
@@ -55,6 +55,19 @@ self.addEventListener('activate', (event) => {
       )
       .then(() => self.clients.claim()),
   )
+})
+
+self.addEventListener('message', (event) => {
+  if (event.data && event.data.type === 'CLEAR_CACHE_AND_SKIP_WAITING') {
+    event.waitUntil(
+      caches
+        .keys()
+        .then((keys) =>
+          Promise.all(keys.filter((k) => k.startsWith('rustmail-shell-')).map((k) => caches.delete(k))),
+        )
+        .then(() => self.skipWaiting()),
+    )
+  }
 })
 
 self.addEventListener('fetch', (event) => {
@@ -122,10 +135,10 @@ self.addEventListener('fetch', (event) => {
     return
   }
 
-  // Navigation requests: network-first, falling back to cached shell or offline page.
+  // Navigation requests: network-first bypassing HTTP cache, falling back to cached shell or offline page.
   if (req.mode === 'navigate') {
     event.respondWith(
-      fetch(req)
+      fetch(req, { cache: 'no-store' })
         .then((resp) => {
           if (resp && resp.status === 200) {
             const copy = resp.clone()

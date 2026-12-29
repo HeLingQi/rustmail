@@ -1,11 +1,31 @@
 #![forbid(unsafe_code)]
 
+use std::sync::OnceLock;
+
 use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE};
 use axum::http::{HeaderValue, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use include_dir::{Dir, include_dir};
 
 static FRONTEND_DIR: Dir<'_> = include_dir!("$OUT_DIR/frontend_dist");
+static FRONTEND_BUILD_ID: OnceLock<String> = OnceLock::new();
+
+pub fn frontend_build_id() -> &'static str {
+    FRONTEND_BUILD_ID
+        .get_or_init(|| {
+            FRONTEND_DIR
+                .get_file("version.json")
+                .and_then(|f| serde_json::from_slice::<serde_json::Value>(f.contents()).ok())
+                .and_then(|v| {
+                    v.get("build_id")
+                        .and_then(|b| b.as_str())
+                        .map(str::to_owned)
+                })
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "dev".to_owned())
+        })
+        .as_str()
+}
 
 const PRIVACY_HTML: &str = r#"<!doctype html>
 <html lang="zh-CN">
@@ -128,8 +148,11 @@ pub async fn serve_spa(uri: Uri) -> Response {
         let mime = content_type_for_path(raw_path);
         let cache = if raw_path.starts_with("assets/") {
             "public, max-age=31536000, immutable"
-        } else if matches!(raw_path, "index.html" | "sw.js" | "manifest.webmanifest") {
-            "no-cache"
+        } else if matches!(
+            raw_path,
+            "index.html" | "sw.js" | "manifest.webmanifest" | "version.json"
+        ) {
+            "no-store, no-cache, must-revalidate"
         } else {
             "public, max-age=3600"
         };
@@ -154,7 +177,10 @@ pub async fn serve_spa(uri: Uri) -> Response {
                 CONTENT_TYPE,
                 HeaderValue::from_static("text/html; charset=utf-8"),
             ),
-            (CACHE_CONTROL, HeaderValue::from_static("no-cache")),
+            (
+                CACHE_CONTROL,
+                HeaderValue::from_static("no-store, no-cache, must-revalidate"),
+            ),
         ],
         index.contents(),
     )

@@ -7,6 +7,7 @@ import {
   ChevronRight,
   Copy,
   Database,
+  Download,
   FileText,
   KeyRound,
   LayoutGrid,
@@ -27,6 +28,17 @@ import { useMailStore } from '@/stores/mail'
 import { MAX_NAV_TABS, MIN_NAV_TABS, type NavTabKey, useNavStore } from '@/stores/nav'
 import { useThemeStore } from '@/stores/theme'
 import { useToastStore } from '@/stores/toast'
+import {
+  APP_BUILD_ID,
+  APP_VERSION,
+  checkForAppUpdate,
+  checkingUpdate,
+  forceUpdateApp,
+  hasUpdate,
+  latestBuildId,
+  latestVersion,
+  updatingApp,
+} from '@/utils/appUpdate'
 import AppButton from '@/components/atoms/AppButton.vue'
 import AppInput from '@/components/atoms/AppInput.vue'
 import AppBadge from '@/components/atoms/AppBadge.vue'
@@ -38,6 +50,7 @@ type SectionKey =
   | 'accounts'
   | 'appearance'
   | 'nav'
+  | 'update'
   | 'tags'
   | 'signatures'
   | 'templates'
@@ -108,6 +121,15 @@ const menuGroups = computed<{ title: string; items: MenuItem[] }[]>(() => {
           icon: LayoutGrid,
           summary: `${nav.visibleNavItems.length} 项`,
           iconTone: 'bg-sky-500/12 text-sky-600 dark:text-sky-400',
+        },
+        {
+          key: 'update',
+          label: '应用更新',
+          icon: Download,
+          summary: hasUpdate.value ? '发现新版本' : `v${APP_VERSION}`,
+          iconTone: hasUpdate.value
+            ? 'bg-accent text-white'
+            : 'bg-teal-500/12 text-teal-600 dark:text-teal-400',
         },
       ],
     },
@@ -225,6 +247,19 @@ async function handleLogout() {
   if (!window.confirm('确定退出当前登录账号吗？')) return
   await auth.logout()
   router.push('/login')
+}
+
+async function handleCheckUpdate() {
+  try {
+    const res = await checkForAppUpdate()
+    if (res.hasUpdate) {
+      toast.info(`发现新版本 v${res.serverVersion}（${res.serverBuildId}），可点击强制更新`)
+    } else {
+      toast.success('当前已是最新版本')
+    }
+  } catch (e) {
+    toast.error((e as Error).message || '检查更新失败')
+  }
 }
 
 async function runNavAction(fn: () => Promise<void>) {
@@ -593,7 +628,14 @@ onMounted(load)
               <component :is="item.icon" :size="15" />
             </span>
             <span class="text-sm font-medium flex-1 truncate">{{ item.label }}</span>
-            <span class="text-xs text-ink-muted tabular-nums shrink-0 max-w-[110px] truncate">
+            <span
+              v-if="item.key === 'update' && hasUpdate"
+              class="w-2 h-2 rounded-full bg-accent shrink-0"
+            />
+            <span
+              class="text-xs tabular-nums shrink-0 max-w-[110px] truncate"
+              :class="item.key === 'update' && hasUpdate ? 'text-accent font-medium' : 'text-ink-muted'"
+            >
               {{ item.summary }}
             </span>
             <ChevronRight :size="15" class="text-ink-muted/70 shrink-0 md:hidden" />
@@ -806,6 +848,55 @@ onMounted(load)
                       </AppButton>
                     </div>
                   </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- App Update / Force Reload -->
+            <div v-else-if="activeSection === 'update'" key="update" class="space-y-4">
+              <div class="bg-surface-1 rounded-outer hairline divide-y divide-[var(--border-hairline)] text-sm">
+                <div class="px-4 py-3 flex items-center justify-between gap-2">
+                  <span class="text-ink-secondary">当前状态</span>
+                  <AppBadge :tone="hasUpdate ? 'blue' : 'green'">
+                    {{ hasUpdate ? '发现新版本' : '已是最新' }}
+                  </AppBadge>
+                </div>
+                <div class="px-4 py-3 flex items-center justify-between gap-2">
+                  <span class="text-ink-secondary">当前版本</span>
+                  <span class="font-mono text-xs text-ink-primary tabular-nums">
+                    v{{ APP_VERSION }} · {{ APP_BUILD_ID }}
+                  </span>
+                </div>
+                <div class="px-4 py-3 flex items-center justify-between gap-2">
+                  <span class="text-ink-secondary">服务端版本</span>
+                  <span class="font-mono text-xs text-ink-primary tabular-nums">
+                    v{{ latestVersion }} · {{ latestBuildId }}
+                  </span>
+                </div>
+              </div>
+
+              <div class="bg-surface-1 rounded-outer hairline p-4 space-y-3">
+                <p class="text-xs text-ink-muted leading-relaxed">
+                  移动端添加到主屏幕（PWA）后不会自动刷新页面。「强制更新」会注销旧的 Service Worker、清空本地离线资源缓存并立即重载最新版，<strong>不会退出当前登录账号</strong>。
+                </p>
+                <div class="flex flex-col sm:flex-row gap-2">
+                  <AppButton
+                    variant="secondary"
+                    :loading="checkingUpdate"
+                    class="w-full sm:w-auto"
+                    @click="handleCheckUpdate"
+                  >
+                    检查更新
+                  </AppButton>
+                  <AppButton
+                    variant="primary"
+                    :loading="updatingApp"
+                    class="w-full sm:w-auto"
+                    @click="forceUpdateApp"
+                  >
+                    <RefreshCw :size="14" />
+                    强制更新（清除缓存并重载）
+                  </AppButton>
                 </div>
               </div>
             </div>

@@ -20,10 +20,19 @@ setUnauthorizedHandler(() => {
   }
 })
 
+const currentUrl = new URL(window.location.href)
+if (currentUrl.searchParams.has('_v')) {
+  currentUrl.searchParams.delete('_v')
+  window.history.replaceState(null, '', currentUrl.pathname + currentUrl.search + currentUrl.hash)
+}
+
 app.mount('#app')
 
 if (import.meta.env.PROD && 'serviceWorker' in navigator) {
   window.addEventListener('load', () => {
-    navigator.serviceWorker.register('/sw.js').catch(() => {})
+    navigator.serviceWorker
+      .register('/sw.js', { updateViaCache: 'none' })
+      .then((reg) => reg.update().catch(() => {}))
+      .catch(() => {})
   })
 }

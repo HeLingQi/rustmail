@@ -72,6 +72,7 @@ pub async fn healthz() -> impl IntoResponse {
         Json(json!({
             "status": "ok",
             "version": env!("CARGO_PKG_VERSION"),
+            "build_id": crate::assets::frontend_build_id(),
         })),
     )
 }

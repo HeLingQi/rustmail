@@ -3,6 +3,7 @@ import { useAuthStore } from '@/stores/auth'
 import { useMailStore } from '@/stores/mail'
 import { useNavStore } from '@/stores/nav'
 import { useToastStore } from '@/stores/toast'
+import { checkForAppUpdate, forceUpdateApp, hasUpdate, updatingApp } from '@/utils/appUpdate'
 import { computed, onMounted, onUnmounted, watch } from 'vue'
 import NavRail from '@/components/molecules/NavRail.vue'
 
@@ -94,6 +95,7 @@ function resumeSync(forceReconnect = false) {
     if (mail.selectedIds.size === 0) {
       mail.loadMessages().catch(() => {})
     }
+    checkForAppUpdate().catch(() => {})
   }
 }
 
@@ -115,6 +117,7 @@ onMounted(async () => {
     nav.hydrateFromServer().catch(() => {}),
   ])
   lastResumeRefresh = Date.now()
+  checkForAppUpdate().catch(() => {})
   connectSse()
   document.addEventListener('visibilitychange', onVisibilityChange)
   window.addEventListener('online', onOnline)
@@ -131,12 +134,30 @@ onUnmounted(() => {
 <template>
   <div v-if="auth.authenticated" class="h-full flex bg-surface-0 text-ink-primary overflow-hidden">
     <NavRail />
-    <main class="flex-1 min-w-0 h-full pt-[env(safe-area-inset-top)] pb-[calc(3.5rem+env(safe-area-inset-bottom))] md:pt-0 md:pb-0 overflow-hidden">
-      <RouterView v-slot="{ Component }">
-        <Transition name="route-fade" mode="out-in">
-          <component :is="Component" />
-        </Transition>
-      </RouterView>
+    <main class="flex-1 min-w-0 h-full flex flex-col pt-[env(safe-area-inset-top)] pb-[calc(3.5rem+env(safe-area-inset-bottom))] md:pt-0 md:pb-0 overflow-hidden">
+      <Transition name="fade-up">
+        <div
+          v-if="hasUpdate"
+          class="shrink-0 px-3 py-2 bg-accent text-white text-xs flex items-center justify-between gap-2"
+        >
+          <span class="truncate">发现 RustMail 新版本，点击立即刷新以加载最新功能。</span>
+          <button
+            type="button"
+            :disabled="updatingApp"
+            class="px-2.5 py-1 rounded-inner bg-white text-accent font-semibold shrink-0 active:scale-95 transition-transform disabled:opacity-60"
+            @click="forceUpdateApp"
+          >
+            {{ updatingApp ? '更新中…' : '立即更新' }}
+          </button>
+        </div>
+      </Transition>
+      <div class="flex-1 min-h-0 overflow-hidden">
+        <RouterView v-slot="{ Component }">
+          <Transition name="route-fade" mode="out-in">
+            <component :is="Component" />
+          </Transition>
+        </RouterView>
+      </div>
     </main>
   </div>
 </template>

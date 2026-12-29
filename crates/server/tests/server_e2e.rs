@@ -560,6 +560,7 @@ async fn connect_oauth_security_legacy_404_and_logout_revoke() {
         .await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(health["status"], "ok");
+    assert!(health["build_id"].as_str().is_some_and(|s| !s.is_empty()));
     assert_eq!(hdrs.get(header::CACHE_CONTROL).unwrap(), "no-store");
 
     // Legacy password auth routes removed (404); POST /api/users disabled (405).
@@ -1586,7 +1587,7 @@ async fn end_to_end_mail_crm_campaign_tracking_ai_and_backup() {
     assert_eq!(
         hdrs.get(header::CACHE_CONTROL)
             .and_then(|v| v.to_str().ok()),
-        Some("no-cache")
+        Some("no-store, no-cache, must-revalidate")
     );
     let manifest: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(manifest["display"], "standalone");
@@ -1610,12 +1611,12 @@ async fn end_to_end_mail_crm_campaign_tracking_ai_and_backup() {
     assert_eq!(
         hdrs.get(header::CACHE_CONTROL)
             .and_then(|v| v.to_str().ok()),
-        Some("no-cache")
+        Some("no-store, no-cache, must-revalidate")
     );
     assert!(
         String::from_utf8(body)
             .unwrap()
-            .contains("rustmail-shell-v1")
+            .contains("rustmail-shell-v2")
     );
 
     for icon_path in [
