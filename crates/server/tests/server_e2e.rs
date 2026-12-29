@@ -1425,6 +1425,24 @@ async fn end_to_end_mail_crm_campaign_tracking_ai_and_backup() {
     let html_dark = detail_dark["sanitized_html"].as_str().unwrap();
     assert!(html_dark.contains("color-scheme:dark"));
     assert!(!html_dark.contains("<script"));
+    assert!(html_dark.contains("img-src http://localhost:8080 data: cid:;"));
+    assert!(html_dark.contains("http://localhost:8080/api/image-proxy?t="));
+    assert!(!html_dark.contains("cdn.example.com/spring-banner.png"));
+
+    let (st, _, detail_blocked) = h
+        .json_req(
+            Method::GET,
+            "/api/messages/msg-1?allow_remote_images=false",
+            Some(&cookie),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(detail_blocked["blocked_remote_images"], 1);
+    let html_blocked = detail_blocked["sanitized_html"].as_str().unwrap();
+    assert!(html_blocked.contains("img-src data: cid:;"));
+    assert!(!html_blocked.contains("/api/image-proxy"));
 
     // Remote image proxy: invalid token rejected, allowed images rewritten with tightened CSP,
     // and loopback target blocked even when allow_private_hosts is enabled for mail tests.

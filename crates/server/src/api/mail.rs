@@ -440,7 +440,7 @@ async fn get_message(
     Path(id): Path<String>,
     Query(q): Query<MessageDetailQuery>,
 ) -> Response {
-    let allow_remote = q.allow_remote_images.unwrap_or(false);
+    let allow_remote = q.allow_remote_images.unwrap_or(true);
     let dark = q.dark.unwrap_or(false);
     let uid = auth.user.id;
     let res = tokio::task::spawn_blocking(move || {

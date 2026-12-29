@@ -179,7 +179,7 @@ export const useMailStore = defineStore('mail', () => {
     }
   }
 
-  async function openMessage(id: string, allowRemoteImages = false, dark = false) {
+  async function openMessage(id: string, allowRemoteImages = true, dark = false) {
     selectedMessageId.value = id
     loadingDetail.value = true
     try {

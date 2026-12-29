@@ -35,7 +35,7 @@ const { onCompositionEnd, isSafeEnter } = useImeEnter()
 const wizardOpen = ref(false)
 const composeOpen = ref(false)
 const composeInit = ref({ to: '', subject: '', body: '', inReplyTo: null as string | null })
-const allowRemoteImages = ref(false)
+const allowRemoteImages = ref(true)
 const readerTab = ref<'body' | 'plain' | 'corr' | 'track'>('body')
 const aiSummary = ref('')
 const aiLoading = ref(false)
@@ -55,10 +55,10 @@ watch(
 )
 
 function openMsg(id: string) {
-  allowRemoteImages.value = false
+  allowRemoteImages.value = true
   aiSummary.value = ''
   readerTab.value = 'body'
-  mail.openMessage(id, false, theme.isDark)
+  mail.openMessage(id, true, theme.isDark)
   mobilePane.value = 'reader'
 }
 
