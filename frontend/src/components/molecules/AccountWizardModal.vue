@@ -69,7 +69,12 @@ function stopOAuthPolling() {
 }
 
 function applyOAuthResult(
-  ev: { ok: boolean; result_id: string | null; message: string },
+  ev: {
+    ok: boolean
+    result_id: string | null
+    message: string
+    authorized_email?: string | null
+  },
   notify: boolean,
 ) {
   if (ev.ok && ev.result_id && oauthResultId.value === ev.result_id) {
@@ -79,8 +84,15 @@ function applyOAuthResult(
   stopOAuthPolling()
   if (ev.ok && ev.result_id) {
     oauthResultId.value = ev.result_id
-    testMsg.value = { ok: true, text: ev.message }
-    if (notify) toast.success(ev.message)
+    let displayMsg = ev.message
+    const authEmail = ev.authorized_email?.trim()
+    const currentUser = (config.value.username || email.value).trim()
+    if (authEmail && currentUser && authEmail.toLowerCase() !== currentUser.toLowerCase()) {
+      config.value.username = authEmail
+      displayMsg = `OAuth2 授权成功（微软实际授权账号：${authEmail}，与 ${currentUser} 不同，已自动将其设为 IMAP/SMTP 登录用户名），请点击「测试连接并保存」`
+    }
+    testMsg.value = { ok: true, text: displayMsg }
+    if (notify) toast.success(displayMsg)
   } else {
     testMsg.value = { ok: false, text: ev.message || 'OAuth2 授权失败' }
     if (notify) toast.error(ev.message || 'OAuth2 授权失败')
@@ -103,6 +115,7 @@ function startOAuthPolling(flowId: string) {
         ok?: boolean
         result_id?: string | null
         message?: string
+        authorized_email?: string | null
       }>(`/api/oauth/status/${encodeURIComponent(flowId)}`)
       if (st.status === 'succeeded' || st.status === 'failed') {
         applyOAuthResult(
@@ -110,6 +123,7 @@ function startOAuthPolling(flowId: string) {
             ok: Boolean(st.ok),
             result_id: st.result_id ?? null,
             message: st.message || '',
+            authorized_email: st.authorized_email ?? null,
           },
           true,
         )
@@ -362,6 +376,9 @@ function buildFailureHint(errText: string): string {
   if (lower.includes('basic authentication is disabled')) {
     return '提示：微软已彻底停用个人邮箱（Live / Outlook / Hotmail）的密码与应用密码登录，请切换为「OAuth2 安全授权」。'
   }
+  if (lower.includes('authenticated but not connected')) {
+    return '提示：微软已认可 OAuth2 令牌但拒绝绑定 IMAP 会话。请确认授权账号与微软「主要别名」一致（可在第 3 步核对登录用户名）、网页端已保存开启 IMAP，并在 account.live.com/activity 检查是否拦截了服务器 IP。'
+  }
   if (lower.includes('auth') || lower.includes('login') || lower.includes('535') || lower.includes('认证') || lower.includes('密码')) {
     if (currentPreset.value && currentPreset.value.auth_mode === 'password') {
       return `提示：${currentPreset.value.label} 通常需要填写「授权码 / 客户端专用密码」，而非网页登录密码。`
@@ -491,6 +508,7 @@ async function startSharedOAuth() {
     mail.lastOAuthResult = null
     const res = await api.post<{ authorize_url: string; flow_id?: string }>('/api/oauth/start', {
       provider,
+      login_hint: email.value.trim() || undefined,
     })
     window.open(res.authorize_url, '_blank', 'noopener,noreferrer,width=560,height=680')
     if (res.flow_id) startOAuthPolling(res.flow_id)
@@ -508,6 +526,7 @@ async function startOAuth() {
     mail.lastOAuthResult = null
     const res = await api.post<{ authorize_url: string; flow_id?: string }>('/api/oauth/start', {
       provider: selectedPresetId.value,
+      login_hint: email.value.trim() || undefined,
       client_id: oauthClientId.value.trim(),
       client_secret: oauthClientSecret.value.trim() || undefined,
     })

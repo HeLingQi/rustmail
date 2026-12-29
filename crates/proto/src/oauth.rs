@@ -30,6 +30,8 @@ pub const OUTLOOK_OAUTH: OAuthEndpoint = OAuthEndpoint {
     auth_url: "https://login.microsoftonline.com/common/oauth2/v2.0/authorize",
     token_url: "https://login.microsoftonline.com/common/oauth2/v2.0/token",
     scopes: &[
+        "openid",
+        "email",
         "offline_access",
         "https://outlook.office.com/IMAP.AccessAsUser.All",
         "https://outlook.office.com/SMTP.Send",
@@ -57,6 +59,31 @@ pub struct OAuthTokenResponse {
     pub refresh_token: Option<String>,
     pub expires_in: Option<i64>,
     pub token_type: Option<String>,
+    #[serde(default)]
+    pub scope: Option<String>,
+    #[serde(default)]
+    pub id_token: Option<String>,
+}
+
+/// Best-effort extraction of account email claim from an OIDC JWT `id_token` returned by the token endpoint over TLS.
+pub fn extract_id_token_email(id_token: &str) -> Option<String> {
+    let payload_b64 = id_token.split('.').nth(1)?;
+    let bytes = URL_SAFE_NO_PAD
+        .decode(payload_b64)
+        .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(payload_b64))
+        .ok()?;
+    let val: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    for key in ["preferred_username", "email", "upn"] {
+        if let Some(s) = val
+            .get(key)
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| s.contains('@') && !s.is_empty())
+        {
+            return Some(s.chars().take(254).collect());
+        }
+    }
+    None
 }
 
 pub fn generate_pkce_pair() -> PkcePair {
@@ -77,8 +104,18 @@ pub fn build_authorize_url(
     redirect_uri: &str,
     pkce: &PkcePair,
 ) -> String {
+    build_authorize_url_with_hint(endpoint, client_id, redirect_uri, pkce, None)
+}
+
+pub fn build_authorize_url_with_hint(
+    endpoint: &OAuthEndpoint,
+    client_id: &str,
+    redirect_uri: &str,
+    pkce: &PkcePair,
+    login_hint: Option<&str>,
+) -> String {
     let scope = endpoint.scopes.join(" ");
-    let params = [
+    let mut params = vec![
         ("client_id", client_id),
         ("redirect_uri", redirect_uri),
         ("response_type", "code"),
@@ -86,9 +123,16 @@ pub fn build_authorize_url(
         ("code_challenge", pkce.challenge.as_str()),
         ("code_challenge_method", "S256"),
         ("state", pkce.state.as_str()),
-        ("access_type", "offline"),
-        ("prompt", "consent"),
     ];
+    if endpoint.provider == "outlook" {
+        params.push(("prompt", "select_account"));
+    } else {
+        params.push(("access_type", "offline"));
+        params.push(("prompt", "consent"));
+    }
+    if let Some(hint) = login_hint.map(str::trim).filter(|s| !s.is_empty()) {
+        params.push(("login_hint", hint));
+    }
     let query = params
         .iter()
         .map(|(k, v)| format!("{k}={}", pct_encode(v)))
@@ -202,6 +246,27 @@ pub async fn exchange_code(
     redirect_uri: &str,
     code_verifier: &str,
 ) -> Result<OAuthTokenResponse, ProtoError> {
+    exchange_code_with_scope(
+        token_url,
+        client_id,
+        client_secret,
+        code,
+        redirect_uri,
+        code_verifier,
+        None,
+    )
+    .await
+}
+
+pub async fn exchange_code_with_scope(
+    token_url: &str,
+    client_id: &str,
+    client_secret: Option<&str>,
+    code: &str,
+    redirect_uri: &str,
+    code_verifier: &str,
+    scope: Option<&str>,
+) -> Result<OAuthTokenResponse, ProtoError> {
     let client = reqwest::Client::builder()
         .timeout(IO_TIMEOUT)
         .build()
@@ -213,6 +278,9 @@ pub async fn exchange_code(
         ("redirect_uri", redirect_uri),
         ("code_verifier", code_verifier),
     ];
+    if let Some(sc) = scope.map(str::trim).filter(|s| !s.is_empty()) {
+        form.push(("scope", sc));
+    }
     if let Some(secret) = client_secret.filter(|s| !s.is_empty()) {
         form.push(("client_secret", secret));
     }
@@ -355,5 +423,39 @@ mod tests {
             .unwrap();
         assert_eq!(code, "abc123");
         task.await.unwrap();
+    }
+
+    #[test]
+    fn extract_id_token_email_reads_preferred_username_or_email() {
+        let header = URL_SAFE_NO_PAD.encode(r#"{"alg":"none"}"#);
+        let p1 = URL_SAFE_NO_PAD.encode(r#"{"preferred_username":"main@live.com"}"#);
+        assert_eq!(
+            extract_id_token_email(&format!("{header}.{p1}.sig")).as_deref(),
+            Some("main@live.com")
+        );
+        let p2 = URL_SAFE_NO_PAD.encode(r#"{"email":"alt@outlook.com"}"#);
+        assert_eq!(
+            extract_id_token_email(&format!("{header}.{p2}.sig")).as_deref(),
+            Some("alt@outlook.com")
+        );
+        assert_eq!(extract_id_token_email("not-a-jwt"), None);
+    }
+
+    #[test]
+    fn outlook_authorize_url_uses_select_account_login_hint_and_oidc_scopes() {
+        let pkce = generate_pkce_pair();
+        let url = build_authorize_url_with_hint(
+            &OUTLOOK_OAUTH,
+            "cid-ms",
+            "https://mail.example.com/api/oauth/callback",
+            &pkce,
+            Some("vicsh@live.com"),
+        );
+        assert!(url.contains("prompt=select_account"));
+        assert!(!url.contains("access_type=offline"));
+        assert!(url.contains("login_hint=vicsh%40live.com"));
+        assert!(url.contains("openid"));
+        assert!(url.contains("email"));
+        assert!(url.contains("IMAP.AccessAsUser.All"));
     }
 }

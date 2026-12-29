@@ -65,6 +65,8 @@ pub enum ServerEvent {
         result_id: Option<String>,
         provider: String,
         message: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        authorized_email: Option<String>,
     },
 }
 
@@ -112,6 +114,7 @@ pub struct OAuthFlowStatus {
     pub result_id: Option<String>,
     pub provider: String,
     pub message: String,
+    pub authorized_email: Option<String>,
     pub created_at: Instant,
 }
 
@@ -189,6 +192,7 @@ mod tests {
             result_id: Some("oa-123".into()),
             provider: "outlook".into(),
             message: "ok".into(),
+            authorized_email: None,
         })
         .unwrap();
         assert_eq!(v["type"], "oauth_finished");

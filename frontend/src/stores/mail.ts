@@ -57,6 +57,7 @@ export const useMailStore = defineStore('mail', () => {
     result_id: string | null
     provider: string
     message: string
+    authorized_email?: string | null
   } | null>(null)
 
   async function loadBootstrap() {

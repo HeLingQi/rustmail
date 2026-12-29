@@ -104,15 +104,6 @@ impl ImapClient {
             client.refresh_capabilities().await?;
         }
 
-        // NetEase 163/126 require RFC 2971 ID before SELECT/FETCH.
-        if client.has_cap("ID") {
-            let _ = client
-                .run_command(
-                    "ID (\"name\" \"RustMail\" \"version\" \"0.1\" \"vendor\" \"RustMail\")",
-                )
-                .await;
-        }
-
         match auth {
             ImapAuth::Password(pass) => {
                 let cmd = format!(
@@ -144,6 +135,14 @@ impl ImapClient {
         }
 
         let _ = client.refresh_capabilities().await;
+        // Send RFC 2971 ID after authentication (NetEase 163 requires it before SELECT/FETCH; Exchange prefers post-auth).
+        if client.has_cap("ID") {
+            let _ = client
+                .run_command(
+                    "ID (\"name\" \"RustMail\" \"version\" \"0.1\" \"vendor\" \"RustMail\")",
+                )
+                .await;
+        }
         Ok(client)
     }
 

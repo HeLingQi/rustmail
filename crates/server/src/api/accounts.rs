@@ -12,7 +12,8 @@ use axum::{Json, Router};
 use chrono::Utc;
 use rustmail_core::model::{AccountAuthMode, AccountConfig, AccountSecret, MailboxOAuthSettings};
 use rustmail_proto::oauth::{
-    build_authorize_url, endpoint_for_provider, exchange_code, generate_pkce_pair,
+    build_authorize_url_with_hint, endpoint_for_provider, exchange_code_with_scope,
+    extract_id_token_email, generate_pkce_pair,
 };
 use rustmail_proto::service::{
     decrypt_account_secret_for, encrypt_account_secret_for, refresh_oauth_secret_if_needed,
@@ -1089,6 +1090,8 @@ struct OAuthStartRequest {
     client_id: Option<String>,
     #[serde(default)]
     client_secret: Option<String>,
+    #[serde(default)]
+    login_hint: Option<String>,
 }
 
 async fn oauth_start(
@@ -1138,7 +1141,13 @@ async fn oauth_start(
     };
     let redirect_uri = format!("{}/api/oauth/callback", state.config.server.public_base_url);
     let pkce = generate_pkce_pair();
-    let authorize_url = build_authorize_url(endpoint, &client_id, &redirect_uri, &pkce);
+    let authorize_url = build_authorize_url_with_hint(
+        endpoint,
+        &client_id,
+        &redirect_uri,
+        &pkce,
+        req.login_hint.as_deref(),
+    );
     {
         let Ok(mut status_guard) = state.oauth_statuses.lock() else {
             return json_error(StatusCode::INTERNAL_SERVER_ERROR, "oauth status lock error");
@@ -1158,6 +1167,7 @@ async fn oauth_start(
                 result_id: None,
                 provider: provider.clone(),
                 message: String::new(),
+                authorized_email: None,
                 created_at: Instant::now(),
             },
         );
@@ -1229,6 +1239,7 @@ fn set_oauth_flow_status(
     status: &'static str,
     result_id: Option<String>,
     message: String,
+    authorized_email: Option<String>,
 ) {
     if let Ok(mut guard) = state.oauth_statuses.lock()
         && let Some(entry) = guard.get_mut(flow_id)
@@ -1236,6 +1247,7 @@ fn set_oauth_flow_status(
         entry.status = status;
         entry.result_id = result_id;
         entry.message = message;
+        entry.authorized_email = authorized_email;
         entry.created_at = Instant::now();
     }
 }
@@ -1269,6 +1281,7 @@ async fn oauth_status(
             "result_id": done.result_id,
             "provider": done.provider,
             "message": done.message,
+            "authorized_email": done.authorized_email,
         })),
     )
         .into_response()
@@ -1366,7 +1379,7 @@ async fn oauth_callback(
     }
     if flow.created_at.elapsed().as_secs() > 600 {
         let msg = "OAuth2 授权超时，请重新发起".to_owned();
-        set_oauth_flow_status(&state, &flow.flow_id, "failed", None, msg.clone());
+        set_oauth_flow_status(&state, &flow.flow_id, "failed", None, msg.clone(), None);
         state.emit_to(
             flow.user_id.clone(),
             ServerEvent::OAuthFinished {
@@ -1374,6 +1387,7 @@ async fn oauth_callback(
                 result_id: None,
                 provider: flow.provider,
                 message: msg,
+                authorized_email: None,
             },
         );
         return oauth_html_response(
@@ -1384,7 +1398,7 @@ async fn oauth_callback(
     }
     if let Some(err) = q.error {
         let msg = format!("OAuth2 服务商返回错误：{err}");
-        set_oauth_flow_status(&state, &flow.flow_id, "failed", None, msg.clone());
+        set_oauth_flow_status(&state, &flow.flow_id, "failed", None, msg.clone(), None);
         state.emit_to(
             flow.user_id.clone(),
             ServerEvent::OAuthFinished {
@@ -1392,6 +1406,7 @@ async fn oauth_callback(
                 result_id: None,
                 provider: flow.provider,
                 message: msg.clone(),
+                authorized_email: None,
             },
         );
         return oauth_html_response(StatusCode::BAD_REQUEST, "授权被拒绝", &msg);
@@ -1403,13 +1418,15 @@ async fn oauth_callback(
         return oauth_html_response(StatusCode::BAD_REQUEST, "授权失败", "不支持的提供商。");
     };
 
-    match exchange_code(
+    let requested_scope = endpoint.scopes.join(" ");
+    match exchange_code_with_scope(
         endpoint.token_url,
         &flow.client_id,
         flow.client_secret.as_deref(),
         &code,
         &flow.redirect_uri,
         &flow.verifier,
+        Some(&requested_scope),
     )
     .await
     {
@@ -1441,13 +1458,29 @@ async fn oauth_callback(
                     },
                 );
             }
-            let ok_msg = "OAuth2 授权成功，可测试连接或保存账号".to_owned();
+            let authorized_email = tok.id_token.as_deref().and_then(extract_id_token_email);
+            let granted_scope = tok.scope.as_deref().unwrap_or("");
+            let mut ok_msg = match authorized_email.as_deref() {
+                Some(em) => format!("OAuth2 授权成功（授权账号：{em}）"),
+                None => "OAuth2 授权成功，可测试连接或保存账号".to_owned(),
+            };
+            if flow.provider == "outlook"
+                && !granted_scope.is_empty()
+                && !granted_scope
+                    .to_ascii_lowercase()
+                    .contains("imap.accessasuser.all")
+            {
+                ok_msg.push_str(&format!(
+                    "；警告：令牌未包含 IMAP.AccessAsUser.All（实际 scope：{granted_scope}）"
+                ));
+            }
             set_oauth_flow_status(
                 &state,
                 &flow.flow_id,
                 "succeeded",
                 Some(result_id.clone()),
                 ok_msg.clone(),
+                authorized_email.clone(),
             );
             state.emit_to(
                 owner_uid,
@@ -1456,6 +1489,7 @@ async fn oauth_callback(
                     result_id: Some(result_id),
                     provider: flow.provider,
                     message: ok_msg,
+                    authorized_email,
                 },
             );
             clear(oauth_html_response(
@@ -1466,7 +1500,7 @@ async fn oauth_callback(
         }
         Err(e) => {
             let msg = format!("换取令牌失败：{e}");
-            set_oauth_flow_status(&state, &flow.flow_id, "failed", None, msg.clone());
+            set_oauth_flow_status(&state, &flow.flow_id, "failed", None, msg.clone(), None);
             state.emit_to(
                 flow.user_id,
                 ServerEvent::OAuthFinished {
@@ -1474,6 +1508,7 @@ async fn oauth_callback(
                     result_id: None,
                     provider: flow.provider,
                     message: msg.clone(),
+                    authorized_email: None,
                 },
             );
             clear(oauth_html_response(
