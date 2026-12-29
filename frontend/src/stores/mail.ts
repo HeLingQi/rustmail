@@ -49,6 +49,7 @@ export const useMailStore = defineStore('mail', () => {
   const detail = ref<MessageDetailResponse | null>(null)
   const loadingList = ref(false)
   const loadingDetail = ref(false)
+  let openSeq = 0
   const bootstrapped = ref(false)
   const syncing = ref(false)
   const syncStatus = ref('')
@@ -179,23 +180,79 @@ export const useMailStore = defineStore('mail', () => {
     }
   }
 
+  function adjustUnreadCount(accountId: string, folderId: string, delta: number, sentAt?: number) {
+    const folders = foldersByAccount.value[accountId]
+    if (folders) {
+      const target = folders.find((f) => f.id === folderId)
+      if (target) {
+        target.unread_count = Math.max(0, (target.unread_count || 0) + delta)
+        foldersByAccount.value = { ...foldersByAccount.value, [accountId]: [...folders] }
+      }
+    }
+    if (sentAt !== undefined) {
+      const startOfToday = new Date()
+      startOfToday.setHours(0, 0, 0, 0)
+      if (sentAt * 1000 >= startOfToday.getTime()) {
+        todayUnreadCount.value = Math.max(0, todayUnreadCount.value + delta)
+      }
+    }
+    if (
+      filter.value === 'unread' ||
+      (activeScope.value.type === 'saved' && activeScope.value.id === 'today_unread')
+    ) {
+      total.value = Math.max(0, total.value + delta)
+    }
+  }
+
   async function openMessage(id: string, allowRemoteImages = true, dark = false) {
+    const seq = ++openSeq
     selectedMessageId.value = id
     loadingDetail.value = true
+
+    const row = messages.value.find((m) => m.id === id)
+    let markedOptimistically = false
+    if (row && !row.is_read) {
+      markedOptimistically = true
+      row.is_read = true
+      adjustUnreadCount(row.account_id, row.folder_id, -1, row.sent_at)
+      api
+        .patch(`/api/messages/${encodeURIComponent(id)}/read`, { is_read: true })
+        .then(() => {
+          loadFolders(row.account_id).catch(() => {})
+          loadSavedSearches().catch(() => {})
+        })
+        .catch(() => {
+          row.is_read = false
+          loadFolders(row.account_id).catch(() => {})
+          loadSavedSearches().catch(() => {})
+        })
+    }
+
     try {
       const res = await api.get<MessageDetailResponse>(
         `/api/messages/${encodeURIComponent(id)}?allow_remote_images=${allowRemoteImages}&dark=${dark}`,
       )
-      detail.value = res
+      if (seq !== openSeq) return
       if (!res.detail.summary.is_read) {
-        await api.patch(`/api/messages/${encodeURIComponent(id)}/read`, { is_read: true })
         res.detail.summary.is_read = true
-        const row = messages.value.find((m) => m.id === id)
-        if (row) row.is_read = true
-        loadSavedSearches().catch(() => {})
+        if (!markedOptimistically) {
+          const s = res.detail.summary
+          adjustUnreadCount(s.account_id, s.folder_id, -1, s.sent_at)
+          api
+            .patch(`/api/messages/${encodeURIComponent(id)}/read`, { is_read: true })
+            .then(() => {
+              loadFolders(s.account_id).catch(() => {})
+              loadSavedSearches().catch(() => {})
+            })
+            .catch(() => {
+              loadFolders(s.account_id).catch(() => {})
+              loadSavedSearches().catch(() => {})
+            })
+        }
       }
+      detail.value = res
     } finally {
-      loadingDetail.value = false
+      if (seq === openSeq) loadingDetail.value = false
     }
   }
 

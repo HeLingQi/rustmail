@@ -1,9 +1,11 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import {
+  ChevronLeft,
   Clock,
   Flag,
   FolderPlus,
+  Loader2,
   Mail as MailIcon,
   Paperclip,
   PenSquare,
@@ -42,8 +44,19 @@ const aiLoading = ref(false)
 
 const mobilePane = ref<'folders' | 'list' | 'reader'>('list')
 
-const currentDetail = computed(() => mail.detail?.detail || null)
-const sanitizedHtml = computed(() => mail.detail?.sanitized_html || null)
+const selectedSummary = computed(
+  () => mail.messages.find((m) => m.id === mail.selectedMessageId) || null,
+)
+const detailMatchesSelected = computed(() =>
+  Boolean(mail.detail && mail.detail.detail.summary.id === mail.selectedMessageId),
+)
+const currentDetail = computed(() =>
+  detailMatchesSelected.value ? mail.detail?.detail || null : null,
+)
+const headerSummary = computed(() => currentDetail.value?.summary || selectedSummary.value)
+const sanitizedHtml = computed(() =>
+  detailMatchesSelected.value ? mail.detail?.sanitized_html || null : null,
+)
 
 watch(
   () => theme.isDark,
@@ -193,7 +206,7 @@ onUnmounted(() => window.removeEventListener('keydown', onHotkeys))
 </script>
 
 <template>
-  <div class="h-full flex bg-surface-1 overflow-hidden">
+  <div class="relative h-full flex bg-surface-1 overflow-hidden">
     <!-- Full-viewport onboarding when no accounts are bound (mobile & desktop) -->
     <div
       v-if="mail.bootstrapped && mail.accounts.length === 0"
@@ -219,8 +232,8 @@ onUnmounted(() => window.removeEventListener('keydown', onHotkeys))
     <template v-else>
     <!-- Pane 1: Folder Sidebar -->
     <aside
-      class="w-60 shrink-0 h-full flex flex-col bg-surface-2 hairline-r overflow-hidden"
-      :class="mobilePane === 'folders' ? 'flex w-full md:w-60' : 'hidden md:flex'"
+      class="absolute inset-0 z-20 md:static md:z-auto w-full md:w-60 shrink-0 h-full flex flex-col bg-surface-2 hairline-r overflow-hidden transition-transform duration-200 ease-out will-change-transform motion-reduce:transition-none md:transition-none md:transform-none"
+      :class="mobilePane === 'folders' ? 'translate-x-0 pointer-events-auto' : '-translate-x-full pointer-events-none md:translate-x-0 md:pointer-events-auto'"
     >
       <div class="p-3 hairline-b space-y-2">
         <div class="flex items-center gap-1.5">
@@ -345,13 +358,12 @@ onUnmounted(() => window.removeEventListener('keydown', onHotkeys))
 
     <!-- Pane 2: Message List -->
     <section
-      class="w-80 lg:w-96 shrink-0 h-full flex flex-col bg-surface-1 hairline-r overflow-hidden"
-      :class="mobilePane === 'list' ? 'flex w-full md:w-80 lg:w-96' : 'hidden md:flex'"
+      class="relative z-10 md:static md:z-auto w-full md:w-80 lg:w-96 shrink-0 h-full flex flex-col bg-surface-1 hairline-r overflow-hidden"
     >
       <div class="p-2.5 hairline-b space-y-2">
         <div class="flex items-center gap-1.5">
           <button
-            class="md:hidden px-2 py-1 rounded-inner bg-surface-3 text-xs"
+            class="md:hidden min-h-[32px] px-2.5 py-1 rounded-inner bg-surface-3 active:bg-surface-2 text-xs shrink-0"
             @click="mobilePane = 'folders'"
           >
             文件夹
@@ -425,7 +437,7 @@ onUnmounted(() => window.removeEventListener('keydown', onHotkeys))
         <div
           v-for="m in mail.messages"
           :key="m.id"
-          class="px-3 py-2.5 cursor-pointer transition-colors hover:bg-surface-2"
+          class="px-3 py-2.5 cursor-pointer select-none transition-colors hover:bg-surface-2 active:bg-surface-3"
           :class="mail.selectedMessageId === m.id ? 'bg-accent-soft/70' : ''"
           @click="openMsg(m.id)"
         >
@@ -482,10 +494,10 @@ onUnmounted(() => window.removeEventListener('keydown', onHotkeys))
 
     <!-- Pane 3: Reader -->
     <section
-      class="flex-1 min-w-0 h-full flex flex-col bg-surface-1 overflow-hidden"
-      :class="mobilePane === 'reader' ? 'flex' : 'hidden md:flex'"
+      class="absolute inset-0 z-20 md:static md:z-auto flex-1 min-w-0 h-full flex flex-col bg-surface-1 overflow-hidden transition-transform duration-200 ease-out will-change-transform motion-reduce:transition-none md:transition-none md:transform-none"
+      :class="mobilePane === 'reader' ? 'translate-x-0 pointer-events-auto' : 'translate-x-full pointer-events-none md:translate-x-0 md:pointer-events-auto'"
     >
-      <div v-if="!currentDetail" class="flex-1 flex items-center justify-center">
+      <div v-if="!headerSummary" class="flex-1 flex items-center justify-center">
         <AppEmptyState
           title="欢迎使用 RustMail"
           description="从左侧列表选择一封邮件阅读，支持沙箱高保真 HTML 预览与明暗主题联动。"
@@ -496,45 +508,46 @@ onUnmounted(() => window.removeEventListener('keydown', onHotkeys))
         <div class="px-4 md:px-5 py-3.5 hairline-b space-y-2.5 shrink-0">
           <div class="grid grid-cols-[auto_1fr] md:grid-cols-[1fr_auto] items-center md:items-start gap-x-2 gap-y-2.5">
             <button
-              class="md:hidden inline-flex items-center text-xs font-medium text-accent whitespace-nowrap py-1"
+              class="md:hidden inline-flex items-center gap-0.5 min-h-[36px] px-2 -ml-1 rounded-inner text-xs font-medium text-accent active:bg-surface-3 whitespace-nowrap"
               @click="mobilePane = 'list'"
             >
+              <ChevronLeft :size="16" />
               返回列表
             </button>
 
             <div class="flex items-center justify-end gap-1 sm:gap-1.5 shrink-0 md:col-start-2 md:row-start-1">
-              <AppButton size="sm" variant="primary" @click="openCompose(true)">
+              <AppButton size="sm" variant="primary" :disabled="!currentDetail" @click="openCompose(true)">
                 <Reply :size="14" />回复
               </AppButton>
-              <AppButton size="sm" :loading="aiLoading" @click="runAiSummary">
+              <AppButton size="sm" :loading="aiLoading" :disabled="!currentDetail" @click="runAiSummary">
                 <Sparkles :size="14" />AI 摘要
               </AppButton>
-              <AppButton size="sm" variant="ghost" @click="toggleFlag(currentDetail.summary.id)">
+              <AppButton size="sm" variant="ghost" @click="toggleFlag(headerSummary.id)">
                 <Flag
                   :size="14"
-                  :class="currentDetail.summary.is_flagged ? 'text-amber-500 fill-amber-500' : ''"
+                  :class="headerSummary.is_flagged ? 'text-amber-500 fill-amber-500' : ''"
                 />
               </AppButton>
-              <AppButton size="sm" variant="ghost" @click="trashSelected">
+              <AppButton size="sm" variant="ghost" :disabled="!currentDetail" @click="trashSelected">
                 <Trash2 :size="14" />
               </AppButton>
             </div>
 
             <div class="col-span-2 md:col-span-1 md:col-start-1 md:row-start-1 min-w-0">
               <h2 class="text-base font-semibold text-ink-primary prose-pretty break-words">
-                {{ currentDetail.summary.subject || '(无主题)' }}
+                {{ headerSummary.subject || '(无主题)' }}
               </h2>
               <div class="mt-1.5 text-xs text-ink-secondary flex flex-wrap gap-x-3 gap-y-1 break-all">
-                <span>发件人：{{ currentDetail.summary.from_name }} &lt;{{ currentDetail.summary.from_addr }}&gt;</span>
-                <span>收件人：{{ currentDetail.summary.to_addrs.join(', ') }}</span>
-                <span class="tabular-nums">{{ formatDateTime(currentDetail.summary.sent_at) }}</span>
+                <span>发件人：{{ headerSummary.from_name }} &lt;{{ headerSummary.from_addr }}&gt;</span>
+                <span>收件人：{{ headerSummary.to_addrs.join(', ') }}</span>
+                <span class="tabular-nums">{{ formatDateTime(headerSummary.sent_at) }}</span>
               </div>
             </div>
           </div>
 
           <div class="flex flex-wrap items-center gap-2 text-xs">
             <button
-              v-for="tab in ([['body', '正文'], ['plain', '纯文本'], ['corr', `往来 (${mail.detail?.correspondence.length || 0})`], ['track', `追踪 (${currentDetail.track_events.length})`]] as const)"
+              v-for="tab in ([['body', '正文'], ['plain', '纯文本'], ['corr', `往来 (${detailMatchesSelected ? mail.detail?.correspondence.length || 0 : 0})`], ['track', `追踪 (${currentDetail?.track_events.length || 0})`]] as const)"
               :key="tab[0]"
               class="px-2.5 py-1 rounded-inner transition-colors"
               :class="readerTab === tab[0] ? 'bg-accent-soft text-accent font-medium' : 'text-ink-secondary hover:bg-surface-3'"
@@ -545,7 +558,7 @@ onUnmounted(() => window.removeEventListener('keydown', onHotkeys))
           </div>
 
           <div
-            v-if="(mail.detail?.blocked_remote_images || 0) > 0 && !allowRemoteImages && readerTab === 'body'"
+            v-if="detailMatchesSelected && (mail.detail?.blocked_remote_images || 0) > 0 && !allowRemoteImages && readerTab === 'body'"
             class="px-3 py-2 rounded-inner bg-amber-500/10 text-amber-800 dark:text-amber-300 text-xs flex flex-wrap items-center justify-between gap-2"
           >
             <span>已拦截 {{ mail.detail?.blocked_remote_images }} 张外部图片以保护隐私。</span>
@@ -560,7 +573,12 @@ onUnmounted(() => window.removeEventListener('keydown', onHotkeys))
           </div>
         </div>
 
-        <div class="flex-1 min-h-0 overflow-auto flex flex-col">
+        <div v-if="!detailMatchesSelected || !currentDetail" class="flex-1 min-h-0 flex items-center justify-center gap-2 text-xs text-ink-muted">
+          <Loader2 :size="18" class="animate-spin text-accent" />
+          <span>正在加载邮件正文…</span>
+        </div>
+
+        <div v-else class="flex-1 min-h-0 overflow-auto flex flex-col">
           <!-- Sandboxed HTML Email Reader (no allow-scripts, no allow-same-origin) -->
           <iframe
             v-if="readerTab === 'body' && sanitizedHtml"
@@ -613,7 +631,7 @@ onUnmounted(() => window.removeEventListener('keydown', onHotkeys))
         </div>
 
         <div
-          v-if="currentDetail.attachments.length"
+          v-if="detailMatchesSelected && currentDetail && currentDetail.attachments.length"
           class="px-5 py-2.5 bg-surface-2 hairline-t flex flex-wrap items-center gap-2 shrink-0"
         >
           <Paperclip :size="14" class="text-ink-muted" />

@@ -59,6 +59,7 @@ body,
   height: 100dvh;
   margin: 0;
   overscroll-behavior-y: none;
+  touch-action: manipulation;
   -webkit-tap-highlight-color: transparent;
   background-color: var(--bg-surface-0);
   color: var(--text-primary);
