@@ -402,14 +402,7 @@ onUnmounted(() => window.removeEventListener('keydown', onHotkeys))
           </div>
         </div>
 
-        <div v-if="mail.selectedIds.size > 0" class="flex items-center gap-1.5 pt-1 text-xs">
-          <span class="text-ink-muted">已选 {{ mail.selectedIds.size }}</span>
-          <AppButton size="sm" variant="ghost" @click="batchAction('mark_read')">已读</AppButton>
-          <AppButton size="sm" variant="ghost" @click="batchAction('flag')">旗标</AppButton>
-          <AppButton size="sm" variant="ghost" @click="batchAction('trash')">删除</AppButton>
-        </div>
-
-        <div class="flex items-center justify-between gap-2 text-[11px] text-ink-muted tabular-nums">
+        <div class="flex items-center justify-between gap-2 h-7 text-[11px] text-ink-muted tabular-nums">
           <label class="flex items-center gap-2 pl-0.5 min-w-0 cursor-pointer select-none">
             <input
               type="checkbox"
@@ -420,9 +413,31 @@ onUnmounted(() => window.removeEventListener('keydown', onHotkeys))
               aria-label="全选当前页邮件"
               @change="toggleSelectAll"
             />
-            <span class="truncate">{{ mail.activeScope.title }} · 共 {{ mail.total }} 封</span>
+            <span class="truncate">
+              {{ mail.selectedIds.size > 0 ? `已选 ${mail.selectedIds.size}` : `${mail.activeScope.title} · 共 ${mail.total} 封` }}
+            </span>
           </label>
-          <div class="flex items-center gap-2 shrink-0">
+          <div v-if="mail.selectedIds.size > 0" class="flex items-center gap-1 shrink-0">
+            <button
+              class="px-2 py-0.5 rounded-inner text-xs text-ink-secondary hover:bg-surface-3 active:bg-surface-2 whitespace-nowrap"
+              @click="batchAction('mark_read')"
+            >
+              已读
+            </button>
+            <button
+              class="px-2 py-0.5 rounded-inner text-xs text-ink-secondary hover:bg-surface-3 active:bg-surface-2 whitespace-nowrap"
+              @click="batchAction('flag')"
+            >
+              旗标
+            </button>
+            <button
+              class="px-2 py-0.5 rounded-inner text-xs text-red-600 dark:text-red-400 hover:bg-surface-3 active:bg-surface-2 whitespace-nowrap"
+              @click="batchAction('trash')"
+            >
+              删除
+            </button>
+          </div>
+          <div v-else class="flex items-center gap-2 shrink-0">
             <button :disabled="mail.page <= 1" class="disabled:opacity-40" @click="mail.page--; mail.loadMessages()">上一页</button>
             <span>{{ mail.page }}</span>
             <button
