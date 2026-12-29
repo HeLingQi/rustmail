@@ -258,6 +258,16 @@ pub async fn exchange_code(
     .await
 }
 
+async fn build_oauth_http_client(url: &str) -> Result<reqwest::Client, ProtoError> {
+    let mut builder = reqwest::Client::builder().timeout(IO_TIMEOUT);
+    if let Some((host, addrs)) = crate::tls::resolve_http_addrs_ipv4_first(url).await {
+        builder = builder.resolve_to_addrs(&host, &addrs);
+    }
+    builder
+        .build()
+        .map_err(|e| ProtoError::Connection(format!("oauth http client: {e}")))
+}
+
 pub async fn exchange_code_with_scope(
     token_url: &str,
     client_id: &str,
@@ -267,10 +277,7 @@ pub async fn exchange_code_with_scope(
     code_verifier: &str,
     scope: Option<&str>,
 ) -> Result<OAuthTokenResponse, ProtoError> {
-    let client = reqwest::Client::builder()
-        .timeout(IO_TIMEOUT)
-        .build()
-        .map_err(|e| ProtoError::Connection(format!("oauth http client: {e}")))?;
+    let client = build_oauth_http_client(token_url).await?;
     let mut form = vec![
         ("grant_type", "authorization_code"),
         ("client_id", client_id),
@@ -314,10 +321,7 @@ pub async fn refresh_access_token(
     client_secret: Option<&str>,
     refresh_token: &str,
 ) -> Result<OAuthTokenResponse, ProtoError> {
-    let client = reqwest::Client::builder()
-        .timeout(IO_TIMEOUT)
-        .build()
-        .map_err(|e| ProtoError::Connection(format!("oauth http client: {e}")))?;
+    let client = build_oauth_http_client(token_url).await?;
     let mut form = vec![
         ("grant_type", "refresh_token"),
         ("client_id", client_id),

@@ -171,6 +171,28 @@ pub async fn validate_outbound_http_url(
     Ok((host, Vec::new()))
 }
 
+pub async fn resolve_http_addrs_ipv4_first(url: &str) -> Option<(String, Vec<SocketAddr>)> {
+    let parsed = reqwest::Url::parse(url.trim()).ok()?;
+    let host = parsed.host_str()?.trim_matches(['[', ']']).to_owned();
+    if host.parse::<IpAddr>().is_ok() {
+        return None;
+    }
+    let port = parsed.port_or_known_default()?;
+    let mut addrs: Vec<SocketAddr> = timeout(
+        CONNECT_TIMEOUT,
+        tokio::net::lookup_host((host.as_str(), port)),
+    )
+    .await
+    .ok()?
+    .ok()?
+    .collect();
+    if addrs.is_empty() {
+        return None;
+    }
+    prefer_ipv4(&mut addrs);
+    Some((host, addrs))
+}
+
 pub fn sanitize_banner(raw: &str) -> String {
     raw.chars().filter(|c| !c.is_control()).take(120).collect()
 }
@@ -202,6 +224,13 @@ pub enum MailStream {
 }
 
 impl MailStream {
+    pub fn peer_addr(&self) -> Option<SocketAddr> {
+        match self {
+            Self::Plain(s) => s.peer_addr().ok(),
+            Self::Tls(s) => s.get_ref().0.peer_addr().ok(),
+        }
+    }
+
     pub async fn connect_plain(host: &str, port: u16) -> Result<Self, ProtoError> {
         let addrs = resolve_and_validate_addrs(host, port).await?;
         let mut last_err = None;

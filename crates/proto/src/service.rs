@@ -113,6 +113,14 @@ pub async fn test_account_connection(
                             ProtoError::Auth(m) => m,
                             other => other.to_string(),
                         };
+                        tracing::warn!(
+                            imap_host = %config.imap_host,
+                            smtp_host = %config.smtp_host,
+                            username = %config.username,
+                            imap_err = %base_msg,
+                            smtp_note = %smtp_note,
+                            "IMAP XOAUTH2 rejected while probing SMTP"
+                        );
                         return Err(ProtoError::Auth(format!("{base_msg} {smtp_note}")));
                     }
                     return Err(err);

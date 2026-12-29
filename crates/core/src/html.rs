@@ -132,9 +132,9 @@ where
         "data: cid:".to_owned()
     };
     let theme_css = if dark {
-        ":root{color-scheme:dark;}html,body{font-family:-apple-system,BlinkMacSystemFont,'Noto Sans CJK SC',sans-serif;line-height:1.6;background:#182231;color:#E8EEF5;padding:20px;margin:0;}table{border-collapse:collapse;width:100%;margin:12px 0;}th,td{border:1px solid #2A3648;padding:8px 10px;text-align:left;}th{background:#1E2A3B;color:#E8EEF5;}blockquote{border-left:3px solid #3B82F6;margin:10px 0;padding:4px 12px;color:#CBD5E1;background:#1C2737;}a{color:#60A5FA;}"
+        ":root{color-scheme:dark;}html,body{box-sizing:border-box;font-family:-apple-system,BlinkMacSystemFont,'Noto Sans CJK SC',sans-serif;line-height:1.6;background:#182231;color:#E8EEF5;padding:16px;margin:0;overflow-wrap:anywhere;}*,*::before,*::after{box-sizing:inherit;}img{max-width:100%;height:auto;border:0;}table{border-collapse:collapse;max-width:100%;}td,th{vertical-align:top;}table:has(>thead)>thead>tr>th,table:has(>tbody>tr>th)>tbody>tr>th,table:has(>tr>th)>tr>th{background:#1E2A3B;color:#E8EEF5;border-bottom:1px solid #2A3648;padding:6px 10px;text-align:left;}table:has(>thead)>tbody>tr>td,table:has(>tbody>tr>th)>tbody>tr>td,table:has(>tr>th)>tr>td{border-bottom:1px solid #2A3648;padding:6px 10px;}blockquote{border-left:3px solid #3B82F6;margin:10px 0;padding:4px 12px;color:#CBD5E1;background:#1C2737;}a{color:#60A5FA;}"
     } else {
-        "body{font-family:-apple-system,BlinkMacSystemFont,'Noto Sans CJK SC',sans-serif;line-height:1.6;color:#1f2937;padding:20px;margin:0;}table{border-collapse:collapse;width:100%;margin:12px 0;}th,td{border:1px solid #d1d5db;padding:8px 10px;text-align:left;}th{background:#f3f4f6;}blockquote{border-left:3px solid #2563eb;margin:10px 0;padding:4px 12px;color:#4b5563;background:#f8fafc;}a{color:#1570d8;}"
+        "html,body{box-sizing:border-box;font-family:-apple-system,BlinkMacSystemFont,'Noto Sans CJK SC',sans-serif;line-height:1.6;color:#1f2937;padding:16px;margin:0;overflow-wrap:anywhere;}*,*::before,*::after{box-sizing:inherit;}img{max-width:100%;height:auto;border:0;}table{border-collapse:collapse;max-width:100%;}td,th{vertical-align:top;}table:has(>thead)>thead>tr>th,table:has(>tbody>tr>th)>tbody>tr>th,table:has(>tr>th)>tr>th{background:#f3f4f6;border-bottom:1px solid #d1d5db;padding:6px 10px;text-align:left;}table:has(>thead)>tbody>tr>td,table:has(>tbody>tr>th)>tbody>tr>td,table:has(>tr>th)>tr>td{border-bottom:1px solid #e5e7eb;padding:6px 10px;}blockquote{border-left:3px solid #2563eb;margin:10px 0;padding:4px 12px;color:#4b5563;background:#f8fafc;}a{color:#1570d8;}"
     };
     let sandbox_document = format!(
         "<!doctype html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\">\
@@ -438,6 +438,7 @@ fn sanitize_node_into<F>(
                     "div"
                         | "p"
                         | "span"
+                        | "center"
                         | "br"
                         | "hr"
                         | "h1"
@@ -474,6 +475,7 @@ fn sanitize_node_into<F>(
                 }
                 out.push('<');
                 out.push_str(&tag);
+                push_safe_layout_attrs(el, &tag, out);
                 if let Some(style) = el.attr("style")
                     && is_safe_inline_style(style)
                 {
@@ -515,6 +517,115 @@ fn sanitize_node_into<F>(
                 }
             }
             _ => {}
+        }
+    }
+}
+
+fn safe_color_attr(val: &str) -> Option<String> {
+    let t = val.trim();
+    if let Some(hex) = t.strip_prefix('#') {
+        if matches!(hex.len(), 3 | 6) && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Some(t.to_owned());
+        }
+        return None;
+    }
+    if !t.is_empty() && t.len() <= 24 && t.bytes().all(|b| b.is_ascii_alphabetic()) {
+        Some(t.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+fn safe_uint_attr(val: &str, min: u32, max: u32) -> Option<String> {
+    let t = val.trim();
+    if t.is_empty() || !t.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let n = t.parse::<u32>().ok()?;
+    (min..=max).contains(&n).then(|| n.to_string())
+}
+
+fn safe_dim_attr(val: &str) -> Option<String> {
+    let t = val.trim().to_ascii_lowercase();
+    if t.is_empty() || t.len() > 16 {
+        return None;
+    }
+    let num = t
+        .strip_suffix("px")
+        .or_else(|| t.strip_suffix('%'))
+        .unwrap_or(&t);
+    if !num.is_empty() && num.bytes().all(|b| b.is_ascii_digit()) {
+        Some(t)
+    } else {
+        None
+    }
+}
+
+fn push_safe_layout_attrs(el: &scraper::node::Element, tag: &str, out: &mut String) {
+    let mut push_attr = |name: &str, val: &str| {
+        out.push(' ');
+        out.push_str(name);
+        out.push_str("=\"");
+        out.push_str(&escape_attr(val));
+        out.push('"');
+    };
+    if matches!(
+        tag,
+        "table"
+            | "tr"
+            | "td"
+            | "th"
+            | "div"
+            | "p"
+            | "h1"
+            | "h2"
+            | "h3"
+            | "h4"
+            | "h5"
+            | "h6"
+            | "center"
+    ) {
+        if let Some(align) = el.attr("align").map(|v| v.trim().to_ascii_lowercase())
+            && matches!(align.as_str(), "left" | "center" | "right" | "justify")
+        {
+            push_attr("align", &align);
+        }
+        if let Some(dir) = el.attr("dir").map(|v| v.trim().to_ascii_lowercase())
+            && matches!(dir.as_str(), "ltr" | "rtl" | "auto")
+        {
+            push_attr("dir", &dir);
+        }
+    }
+    if matches!(tag, "table" | "tr" | "td" | "th") {
+        if let Some(valign) = el.attr("valign").map(|v| v.trim().to_ascii_lowercase())
+            && matches!(valign.as_str(), "top" | "middle" | "bottom" | "baseline")
+        {
+            push_attr("valign", &valign);
+        }
+        if let Some(bg) = el.attr("bgcolor").and_then(safe_color_attr) {
+            push_attr("bgcolor", &bg);
+        }
+    }
+    if matches!(tag, "td" | "th") {
+        if let Some(v) = el.attr("colspan").and_then(|v| safe_uint_attr(v, 1, 99)) {
+            push_attr("colspan", &v);
+        }
+        if let Some(v) = el.attr("rowspan").and_then(|v| safe_uint_attr(v, 1, 99)) {
+            push_attr("rowspan", &v);
+        }
+    }
+    if tag == "table" {
+        for (name, max) in [("cellpadding", 100), ("cellspacing", 100), ("border", 100)] {
+            if let Some(v) = el.attr(name).and_then(|v| safe_uint_attr(v, 0, max)) {
+                push_attr(name, &v);
+            }
+        }
+    }
+    if matches!(tag, "table" | "td" | "th" | "img") {
+        for name in ["width", "height"] {
+            if let Some(v) = el.attr(name).and_then(safe_dim_attr) {
+                push_attr(name, &v);
+            }
         }
     }
 }
@@ -757,5 +868,22 @@ mod tests {
             HtmlBlock::ImageCard { src, blocked: false, .. }
             if src == "https://mail.example.com/api/image-proxy?t=tok"
         )));
+    }
+
+    #[test]
+    fn preserves_safe_layout_attrs_without_forcing_layout_table_borders() {
+        let html = r##"<center><table width="600" align="center" cellpadding="8" cellspacing="0" border="0" bgcolor="#f6f8fa"><tr><td width="40" valign="top" bgcolor="javascript:alert(1)"><img src="data:image/png;base64,AA==" width="32" height="32" alt="logo"></td><td width="calc(100%)" colspan="2">ok</td></tr></table></center>"##;
+        let res = sanitize_email_html(html, false);
+        assert!(res.sandbox_document.contains("<center>"));
+        assert!(res.sandbox_document.contains(r#"align="center""#));
+        assert!(res.sandbox_document.contains(r##"bgcolor="#f6f8fa""##));
+        assert!(res.sandbox_document.contains(r#"cellpadding="8""#));
+        assert!(res.sandbox_document.contains(r#"width="600""#));
+        assert!(res.sandbox_document.contains(r#"width="32""#));
+        assert!(res.sandbox_document.contains(r#"height="32""#));
+        assert!(res.sandbox_document.contains(r#"colspan="2""#));
+        assert!(!res.sandbox_document.contains("javascript:alert(1)"));
+        assert!(!res.sandbox_document.contains("calc(100%)"));
+        assert!(!res.sandbox_document.contains("th,td{border:1px solid"));
     }
 }

@@ -938,11 +938,21 @@ async fn test_connection(
             Json(json!({ "ok": true, "message": message })),
         )
             .into_response(),
-        Err(err) => (
-            StatusCode::OK,
-            Json(json!({ "ok": false, "message": err.to_string() })),
-        )
-            .into_response(),
+        Err(err) => {
+            tracing::warn!(
+                protocol = ?req.config.protocol,
+                imap_host = %req.config.imap_host,
+                username = %req.config.username,
+                auth_mode = ?req.config.auth_mode,
+                error = %err,
+                "account connection test failed"
+            );
+            (
+                StatusCode::OK,
+                Json(json!({ "ok": false, "message": err.to_string() })),
+            )
+                .into_response()
+        }
     }
 }
 
@@ -1433,6 +1443,7 @@ async fn oauth_callback(
         Ok(tok) => {
             let result_id = format!("oa-{}", Uuid::new_v4().simple());
             let expires_at = Utc::now().timestamp() + tok.expires_in.unwrap_or(3600);
+            let has_refresh = tok.refresh_token.is_some();
             let owner_uid = flow.user_id.clone();
             if let Ok(mut guard) = state.oauth_results.lock() {
                 guard.retain(|_, r| r.created_at.elapsed().as_secs() < 600);
@@ -1474,6 +1485,14 @@ async fn oauth_callback(
                     "；警告：令牌未包含 IMAP.AccessAsUser.All（实际 scope：{granted_scope}）"
                 ));
             }
+            tracing::info!(
+                provider = %flow.provider,
+                authorized_email = ?authorized_email,
+                granted_scope = %granted_scope,
+                has_refresh,
+                expires_in = ?tok.expires_in,
+                "mailbox OAuth2 token exchanged"
+            );
             set_oauth_flow_status(
                 &state,
                 &flow.flow_id,

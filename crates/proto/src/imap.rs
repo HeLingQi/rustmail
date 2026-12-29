@@ -70,6 +70,36 @@ impl ImapClient {
         username: &str,
         auth: ImapAuth,
     ) -> Result<Self, ProtoError> {
+        match Self::connect_once(host, port, tls, username, &auth, true).await {
+            Ok(client) => Ok(client),
+            Err(err) => {
+                if matches!(auth, ImapAuth::XOAuth2(_))
+                    && err
+                        .to_string()
+                        .to_ascii_lowercase()
+                        .contains("authenticated but not connected")
+                {
+                    tracing::warn!(
+                        host,
+                        username,
+                        error = %err,
+                        "IMAP XOAUTH2 returned authenticated-but-not-connected; retrying without SASL-IR"
+                    );
+                    return Self::connect_once(host, port, tls, username, &auth, false).await;
+                }
+                Err(err)
+            }
+        }
+    }
+
+    async fn connect_once(
+        host: &str,
+        port: u16,
+        tls: TlsSecurity,
+        username: &str,
+        auth: &ImapAuth,
+        use_sasl_ir: bool,
+    ) -> Result<Self, ProtoError> {
         let stream = match tls {
             TlsSecurity::ImplicitTls => MailStream::connect_implicit_tls(host, port).await?,
             TlsSecurity::StartTls | TlsSecurity::Plain => {
@@ -109,19 +139,28 @@ impl ImapClient {
                 let cmd = format!(
                     "LOGIN {} {}",
                     quote_imap_string_checked("IMAP username", username)?,
-                    quote_imap_string_checked("IMAP password", &pass)?
+                    quote_imap_string_checked("IMAP password", pass)?
                 );
                 let (tagged, _) = client.run_command(&cmd).await?;
                 if !is_tagged_ok(&tagged) {
+                    tracing::warn!(
+                        host,
+                        peer = ?client.reader.get_ref().peer_addr(),
+                        username,
+                        use_sasl_ir,
+                        error = %tagged,
+                        "IMAP auth rejected"
+                    );
                     return Err(ProtoError::Auth(format!("IMAP login failed: {tagged}")));
                 }
             }
             ImapAuth::XOAuth2(access_token) => {
                 validate_xoauth2_field("IMAP username", username)?;
-                validate_xoauth2_field("IMAP XOAuth2 token", &access_token)?;
+                validate_xoauth2_field("IMAP XOAuth2 token", access_token)?;
                 let raw = format!("user={username}\x01auth=Bearer {access_token}\x01\x01");
                 let b64 = BASE64.encode(raw.as_bytes());
-                let (tagged, challenge_detail) = client.authenticate_xoauth2(&b64).await?;
+                let (tagged, challenge_detail) =
+                    client.authenticate_xoauth2(&b64, use_sasl_ir).await?;
                 if !is_tagged_ok(&tagged) {
                     let msg = match challenge_detail {
                         Some(detail) if !detail.is_empty() => {
@@ -129,6 +168,14 @@ impl ImapClient {
                         }
                         _ => format!("IMAP XOAUTH2 failed: {tagged}"),
                     };
+                    tracing::warn!(
+                        host,
+                        peer = ?client.reader.get_ref().peer_addr(),
+                        username,
+                        use_sasl_ir,
+                        error = %tagged,
+                        "IMAP auth rejected"
+                    );
                     return Err(ProtoError::Auth(msg));
                 }
             }
@@ -525,9 +572,10 @@ impl ImapClient {
     async fn authenticate_xoauth2(
         &mut self,
         b64_payload: &str,
+        use_sasl_ir: bool,
     ) -> Result<(String, Option<String>), ProtoError> {
         let tag = self.next_tag();
-        let mut sent_payload = self.has_cap("SASL-IR");
+        let mut sent_payload = use_sasl_ir && self.has_cap("SASL-IR");
         let cmd = if sent_payload {
             format!("{tag} AUTHENTICATE XOAUTH2 {b64_payload}\r\n")
         } else {
