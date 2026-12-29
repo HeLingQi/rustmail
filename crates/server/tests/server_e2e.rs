@@ -2511,6 +2511,61 @@ async fn shared_mailbox_oauth_settings_admin_only_and_one_click_start() {
         .await;
     assert_eq!(st, StatusCode::NOT_FOUND);
 
+    // Callback missing `code` also marks flow status failed and clears the OAuth nonce cookie.
+    let (st, start_hdrs2, start_res2) = h
+        .json_req(
+            Method::POST,
+            "/api/oauth/start",
+            Some(&member_cookie),
+            Some(&member_csrf),
+            Some(json!({ "provider": "outlook" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let flow_id2 = start_res2["flow_id"].as_str().unwrap();
+    let state_param2 = parse_query(start_res2["authorize_url"].as_str().unwrap())
+        .remove("state")
+        .unwrap();
+    let nonce_cookie2 = start_hdrs2
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .find(|s| s.starts_with("rustmail_mailbox_oauth_nonce="))
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    let (st, cb_hdrs2, _) = h
+        .send(
+            Request::builder()
+                .uri(format!("/api/oauth/callback?state={state_param2}"))
+                .header(header::COOKIE, nonce_cookie2)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert!(
+        cb_hdrs2
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .any(|c| c.contains("rustmail_mailbox_oauth_nonce=") && c.contains("Max-Age=0"))
+    );
+    let (st, _, done2) = h
+        .json_req(
+            Method::GET,
+            &format!("/api/oauth/status/{flow_id2}"),
+            Some(&member_cookie),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(done2["status"], "failed");
+    assert_eq!(done2["ok"], false);
+
     // /api/accounts/test must deserialize frontend "auth_mode": "oauth2" (not 422).
     let (st, _, test_body) = h
         .json_req(

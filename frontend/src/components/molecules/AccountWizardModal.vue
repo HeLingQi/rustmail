@@ -14,7 +14,7 @@ import AppModal from '@/components/atoms/AppModal.vue'
 import AppBadge from '@/components/atoms/AppBadge.vue'
 import AppButton from '@/components/atoms/AppButton.vue'
 import AppInput from '@/components/atoms/AppInput.vue'
-import { api } from '@/api/client'
+import { ApiError, api } from '@/api/client'
 import { useMailStore } from '@/stores/mail'
 import { useToastStore } from '@/stores/toast'
 import { useImeEnter } from '@/composables/useImeEnter'
@@ -102,6 +102,7 @@ function applyOAuthResult(
 function startOAuthPolling(flowId: string) {
   stopOAuthPolling()
   const startedAt = Date.now()
+  let pollErrors = 0
   oauthPollTimer = setInterval(async () => {
     if (!props.open || Date.now() - startedAt > 600_000) {
       stopOAuthPolling()
@@ -117,6 +118,7 @@ function startOAuthPolling(flowId: string) {
         message?: string
         authorized_email?: string | null
       }>(`/api/oauth/status/${encodeURIComponent(flowId)}`)
+      pollErrors = 0
       if (st.status === 'succeeded' || st.status === 'failed') {
         applyOAuthResult(
           {
@@ -128,8 +130,15 @@ function startOAuthPolling(flowId: string) {
           true,
         )
       }
-    } catch {
-      stopOAuthPolling()
+    } catch (err) {
+      if (err instanceof ApiError && (err.status === 401 || err.status === 403 || err.status === 404)) {
+        stopOAuthPolling()
+        return
+      }
+      pollErrors += 1
+      if (pollErrors >= 5) {
+        stopOAuthPolling()
+      }
     } finally {
       oauthPollInFlight = false
     }

@@ -91,7 +91,9 @@ function resumeSync(forceReconnect = false) {
   if (now - lastResumeRefresh >= 15_000) {
     lastResumeRefresh = now
     mail.refreshSideCounts().catch(() => {})
-    mail.loadMessages().catch(() => {})
+    if (mail.selectedIds.size === 0) {
+      mail.loadMessages().catch(() => {})
+    }
   }
 }
 

@@ -1,4 +1,5 @@
 const CACHE_NAME = 'rustmail-shell-v1'
+const MAX_ASSET_CACHE_ENTRIES = 24
 const PRECACHE_URLS = [
   '/manifest.webmanifest',
   '/favicon.svg',
@@ -70,17 +71,53 @@ self.addEventListener('fetch', (event) => {
 
   // Hashed static assets and icons: cache-first.
   if (path.startsWith('/assets/') || path.startsWith('/icons/')) {
-    event.respondWith(
-      caches.match(req).then((cached) => {
-        if (cached) return cached
-        return fetch(req).then((resp) => {
-          if (resp && resp.status === 200) {
-            const copy = resp.clone()
-            caches.open(CACHE_NAME).then((cache) => cache.put(req, copy))
-          }
-          return resp
-        })
+    let finishCache = () => {}
+    event.waitUntil(
+      new Promise((resolve) => {
+        finishCache = resolve
       }),
+    )
+    event.respondWith(
+      caches
+        .match(req)
+        .then((cached) => {
+          if (cached) {
+            finishCache()
+            return cached
+          }
+          return fetch(req).then((resp) => {
+            if (resp && resp.status === 200) {
+              const copy = resp.clone()
+              caches
+                .open(CACHE_NAME)
+                .then(async (cache) => {
+                  await cache.put(req, copy)
+                  if (path.startsWith('/assets/')) {
+                    const keys = await cache.keys()
+                    const assetKeys = keys.filter((k) =>
+                      new URL(k.url).pathname.startsWith('/assets/'),
+                    )
+                    if (assetKeys.length > MAX_ASSET_CACHE_ENTRIES) {
+                      await Promise.all(
+                        assetKeys
+                          .slice(0, assetKeys.length - MAX_ASSET_CACHE_ENTRIES)
+                          .map((k) => cache.delete(k)),
+                      )
+                    }
+                  }
+                })
+                .catch(() => {})
+                .finally(finishCache)
+            } else {
+              finishCache()
+            }
+            return resp
+          })
+        })
+        .catch((err) => {
+          finishCache()
+          throw err
+        }),
     )
     return
   }

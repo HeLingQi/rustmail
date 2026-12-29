@@ -43,6 +43,9 @@ const IMAGE_PROXY_TTL_SECS: i64 = 3600;
 const MAX_IMAGE_PROXY_URL_LEN: usize = 2048;
 const MAX_IMAGE_PROXY_BYTES: usize = 10 * 1024 * 1024;
 const MAX_IMAGE_PROXY_REDIRECTS: usize = 3;
+const MAX_CONCURRENT_IMAGE_PROXIES: usize = 16;
+static IMAGE_PROXY_SEM: tokio::sync::Semaphore =
+    tokio::sync::Semaphore::const_new(MAX_CONCURRENT_IMAGE_PROXIES);
 
 pub fn router() -> Router<Arc<AppState>> {
     Router::new()
@@ -1843,6 +1846,12 @@ async fn image_proxy(
     let Some(mut current_url) = verify_image_proxy_token(&key, &q.t, Utc::now().timestamp()) else {
         return json_error(StatusCode::FORBIDDEN, "图片代理凭证无效或已过期");
     };
+    // Cap concurrent downloads so parallel requests cannot multiply 10 MiB buffers into an OOM.
+    let Ok(Ok(_permit)) =
+        tokio::time::timeout(std::time::Duration::from_secs(5), IMAGE_PROXY_SEM.acquire()).await
+    else {
+        return json_error(StatusCode::SERVICE_UNAVAILABLE, "图片代理繁忙，请稍后重试");
+    };
 
     // Always block private/loopback/metadata targets on every redirect hop to prevent SSRF/DNS rebinding.
     for hop in 0..=MAX_IMAGE_PROXY_REDIRECTS {
@@ -1853,6 +1862,7 @@ async fn image_proxy(
         };
 
         let mut builder = reqwest::Client::builder()
+            .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(std::time::Duration::from_secs(5))
             .timeout(std::time::Duration::from_secs(10))

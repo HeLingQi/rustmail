@@ -584,6 +584,8 @@ impl ImapClient {
         validate_protocol_single_line("IMAP XOAUTH2 command", cmd.trim_end())?;
         write_with_timeout(self.reader.get_mut(), cmd.as_bytes()).await?;
 
+        const MAX_XOAUTH2_CHALLENGES: usize = 4;
+        let mut challenges = 0usize;
         let mut challenge_detail: Option<String> = None;
         loop {
             let frame = self.read_frame().await?;
@@ -597,6 +599,12 @@ impl ImapClient {
                 return Ok((frame.line, challenge_detail));
             }
             if frame.line.starts_with('+') {
+                challenges += 1;
+                if challenges > MAX_XOAUTH2_CHALLENGES {
+                    return Err(ProtoError::Auth(
+                        "IMAP XOAUTH2 too many continuation challenges".into(),
+                    ));
+                }
                 let raw_chal = frame.line.trim_start_matches('+').trim();
                 if !sent_payload && raw_chal.is_empty() {
                     let reply = format!("{b64_payload}\r\n");
@@ -884,6 +892,69 @@ mod tests {
         };
         let err = client.read_frame().await.err().unwrap();
         assert!(matches!(err, ProtoError::Protocol(_)));
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn rejects_excessive_xoauth2_continuations() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 512];
+            let _ = tokio::io::AsyncReadExt::read(&mut sock, &mut buf).await;
+            for _ in 0..8 {
+                if sock.write_all(b"+ \r\n").await.is_err() {
+                    break;
+                }
+                let _ = tokio::io::AsyncReadExt::read(&mut sock, &mut buf).await;
+            }
+        });
+        let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let mut client = ImapClient {
+            reader: BufReader::new(MailStream::Plain(tcp)),
+            tag_seq: 0,
+            capabilities: vec!["SASL-IR".into()],
+        };
+        let err = client
+            .authenticate_xoauth2("dGVzdA==", true)
+            .await
+            .err()
+            .unwrap();
+        assert!(matches!(err, ProtoError::Auth(_)));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn authenticate_xoauth2_two_step_when_sasl_ir_disabled() {
+        use tokio::io::AsyncBufReadExt;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            let (rd, mut wr) = sock.into_split();
+            let mut reader = BufReader::new(rd);
+            let mut first = String::new();
+            reader.read_line(&mut first).await.unwrap();
+            assert_eq!(first, "A0001 AUTHENTICATE XOAUTH2\r\n");
+            wr.write_all(b"+ \r\n").await.unwrap();
+            let mut second = String::new();
+            reader.read_line(&mut second).await.unwrap();
+            assert_eq!(second, "dGVzdA==\r\n");
+            wr.write_all(b"A0001 OK authenticated\r\n").await.unwrap();
+        });
+        let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let mut client = ImapClient {
+            reader: BufReader::new(MailStream::Plain(tcp)),
+            tag_seq: 0,
+            capabilities: vec!["SASL-IR".into()],
+        };
+        let (tagged, detail) = client
+            .authenticate_xoauth2("dGVzdA==", false)
+            .await
+            .unwrap();
+        assert_eq!(tagged, "A0001 OK authenticated");
+        assert!(detail.is_none());
         server.await.unwrap();
     }
 }

@@ -1345,6 +1345,26 @@ async fn oauth_callback(
         set_cookie_header(&mut r, build_clear_mailbox_oauth_cookie(secure));
         r
     };
+    let fail_flow = |flow_id: &str,
+                     user_id: String,
+                     provider: String,
+                     status: StatusCode,
+                     title: &str,
+                     user_msg: String,
+                     html_msg: &str| {
+        set_oauth_flow_status(&state, flow_id, "failed", None, user_msg.clone(), None);
+        state.emit_to(
+            user_id,
+            ServerEvent::OAuthFinished {
+                ok: false,
+                result_id: None,
+                provider,
+                message: user_msg,
+                authorized_email: None,
+            },
+        );
+        clear(oauth_html_response(status, title, html_msg))
+    };
     let Some(provided_state) = q.state.as_deref() else {
         return clear(oauth_html_response(
             StatusCode::BAD_REQUEST,
@@ -1388,44 +1408,49 @@ async fn oauth_callback(
         ));
     }
     if flow.created_at.elapsed().as_secs() > 600 {
-        let msg = "OAuth2 授权超时，请重新发起".to_owned();
-        set_oauth_flow_status(&state, &flow.flow_id, "failed", None, msg.clone(), None);
-        state.emit_to(
-            flow.user_id.clone(),
-            ServerEvent::OAuthFinished {
-                ok: false,
-                result_id: None,
-                provider: flow.provider,
-                message: msg,
-                authorized_email: None,
-            },
-        );
-        return oauth_html_response(
+        return fail_flow(
+            &flow.flow_id,
+            flow.user_id,
+            flow.provider,
             StatusCode::BAD_REQUEST,
             "授权超时",
+            "OAuth2 授权超时，请重新发起".to_owned(),
             "请回到 RustMail 重新发起登录。",
         );
     }
     if let Some(err) = q.error {
         let msg = format!("OAuth2 服务商返回错误：{err}");
-        set_oauth_flow_status(&state, &flow.flow_id, "failed", None, msg.clone(), None);
-        state.emit_to(
-            flow.user_id.clone(),
-            ServerEvent::OAuthFinished {
-                ok: false,
-                result_id: None,
-                provider: flow.provider,
-                message: msg.clone(),
-                authorized_email: None,
-            },
+        return fail_flow(
+            &flow.flow_id,
+            flow.user_id,
+            flow.provider,
+            StatusCode::BAD_REQUEST,
+            "授权被拒绝",
+            msg.clone(),
+            &msg,
         );
-        return oauth_html_response(StatusCode::BAD_REQUEST, "授权被拒绝", &msg);
     }
     let Some(code) = q.code.filter(|c| !c.is_empty()) else {
-        return oauth_html_response(StatusCode::BAD_REQUEST, "授权失败", "缺少授权码 code。");
+        return fail_flow(
+            &flow.flow_id,
+            flow.user_id,
+            flow.provider,
+            StatusCode::BAD_REQUEST,
+            "授权失败",
+            "缺少授权码 code。".to_owned(),
+            "缺少授权码 code。",
+        );
     };
     let Some(endpoint) = endpoint_for_provider(&flow.provider) else {
-        return oauth_html_response(StatusCode::BAD_REQUEST, "授权失败", "不支持的提供商。");
+        return fail_flow(
+            &flow.flow_id,
+            flow.user_id,
+            flow.provider,
+            StatusCode::BAD_REQUEST,
+            "授权失败",
+            "不支持的提供商。".to_owned(),
+            "不支持的提供商。",
+        );
     };
 
     let requested_scope = endpoint.scopes.join(" ");
@@ -1445,28 +1470,39 @@ async fn oauth_callback(
             let expires_at = Utc::now().timestamp() + tok.expires_in.unwrap_or(3600);
             let has_refresh = tok.refresh_token.is_some();
             let owner_uid = flow.user_id.clone();
-            if let Ok(mut guard) = state.oauth_results.lock() {
+            let queue_full = if let Ok(mut guard) = state.oauth_results.lock() {
                 guard.retain(|_, r| r.created_at.elapsed().as_secs() < 600);
                 if guard.len() >= MAX_MAILBOX_OAUTH_ENTRIES {
-                    return oauth_html_response(
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        "授权队列已满",
-                        "请稍后重试。",
+                    true
+                } else {
+                    guard.insert(
+                        result_id.clone(),
+                        CompletedOAuthResult {
+                            user_id: flow.user_id,
+                            provider: flow.provider.clone(),
+                            client_id: flow.client_id,
+                            used_shared_client: flow.used_shared_client,
+                            client_secret: flow.client_secret,
+                            access_token: tok.access_token,
+                            refresh_token: tok.refresh_token,
+                            expires_at,
+                            created_at: Instant::now(),
+                        },
                     );
+                    false
                 }
-                guard.insert(
-                    result_id.clone(),
-                    CompletedOAuthResult {
-                        user_id: flow.user_id,
-                        provider: flow.provider.clone(),
-                        client_id: flow.client_id,
-                        used_shared_client: flow.used_shared_client,
-                        client_secret: flow.client_secret,
-                        access_token: tok.access_token,
-                        refresh_token: tok.refresh_token,
-                        expires_at,
-                        created_at: Instant::now(),
-                    },
+            } else {
+                false
+            };
+            if queue_full {
+                return fail_flow(
+                    &flow.flow_id,
+                    owner_uid,
+                    flow.provider,
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "授权队列已满",
+                    "授权队列已满，请稍后重试。".to_owned(),
+                    "请稍后重试。",
                 );
             }
             let authorized_email = tok.id_token.as_deref().and_then(extract_id_token_email);
@@ -1519,22 +1555,15 @@ async fn oauth_callback(
         }
         Err(e) => {
             let msg = format!("换取令牌失败：{e}");
-            set_oauth_flow_status(&state, &flow.flow_id, "failed", None, msg.clone(), None);
-            state.emit_to(
+            fail_flow(
+                &flow.flow_id,
                 flow.user_id,
-                ServerEvent::OAuthFinished {
-                    ok: false,
-                    result_id: None,
-                    provider: flow.provider,
-                    message: msg.clone(),
-                    authorized_email: None,
-                },
-            );
-            clear(oauth_html_response(
+                flow.provider,
                 StatusCode::BAD_GATEWAY,
                 "授权失败",
+                msg.clone(),
                 &msg,
-            ))
+            )
         }
     }
 }

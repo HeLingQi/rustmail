@@ -62,7 +62,7 @@ watch(
   () => theme.isDark,
   (isDark) => {
     if (mail.selectedMessageId) {
-      mail.openMessage(mail.selectedMessageId, allowRemoteImages.value, isDark)
+      mail.openMessage(mail.selectedMessageId, allowRemoteImages.value, isDark).catch(() => {})
     }
   },
 )
@@ -71,7 +71,13 @@ function openMsg(id: string) {
   allowRemoteImages.value = true
   aiSummary.value = ''
   readerTab.value = 'body'
-  mail.openMessage(id, true, theme.isDark)
+  mail.openMessage(id, true, theme.isDark).catch((e) => {
+    toast.error((e as Error).message || '加载邮件失败')
+    if (mail.selectedMessageId === id) {
+      mail.selectedMessageId = null
+      mobilePane.value = 'list'
+    }
+  })
   mobilePane.value = 'reader'
 }
 
@@ -122,6 +128,7 @@ async function trashSelected() {
   toast.success('已移入废纸篓')
   mail.detail = null
   mail.selectedMessageId = null
+  mobilePane.value = 'list'
   await mail.loadMessages()
   await mail.refreshSideCounts()
 }
