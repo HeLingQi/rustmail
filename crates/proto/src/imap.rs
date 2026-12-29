@@ -130,11 +130,15 @@ impl ImapClient {
                 validate_xoauth2_field("IMAP XOAuth2 token", &access_token)?;
                 let raw = format!("user={username}\x01auth=Bearer {access_token}\x01\x01");
                 let b64 = BASE64.encode(raw.as_bytes());
-                let (tagged, _) = client
-                    .run_command(&format!("AUTHENTICATE XOAUTH2 {b64}"))
-                    .await?;
+                let (tagged, challenge_detail) = client.authenticate_xoauth2(&b64).await?;
                 if !is_tagged_ok(&tagged) {
-                    return Err(ProtoError::Auth(format!("IMAP XOAUTH2 failed: {tagged}")));
+                    let msg = match challenge_detail {
+                        Some(detail) if !detail.is_empty() => {
+                            format!("IMAP XOAUTH2 failed: {tagged} ({detail})")
+                        }
+                        _ => format!("IMAP XOAUTH2 failed: {tagged}"),
+                    };
+                    return Err(ProtoError::Auth(msg));
                 }
             }
         }
@@ -517,6 +521,54 @@ impl ImapClient {
         let line = format!("{tag} {command}\r\n");
         write_with_timeout(self.reader.get_mut(), line.as_bytes()).await?;
         self.read_until_tagged(&tag).await
+    }
+
+    async fn authenticate_xoauth2(
+        &mut self,
+        b64_payload: &str,
+    ) -> Result<(String, Option<String>), ProtoError> {
+        let tag = self.next_tag();
+        let mut sent_payload = self.has_cap("SASL-IR");
+        let cmd = if sent_payload {
+            format!("{tag} AUTHENTICATE XOAUTH2 {b64_payload}\r\n")
+        } else {
+            format!("{tag} AUTHENTICATE XOAUTH2\r\n")
+        };
+        validate_protocol_single_line("IMAP XOAUTH2 command", cmd.trim_end())?;
+        write_with_timeout(self.reader.get_mut(), cmd.as_bytes()).await?;
+
+        let mut challenge_detail: Option<String> = None;
+        loop {
+            let frame = self.read_frame().await?;
+            if frame.line.starts_with(&tag)
+                && frame
+                    .line
+                    .as_bytes()
+                    .get(tag.len())
+                    .is_some_and(|b| *b == b' ')
+            {
+                return Ok((frame.line, challenge_detail));
+            }
+            if frame.line.starts_with('+') {
+                let raw_chal = frame.line.trim_start_matches('+').trim();
+                if !sent_payload && raw_chal.is_empty() {
+                    let reply = format!("{b64_payload}\r\n");
+                    write_with_timeout(self.reader.get_mut(), reply.as_bytes()).await?;
+                    sent_payload = true;
+                } else {
+                    if !raw_chal.is_empty() && challenge_detail.is_none() {
+                        let decoded = BASE64
+                            .decode(raw_chal)
+                            .ok()
+                            .and_then(|bytes| String::from_utf8(bytes).ok())
+                            .unwrap_or_else(|| raw_chal.to_owned());
+                        challenge_detail = Some(decoded.chars().take(512).collect());
+                    }
+                    // Acknowledge error challenge per RFC 4959 / Microsoft / Google XOAUTH2 spec.
+                    write_with_timeout(self.reader.get_mut(), b"\r\n").await?;
+                }
+            }
+        }
     }
 
     async fn read_until_tagged(

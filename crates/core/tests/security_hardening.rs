@@ -90,6 +90,23 @@ fn encrypted_settings_hide_secrets_at_rest_and_reject_wrong_key() {
 }
 
 #[test]
+fn oauth2_auth_mode_serde_uses_oauth2_and_accepts_legacy_alias() {
+    use rustmail_core::model::AccountAuthMode;
+    assert_eq!(
+        serde_json::to_string(&AccountAuthMode::OAuth2).unwrap(),
+        "\"oauth2\""
+    );
+    assert_eq!(
+        serde_json::from_str::<AccountAuthMode>("\"oauth2\"").unwrap(),
+        AccountAuthMode::OAuth2
+    );
+    assert_eq!(
+        serde_json::from_str::<AccountAuthMode>("\"o_auth2\"").unwrap(),
+        AccountAuthMode::OAuth2
+    );
+}
+
+#[test]
 fn blob_store_blocks_traversal_and_bitflip_tampering() {
     let dir = std::env::temp_dir().join(format!("rustmail-blob-sec-{}", uuid::Uuid::new_v4()));
     let store = BlobStore::new(&dir).unwrap();

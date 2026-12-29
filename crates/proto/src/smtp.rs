@@ -167,11 +167,31 @@ impl SmtpClient {
                 let raw = format!("user={username}\x01auth=Bearer {access_token}\x01\x01");
                 let b64 = BASE64.encode(raw.as_bytes());
                 self.send_line(&format!("AUTH XOAUTH2 {b64}")).await?;
-                let (code, text) = self.read_reply().await?;
+                let (mut code, mut text) = self.read_reply().await?;
+                let mut challenge: Option<String> = None;
+                if code == 334 {
+                    let trimmed = text.trim();
+                    if trimmed.is_empty() {
+                        self.send_line(&b64).await?;
+                    } else {
+                        let decoded = BASE64
+                            .decode(trimmed)
+                            .ok()
+                            .and_then(|bytes| String::from_utf8(bytes).ok())
+                            .unwrap_or_else(|| trimmed.to_owned());
+                        challenge = Some(decoded.chars().take(512).collect());
+                        self.send_line("").await?;
+                    }
+                    (code, text) = self.read_reply().await?;
+                }
                 if code != 235 {
-                    return Err(ProtoError::Auth(format!(
-                        "SMTP XOAUTH2 failed {code}: {text}"
-                    )));
+                    let msg = match challenge {
+                        Some(detail) if !detail.is_empty() => {
+                            format!("SMTP XOAUTH2 failed {code}: {text} ({detail})")
+                        }
+                        _ => format!("SMTP XOAUTH2 failed {code}: {text}"),
+                    };
+                    return Err(ProtoError::Auth(msg));
                 }
             }
             SmtpAuth::Password { username, password } => {

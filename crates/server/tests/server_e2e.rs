@@ -2293,4 +2293,35 @@ async fn shared_mailbox_oauth_settings_admin_only_and_one_click_start() {
         )
         .await;
     assert_eq!(st, StatusCode::NOT_FOUND);
+
+    // /api/accounts/test must deserialize frontend "auth_mode": "oauth2" (not 422).
+    let (st, _, test_body) = h
+        .json_req(
+            Method::POST,
+            "/api/accounts/test",
+            Some(&member_cookie),
+            Some(&member_csrf),
+            Some(json!({
+                "config": {
+                    "protocol": "imap",
+                    "imap_host": "outlook.office365.com",
+                    "imap_port": 993,
+                    "imap_tls": "implicit_tls",
+                    "pop3_host": "outlook.office365.com",
+                    "pop3_port": 995,
+                    "pop3_tls": "implicit_tls",
+                    "smtp_host": "smtp.office365.com",
+                    "smtp_port": 587,
+                    "smtp_tls": "start_tls",
+                    "username": "user@live.com",
+                    "auth_mode": "oauth2",
+                    "keep_on_server": true,
+                    "oauth_provider": "outlook",
+                    "oauth_client_id": null
+                }
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(test_body["ok"], false);
 }

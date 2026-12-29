@@ -38,6 +38,7 @@ pub enum TlsMode {
 #[serde(rename_all = "snake_case")]
 pub enum AuthKind {
     PasswordOrAuthCode,
+    #[serde(rename = "oauth2", alias = "o_auth2")]
     OAuth2,
 }
 
