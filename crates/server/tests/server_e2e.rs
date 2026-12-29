@@ -386,6 +386,7 @@ impl TestHarness {
             campaign_cancels: Mutex::new(HashMap::new()),
             oauth_flows: Mutex::new(HashMap::new()),
             oauth_results: Mutex::new(HashMap::new()),
+            oauth_statuses: Mutex::new(HashMap::new()),
             sync_interval_secs: AtomicU64::new(300),
             tracking_enabled: std::sync::atomic::AtomicBool::new(true),
             tracking_secret: Mutex::new(tracking_secret.clone()),
@@ -2042,6 +2043,7 @@ async fn security_regressions_campaign_rules_mcp_pagination_oauth_and_ssrf() {
         campaign_cancels: Mutex::new(HashMap::new()),
         oauth_flows: Mutex::new(HashMap::new()),
         oauth_results: Mutex::new(HashMap::new()),
+        oauth_statuses: Mutex::new(HashMap::new()),
         sync_interval_secs: AtomicU64::new(300),
         tracking_enabled: std::sync::atomic::AtomicBool::new(true),
         tracking_secret: Mutex::new(h.tracking_secret.clone()),
@@ -2204,7 +2206,7 @@ async fn shared_mailbox_oauth_settings_admin_only_and_one_click_start() {
     assert!(!presets.to_string().contains("ms-shared-cid-2"));
 
     // Member can start Outlook OAuth2 without passing client_id.
-    let (st, _, start_res) = h
+    let (st, start_hdrs, start_res) = h
         .json_req(
             Method::POST,
             "/api/oauth/start",
@@ -2216,4 +2218,79 @@ async fn shared_mailbox_oauth_settings_admin_only_and_one_click_start() {
     assert_eq!(st, StatusCode::OK);
     let auth_url = start_res["authorize_url"].as_str().unwrap();
     assert!(auth_url.contains("client_id=ms-shared-cid-2"));
+    let flow_id = start_res["flow_id"].as_str().unwrap();
+    assert!(!flow_id.is_empty());
+    let state_param = parse_query(auth_url).remove("state").unwrap();
+    let nonce_cookie = start_hdrs
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .find(|s| s.starts_with("rustmail_mailbox_oauth_nonce="))
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+
+    // Initiator sees pending; another user gets 404.
+    let (st, _, pending) = h
+        .json_req(
+            Method::GET,
+            &format!("/api/oauth/status/{flow_id}"),
+            Some(&member_cookie),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(pending["status"], "pending");
+
+    let (st, _, _) = h
+        .json_req(
+            Method::GET,
+            &format!("/api/oauth/status/{flow_id}"),
+            Some(&admin_cookie),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+
+    // Completing callback transitions flow status to failed and consumes once.
+    let (st, _, _) = h
+        .send(
+            Request::builder()
+                .uri(format!(
+                    "/api/oauth/callback?error=access_denied&state={state_param}"
+                ))
+                .header(header::COOKIE, nonce_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    let (st, _, done) = h
+        .json_req(
+            Method::GET,
+            &format!("/api/oauth/status/{flow_id}"),
+            Some(&member_cookie),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(done["status"], "failed");
+    assert_eq!(done["ok"], false);
+
+    let (st, _, _) = h
+        .json_req(
+            Method::GET,
+            &format!("/api/oauth/status/{flow_id}"),
+            Some(&member_cookie),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
 }

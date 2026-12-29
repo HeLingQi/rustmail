@@ -6,14 +6,13 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use axum::extract::{Multipart, State};
-use axum::http::header::{CONTENT_DISPOSITION, CONTENT_TYPE};
+use axum::http::header::{CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_TYPE, HeaderName};
 use axum::http::{HeaderValue, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::Utc;
-use futures_util::Stream;
 use rustmail_core::backup::{create_backup_zip, restore_backup_zip_with_options};
 use rustmail_core::storage::{FileKeyStore, load_or_create_master_key, write_restricted_temp_file};
 use serde::Deserialize;
@@ -77,23 +76,32 @@ pub async fn healthz() -> impl IntoResponse {
     )
 }
 
-async fn events_sse(
-    State(state): State<Arc<AppState>>,
-    auth: AuthContext,
-) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+async fn events_sse(State(state): State<Arc<AppState>>, auth: AuthContext) -> impl IntoResponse {
     let rx = state.events_tx.subscribe();
     let uid = auth.user.id;
     let stream = BroadcastStream::new(rx).filter_map(move |msg| match msg {
         Ok(targeted) if targeted.owner_user_id == uid => {
             let data = serde_json::to_string(&targeted.event).ok()?;
-            Some(Ok(Event::default().data(data)))
+            Some(Ok::<Event, Infallible>(Event::default().data(data)))
         }
         _ => None,
     });
-    Sse::new(stream).keep_alive(
-        KeepAlive::new()
-            .interval(Duration::from_secs(20))
-            .text("ping"),
+    (
+        [
+            (
+                HeaderName::from_static("x-accel-buffering"),
+                HeaderValue::from_static("no"),
+            ),
+            (
+                CACHE_CONTROL,
+                HeaderValue::from_static("no-cache, no-transform"),
+            ),
+        ],
+        Sse::new(stream).keep_alive(
+            KeepAlive::new()
+                .interval(Duration::from_secs(20))
+                .text("ping"),
+        ),
     )
 }
 

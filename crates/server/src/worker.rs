@@ -170,6 +170,9 @@ fn cleanup_expired(state: &Arc<AppState>) {
     if let Ok(mut results) = state.oauth_results.lock() {
         results.retain(|_, v| v.created_at.elapsed() < ttl);
     }
+    if let Ok(mut statuses) = state.oauth_statuses.lock() {
+        statuses.retain(|_, v| v.created_at.elapsed() < ttl);
+    }
     if let Ok(mut flows) = state.connect_flows.lock() {
         flows.retain(|_, v| v.created_at.elapsed() < ttl);
     }

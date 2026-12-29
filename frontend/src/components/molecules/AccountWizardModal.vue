@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, ref, watch } from 'vue'
+import { computed, nextTick, onUnmounted, ref, watch } from 'vue'
 import {
   CheckCircle2,
   Copy,
@@ -57,6 +57,72 @@ const saving = ref(false)
 const saveAnywayVisible = ref(false)
 const testMsg = ref<{ ok: boolean; text: string; hint?: string } | null>(null)
 const emailInputWrap = ref<HTMLElement | null>(null)
+let oauthPollTimer: ReturnType<typeof setInterval> | null = null
+let oauthPollInFlight = false
+
+function stopOAuthPolling() {
+  if (oauthPollTimer) {
+    clearInterval(oauthPollTimer)
+    oauthPollTimer = null
+  }
+  oauthPollInFlight = false
+}
+
+function applyOAuthResult(
+  ev: { ok: boolean; result_id: string | null; message: string },
+  notify: boolean,
+) {
+  if (ev.ok && ev.result_id && oauthResultId.value === ev.result_id) {
+    stopOAuthPolling()
+    return
+  }
+  stopOAuthPolling()
+  if (ev.ok && ev.result_id) {
+    oauthResultId.value = ev.result_id
+    testMsg.value = { ok: true, text: ev.message }
+    if (notify) toast.success(ev.message)
+  } else {
+    testMsg.value = { ok: false, text: ev.message || 'OAuth2 授权失败' }
+    if (notify) toast.error(ev.message || 'OAuth2 授权失败')
+  }
+}
+
+function startOAuthPolling(flowId: string) {
+  stopOAuthPolling()
+  const startedAt = Date.now()
+  oauthPollTimer = setInterval(async () => {
+    if (!props.open || Date.now() - startedAt > 600_000) {
+      stopOAuthPolling()
+      return
+    }
+    if (oauthPollInFlight) return
+    oauthPollInFlight = true
+    try {
+      const st = await api.get<{
+        status: 'pending' | 'succeeded' | 'failed'
+        ok?: boolean
+        result_id?: string | null
+        message?: string
+      }>(`/api/oauth/status/${encodeURIComponent(flowId)}`)
+      if (st.status === 'succeeded' || st.status === 'failed') {
+        applyOAuthResult(
+          {
+            ok: Boolean(st.ok),
+            result_id: st.result_id ?? null,
+            message: st.message || '',
+          },
+          true,
+        )
+      }
+    } catch {
+      stopOAuthPolling()
+    } finally {
+      oauthPollInFlight = false
+    }
+  }, 1500)
+}
+
+onUnmounted(stopOAuthPolling)
 
 const config = ref<AccountConfig>(defaultConfig())
 
@@ -226,7 +292,11 @@ watch(email, (val) => {
 watch(
   () => props.open,
   async (val) => {
-    if (!val) return
+    if (!val) {
+      stopOAuthPolling()
+      return
+    }
+    stopOAuthPolling()
     testMsg.value = null
     saveAnywayVisible.value = false
     secretInput.value = ''
@@ -283,12 +353,7 @@ watch(
   () => mail.lastOAuthResult,
   (ev) => {
     if (!props.open || !ev) return
-    if (ev.ok && ev.result_id) {
-      oauthResultId.value = ev.result_id
-      testMsg.value = { ok: true, text: ev.message }
-    } else {
-      testMsg.value = { ok: false, text: ev.message }
-    }
+    applyOAuthResult(ev, false)
   },
 )
 
@@ -422,8 +487,13 @@ async function startSharedOAuth() {
     config.value.oauth_client_id = null
     oauthClientId.value = ''
     oauthClientSecret.value = ''
-    const res = await api.post<{ authorize_url: string }>('/api/oauth/start', { provider })
+    oauthResultId.value = ''
+    mail.lastOAuthResult = null
+    const res = await api.post<{ authorize_url: string; flow_id?: string }>('/api/oauth/start', {
+      provider,
+    })
     window.open(res.authorize_url, '_blank', 'noopener,noreferrer,width=560,height=680')
+    if (res.flow_id) startOAuthPolling(res.flow_id)
     toast.info('已在新窗口打开 OAuth2 授权页面，完成授权后将自动回传')
   } catch (e) {
     toast.error((e as Error).message)
@@ -434,12 +504,15 @@ async function startOAuth() {
   try {
     config.value.oauth_provider = selectedPresetId.value
     config.value.oauth_client_id = oauthClientId.value.trim()
-    const res = await api.post<{ authorize_url: string }>('/api/oauth/start', {
+    oauthResultId.value = ''
+    mail.lastOAuthResult = null
+    const res = await api.post<{ authorize_url: string; flow_id?: string }>('/api/oauth/start', {
       provider: selectedPresetId.value,
       client_id: oauthClientId.value.trim(),
       client_secret: oauthClientSecret.value.trim() || undefined,
     })
     window.open(res.authorize_url, '_blank', 'noopener,noreferrer,width=560,height=680')
+    if (res.flow_id) startOAuthPolling(res.flow_id)
     toast.info('已在新窗口打开 OAuth2 授权页面，完成授权后将自动回传')
   } catch (e) {
     toast.error((e as Error).message)

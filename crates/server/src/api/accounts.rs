@@ -30,7 +30,9 @@ use crate::auth::{
     build_mailbox_oauth_cookie, constant_time_eq, extract_cookie, generate_random_token,
     json_error, set_cookie_header,
 };
-use crate::state::{AppState, CompletedOAuthResult, PendingOAuthFlow, ServerEvent};
+use crate::state::{
+    AppState, CompletedOAuthResult, OAuthFlowStatus, PendingOAuthFlow, ServerEvent,
+};
 use crate::worker::{is_same_endpoint, resolve_test_secret, sync_single_account};
 
 pub fn router() -> Router<Arc<AppState>> {
@@ -47,6 +49,7 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/api/accounts/{id}/sync", post(trigger_sync_one))
         .route("/api/oauth/start", post(oauth_start))
         .route("/api/oauth/callback", get(oauth_callback))
+        .route("/api/oauth/status/{flow_id}", get(oauth_status))
         .route(
             "/api/oauth/settings",
             get(get_oauth_settings).put(update_oauth_settings),
@@ -1130,38 +1133,77 @@ async fn oauth_start(
     let Ok(cookie_nonce) = generate_random_token() else {
         return json_error(StatusCode::INTERNAL_SERVER_ERROR, "随机数生成失败");
     };
+    let Ok(flow_id) = generate_random_token() else {
+        return json_error(StatusCode::INTERNAL_SERVER_ERROR, "随机数生成失败");
+    };
     let redirect_uri = format!("{}/api/oauth/callback", state.config.server.public_base_url);
     let pkce = generate_pkce_pair();
     let authorize_url = build_authorize_url(endpoint, &client_id, &redirect_uri, &pkce);
     {
-        let Ok(mut guard) = state.oauth_flows.lock() else {
-            return json_error(StatusCode::INTERNAL_SERVER_ERROR, "oauth state lock error");
+        let Ok(mut status_guard) = state.oauth_statuses.lock() else {
+            return json_error(StatusCode::INTERNAL_SERVER_ERROR, "oauth status lock error");
         };
-        guard.retain(|_, f| f.created_at.elapsed().as_secs() < 600);
-        if guard.len() >= MAX_MAILBOX_OAUTH_ENTRIES {
+        status_guard.retain(|_, s| s.created_at.elapsed().as_secs() < 600);
+        if status_guard.len() >= MAX_MAILBOX_OAUTH_ENTRIES {
             return json_error(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "当前授权请求过多，请稍后再试",
             );
         }
-        guard.insert(
-            pkce.state,
-            PendingOAuthFlow {
-                user_id: auth.user.id,
-                cookie_nonce: cookie_nonce.clone(),
-                provider,
-                client_id,
-                used_shared_client,
-                client_secret: req.client_secret.filter(|s| !s.is_empty()),
-                redirect_uri: redirect_uri.clone(),
-                verifier: pkce.verifier,
+        status_guard.insert(
+            flow_id.clone(),
+            OAuthFlowStatus {
+                user_id: auth.user.id.clone(),
+                status: "pending",
+                result_id: None,
+                provider: provider.clone(),
+                message: String::new(),
                 created_at: Instant::now(),
             },
+        );
+    }
+    let inserted_flow = {
+        let Ok(mut guard) = state.oauth_flows.lock() else {
+            if let Ok(mut status_guard) = state.oauth_statuses.lock() {
+                status_guard.remove(&flow_id);
+            }
+            return json_error(StatusCode::INTERNAL_SERVER_ERROR, "oauth state lock error");
+        };
+        guard.retain(|_, f| f.created_at.elapsed().as_secs() < 600);
+        if guard.len() >= MAX_MAILBOX_OAUTH_ENTRIES {
+            false
+        } else {
+            guard.insert(
+                pkce.state,
+                PendingOAuthFlow {
+                    flow_id: flow_id.clone(),
+                    user_id: auth.user.id,
+                    cookie_nonce: cookie_nonce.clone(),
+                    provider,
+                    client_id,
+                    used_shared_client,
+                    client_secret: req.client_secret.filter(|s| !s.is_empty()),
+                    redirect_uri: redirect_uri.clone(),
+                    verifier: pkce.verifier,
+                    created_at: Instant::now(),
+                },
+            );
+            true
+        }
+    };
+    if !inserted_flow {
+        if let Ok(mut status_guard) = state.oauth_statuses.lock() {
+            status_guard.remove(&flow_id);
+        }
+        return json_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "当前授权请求过多，请稍后再试",
         );
     }
     let mut resp = (
         StatusCode::OK,
         Json(json!({
+            "flow_id": flow_id,
             "authorize_url": authorize_url,
             "redirect_uri": redirect_uri,
         })),
@@ -1179,6 +1221,57 @@ struct OAuthCallbackQuery {
     code: Option<String>,
     state: Option<String>,
     error: Option<String>,
+}
+
+fn set_oauth_flow_status(
+    state: &AppState,
+    flow_id: &str,
+    status: &'static str,
+    result_id: Option<String>,
+    message: String,
+) {
+    if let Ok(mut guard) = state.oauth_statuses.lock()
+        && let Some(entry) = guard.get_mut(flow_id)
+    {
+        entry.status = status;
+        entry.result_id = result_id;
+        entry.message = message;
+        entry.created_at = Instant::now();
+    }
+}
+
+async fn oauth_status(
+    State(state): State<Arc<AppState>>,
+    auth: AuthContext,
+    Path(flow_id): Path<String>,
+) -> Response {
+    let Ok(mut guard) = state.oauth_statuses.lock() else {
+        return json_error(StatusCode::INTERNAL_SERVER_ERROR, "oauth status lock error");
+    };
+    guard.retain(|_, s| s.created_at.elapsed().as_secs() < 600);
+    let Some(entry) = guard.get(&flow_id) else {
+        return json_error(StatusCode::NOT_FOUND, "授权状态不存在或已过期");
+    };
+    if entry.user_id != auth.user.id {
+        return json_error(StatusCode::NOT_FOUND, "授权状态不存在或已过期");
+    }
+    if entry.status == "pending" {
+        return (StatusCode::OK, Json(json!({ "status": "pending" }))).into_response();
+    }
+    let Some(done) = guard.remove(&flow_id) else {
+        return json_error(StatusCode::NOT_FOUND, "授权状态不存在或已过期");
+    };
+    (
+        StatusCode::OK,
+        Json(json!({
+            "status": done.status,
+            "ok": done.status == "succeeded",
+            "result_id": done.result_id,
+            "provider": done.provider,
+            "message": done.message,
+        })),
+    )
+        .into_response()
 }
 
 fn oauth_html_response(status: StatusCode, title: &str, message: &str) -> Response {
@@ -1272,13 +1365,15 @@ async fn oauth_callback(
         ));
     }
     if flow.created_at.elapsed().as_secs() > 600 {
+        let msg = "OAuth2 授权超时，请重新发起".to_owned();
+        set_oauth_flow_status(&state, &flow.flow_id, "failed", None, msg.clone());
         state.emit_to(
             flow.user_id.clone(),
             ServerEvent::OAuthFinished {
                 ok: false,
                 result_id: None,
                 provider: flow.provider,
-                message: "OAuth2 授权超时，请重新发起".into(),
+                message: msg,
             },
         );
         return oauth_html_response(
@@ -1289,6 +1384,7 @@ async fn oauth_callback(
     }
     if let Some(err) = q.error {
         let msg = format!("OAuth2 服务商返回错误：{err}");
+        set_oauth_flow_status(&state, &flow.flow_id, "failed", None, msg.clone());
         state.emit_to(
             flow.user_id.clone(),
             ServerEvent::OAuthFinished {
@@ -1345,13 +1441,21 @@ async fn oauth_callback(
                     },
                 );
             }
+            let ok_msg = "OAuth2 授权成功，可测试连接或保存账号".to_owned();
+            set_oauth_flow_status(
+                &state,
+                &flow.flow_id,
+                "succeeded",
+                Some(result_id.clone()),
+                ok_msg.clone(),
+            );
             state.emit_to(
                 owner_uid,
                 ServerEvent::OAuthFinished {
                     ok: true,
                     result_id: Some(result_id),
                     provider: flow.provider,
-                    message: "OAuth2 授权成功，可测试连接或保存账号".into(),
+                    message: ok_msg,
                 },
             );
             clear(oauth_html_response(
@@ -1362,6 +1466,7 @@ async fn oauth_callback(
         }
         Err(e) => {
             let msg = format!("换取令牌失败：{e}");
+            set_oauth_flow_status(&state, &flow.flow_id, "failed", None, msg.clone());
             state.emit_to(
                 flow.user_id,
                 ServerEvent::OAuthFinished {

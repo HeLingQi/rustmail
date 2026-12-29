@@ -59,6 +59,7 @@ pub enum ServerEvent {
         ok: bool,
         message: String,
     },
+    #[serde(rename = "oauth_finished")]
     OAuthFinished {
         ok: bool,
         result_id: Option<String>,
@@ -81,6 +82,7 @@ pub struct PendingLoginTicket {
 }
 
 pub struct PendingOAuthFlow {
+    pub flow_id: String,
     pub user_id: String,
     pub cookie_nonce: String,
     pub provider: String,
@@ -104,6 +106,15 @@ pub struct CompletedOAuthResult {
     pub created_at: Instant,
 }
 
+pub struct OAuthFlowStatus {
+    pub user_id: String,
+    pub status: &'static str,
+    pub result_id: Option<String>,
+    pub provider: String,
+    pub message: String,
+    pub created_at: Instant,
+}
+
 pub struct AppState {
     pub config: ServerConfig,
     pub paths: AppPaths,
@@ -118,6 +129,7 @@ pub struct AppState {
     pub campaign_cancels: Mutex<HashMap<String, Arc<AtomicBool>>>,
     pub oauth_flows: Mutex<HashMap<String, PendingOAuthFlow>>,
     pub oauth_results: Mutex<HashMap<String, CompletedOAuthResult>>,
+    pub oauth_statuses: Mutex<HashMap<String, OAuthFlowStatus>>,
     pub sync_interval_secs: std::sync::atomic::AtomicU64,
     pub tracking_enabled: std::sync::atomic::AtomicBool,
     pub tracking_secret: Mutex<String>,
@@ -163,5 +175,22 @@ impl AppState {
             .lock()
             .map(|g| g.clone())
             .unwrap_or_default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn server_event_oauth_finished_serializes_with_expected_type_tag() {
+        let v = serde_json::to_value(ServerEvent::OAuthFinished {
+            ok: true,
+            result_id: Some("oa-123".into()),
+            provider: "outlook".into(),
+            message: "ok".into(),
+        })
+        .unwrap();
+        assert_eq!(v["type"], "oauth_finished");
     }
 }

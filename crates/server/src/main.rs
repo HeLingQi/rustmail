@@ -211,6 +211,7 @@ async fn main() {
         campaign_cancels: Mutex::new(HashMap::new()),
         oauth_flows: Mutex::new(HashMap::new()),
         oauth_results: Mutex::new(HashMap::new()),
+        oauth_statuses: Mutex::new(HashMap::new()),
         sync_interval_secs: AtomicU64::new(sync_interval_secs),
         tracking_enabled: AtomicBool::new(tracking_enabled),
         tracking_secret: Mutex::new(tracking_secret),
