@@ -59,6 +59,33 @@ fn encrypted_settings_hide_secrets_at_rest_and_reject_wrong_key() {
     assert!(db.load_tracker_config_secure(Some(&wrong_key)).is_err());
     assert!(db.load_ai_settings_secure(Some(&wrong_key)).is_err());
 
+    let mut oauth_cfg = rustmail_core::model::MailboxOAuthSettings::default();
+    oauth_cfg.outlook.client_id = "ms-client-id-1".into();
+    oauth_cfg.outlook.client_secret = "TOP_SECRET_MS_OAUTH_SECRET".into();
+    oauth_cfg.gmail.client_id = "google-client-id-1".into();
+    oauth_cfg.gmail.client_secret = "TOP_SECRET_GOOGLE_OAUTH_SECRET".into();
+    db.save_mailbox_oauth_settings_secure(&oauth_cfg, Some(&key))
+        .unwrap();
+
+    let oauth_raw: String = conn
+        .query_row(
+            "SELECT value FROM app_settings WHERE key = 'mailbox_oauth_settings'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(oauth_raw.starts_with("vault:v1:"));
+    assert!(!oauth_raw.contains("TOP_SECRET_MS_OAUTH_SECRET"));
+    assert!(!oauth_raw.contains("TOP_SECRET_GOOGLE_OAUTH_SECRET"));
+    assert_eq!(
+        db.load_mailbox_oauth_settings_secure(Some(&key)).unwrap(),
+        oauth_cfg
+    );
+    assert!(
+        db.load_mailbox_oauth_settings_secure(Some(&wrong_key))
+            .is_err()
+    );
+
     let _ = std::fs::remove_dir_all(&dir);
 }
 

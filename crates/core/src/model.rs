@@ -270,6 +270,73 @@ impl Drop for AccountSecret {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SharedOAuthClient {
+    #[serde(default)]
+    pub client_id: String,
+    #[serde(default)]
+    pub client_secret: String,
+}
+
+impl Drop for SharedOAuthClient {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.client_secret.zeroize();
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MailboxOAuthSettings {
+    #[serde(default)]
+    pub outlook: SharedOAuthClient,
+    #[serde(default)]
+    pub gmail: SharedOAuthClient,
+}
+
+impl MailboxOAuthSettings {
+    pub fn configured_for(&self, provider: &str) -> Option<&SharedOAuthClient> {
+        let client = match provider.trim().to_ascii_lowercase().as_str() {
+            "outlook" => &self.outlook,
+            "gmail" => &self.gmail,
+            _ => return None,
+        };
+        (!client.client_id.trim().is_empty()).then_some(client)
+    }
+
+    pub fn with_env_fallback(mut self) -> Self {
+        if self.outlook.client_id.trim().is_empty()
+            && let Some(cid) =
+                first_non_empty_env(&["MICROSOFT_OAUTH_CLIENT_ID", "OUTLOOK_OAUTH_CLIENT_ID"])
+        {
+            self.outlook.client_id = cid;
+            if let Some(sec) = first_non_empty_env(&[
+                "MICROSOFT_OAUTH_CLIENT_SECRET",
+                "OUTLOOK_OAUTH_CLIENT_SECRET",
+            ]) {
+                self.outlook.client_secret = sec;
+            }
+        }
+        if self.gmail.client_id.trim().is_empty()
+            && let Some(cid) = first_non_empty_env(&["GOOGLE_OAUTH_CLIENT_ID"])
+        {
+            self.gmail.client_id = cid;
+            if let Some(sec) = first_non_empty_env(&["GOOGLE_OAUTH_CLIENT_SECRET"]) {
+                self.gmail.client_secret = sec;
+            }
+        }
+        self
+    }
+}
+
+fn first_non_empty_env(names: &[&str]) -> Option<String> {
+    names.iter().find_map(|name| {
+        std::env::var(name)
+            .ok()
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty())
+    })
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Signature {
     pub id: String,

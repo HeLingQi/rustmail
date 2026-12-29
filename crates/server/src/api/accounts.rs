@@ -10,12 +10,13 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::Utc;
-use rustmail_core::model::{AccountAuthMode, AccountConfig, AccountSecret};
+use rustmail_core::model::{AccountAuthMode, AccountConfig, AccountSecret, MailboxOAuthSettings};
 use rustmail_proto::oauth::{
     build_authorize_url, endpoint_for_provider, exchange_code, generate_pkce_pair,
 };
 use rustmail_proto::service::{
-    decrypt_account_secret_for, encrypt_account_secret_for, test_account_connection,
+    decrypt_account_secret_for, encrypt_account_secret_for, refresh_oauth_secret_if_needed,
+    test_account_connection,
 };
 use rustmail_proto::{
     PROVIDER_PRESETS, ProviderPreset, TlsMode, match_preset_for_email, match_preset_for_mx,
@@ -25,7 +26,7 @@ use serde_json::json;
 use uuid::Uuid;
 
 use crate::auth::{
-    AuthContext, MAILBOX_OAUTH_COOKIE_NAME, build_clear_mailbox_oauth_cookie,
+    AdminContext, AuthContext, MAILBOX_OAUTH_COOKIE_NAME, build_clear_mailbox_oauth_cookie,
     build_mailbox_oauth_cookie, constant_time_eq, extract_cookie, generate_random_token,
     json_error, set_cookie_header,
 };
@@ -46,6 +47,10 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/api/accounts/{id}/sync", post(trigger_sync_one))
         .route("/api/oauth/start", post(oauth_start))
         .route("/api/oauth/callback", get(oauth_callback))
+        .route(
+            "/api/oauth/settings",
+            get(get_oauth_settings).put(update_oauth_settings),
+        )
 }
 
 #[derive(Serialize)]
@@ -226,7 +231,7 @@ fn preset_auth_guides(id: &str) -> PresetAuthGuidesDto {
                 steps: &[
                     "进入 Microsoft 账户「安全」下的「高级安全选项」",
                     "确认已开启双重验证，创建新的「应用密码」并填入下方",
-                    "个人版 Outlook 若已停用基础认证，请切回「OAuth2 安全授权」",
+                    "注意：微软已对所有个人邮箱（@live.com / @outlook.com / @hotmail.com）停用应用密码，个人邮箱请切回「OAuth2 安全授权」",
                 ],
                 help_url: "https://account.live.com/proofs/manage/additional",
                 help_label: "前往 Microsoft 安全中心管理应用密码",
@@ -473,11 +478,31 @@ async fn discover_account(_auth: AuthContext, Json(req): Json<DiscoverAccountReq
 async fn list_presets(State(state): State<Arc<AppState>>, _auth: AuthContext) -> Response {
     let presets: Vec<PresetDto> = PROVIDER_PRESETS.iter().map(preset_to_dto).collect();
     let oauth_redirect_uri = format!("{}/api/oauth/callback", state.config.server.public_base_url);
+    let st = state.clone();
+    let (outlook_ready, gmail_ready) = tokio::task::spawn_blocking(move || {
+        let mk = st.master_key();
+        let settings = st
+            .open_db()
+            .ok()
+            .and_then(|db| db.load_mailbox_oauth_settings_secure(Some(&mk)).ok())
+            .unwrap_or_default()
+            .with_env_fallback();
+        (
+            settings.configured_for("outlook").is_some(),
+            settings.configured_for("gmail").is_some(),
+        )
+    })
+    .await
+    .unwrap_or((false, false));
     (
         StatusCode::OK,
         Json(json!({
             "presets": presets,
             "oauth_redirect_uri": oauth_redirect_uri,
+            "shared_oauth": {
+                "outlook": outlook_ready,
+                "gmail": gmail_ready,
+            },
         })),
     )
         .into_response()
@@ -686,6 +711,20 @@ async fn save_account_inner(
             config.auth_mode = AccountAuthMode::OAuth2;
             config.oauth_provider = Some(oauth.provider);
             config.oauth_client_id = Some(oauth.client_id);
+            if oauth.used_shared_client {
+                config.oauth_client_id = None;
+                next_secret.oauth_client_secret = None;
+            }
+            touched_secret = true;
+        }
+        if config.auth_mode == AccountAuthMode::OAuth2
+            && config
+                .oauth_client_id
+                .as_deref()
+                .is_none_or(|s| s.trim().is_empty())
+            && next_secret.oauth_client_secret.is_some()
+        {
+            next_secret.oauth_client_secret = None;
             touched_secret = true;
         }
 
@@ -813,13 +852,82 @@ async fn test_connection(
     {
         return json_error(StatusCode::NOT_FOUND, "账号不存在");
     }
-    let resolved = match resolve_test_secret(&state, req.account_id.as_deref(), &req.config, secret)
+    let mut resolved =
+        match resolve_test_secret(&state, req.account_id.as_deref(), &req.config, secret) {
+            Ok(s) => s,
+            Err(e) => {
+                return (StatusCode::OK, Json(json!({ "ok": false, "message": e })))
+                    .into_response();
+            }
+        };
+    if req.config.auth_mode == AccountAuthMode::OAuth2
+        && req
+            .oauth_result_id
+            .as_deref()
+            .is_none_or(|s| s.trim().is_empty())
+        && let Some(acc_id) = req.account_id.as_deref().filter(|s| !s.trim().is_empty())
+        && resolved
+            .oauth_refresh_token
+            .as_deref()
+            .is_some_and(|s| !s.is_empty())
     {
-        Ok(s) => s,
-        Err(e) => {
-            return (StatusCode::OK, Json(json!({ "ok": false, "message": e }))).into_response();
+        let mk = state.master_key();
+        let (provider_matches, shared_client) =
+            match state.open_db() {
+                Ok(db) => {
+                    let matches = db.get_account_full(acc_id).ok().flatten().is_some_and(
+                        |(_, saved_cfg, _)| saved_cfg.oauth_provider == req.config.oauth_provider,
+                    );
+                    let shared = if matches {
+                        req.config.oauth_provider.as_deref().and_then(|provider| {
+                            let settings = db
+                                .load_mailbox_oauth_settings_secure(Some(&mk))
+                                .unwrap_or_default()
+                                .with_env_fallback();
+                            settings.configured_for(provider).cloned()
+                        })
+                    } else {
+                        None
+                    };
+                    (matches, shared)
+                }
+                Err(_) => (false, None),
+            };
+        if !provider_matches {
+            return (
+                StatusCode::OK,
+                Json(json!({ "ok": false, "message": "修改 OAuth2 服务商时，请重新发起授权" })),
+            )
+                .into_response();
         }
-    };
+        match refresh_oauth_secret_if_needed(
+            &req.config,
+            &mk,
+            acc_id,
+            &auth.user.id,
+            resolved,
+            shared_client.as_ref(),
+            None,
+        )
+        .await
+        {
+            Ok((updated, new_cred)) => {
+                resolved = updated;
+                if let Some(enc) = new_cred
+                    && let Ok(db) = state.open_db()
+                {
+                    let _ = db.update_account_credential_ref(acc_id, &enc);
+                }
+            }
+            Err(err) => {
+                return (
+                    StatusCode::OK,
+                    Json(json!({ "ok": false, "message": err.to_string() })),
+                )
+                    .into_response();
+            }
+        }
+    }
     match test_account_connection(&req.config, &resolved).await {
         Ok(message) => (
             StatusCode::OK,
@@ -880,9 +988,102 @@ async fn trigger_sync_all(State(state): State<Arc<AppState>>, auth: AuthContext)
 }
 
 #[derive(Debug, Deserialize)]
+struct ProviderOAuthInput {
+    #[serde(default)]
+    client_id: String,
+    #[serde(default)]
+    client_secret: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct UpdateMailboxOAuthSettingsRequest {
+    outlook: Option<ProviderOAuthInput>,
+    gmail: Option<ProviderOAuthInput>,
+}
+
+async fn get_oauth_settings(State(state): State<Arc<AppState>>, _admin: AdminContext) -> Response {
+    let redirect_uri = format!("{}/api/oauth/callback", state.config.server.public_base_url);
+    let res = tokio::task::spawn_blocking(move || {
+        let mk = state.master_key();
+        let db = state.open_db()?;
+        let cfg = db
+            .load_mailbox_oauth_settings_secure(Some(&mk))
+            .map_err(|e| e.to_string())?
+            .with_env_fallback();
+        Ok::<_, String>(json!({
+            "redirect_uri": redirect_uri,
+            "outlook": {
+                "client_id": cfg.outlook.client_id,
+                "has_client_secret": !cfg.outlook.client_secret.is_empty(),
+            },
+            "gmail": {
+                "client_id": cfg.gmail.client_id,
+                "has_client_secret": !cfg.gmail.client_secret.is_empty(),
+            },
+        }))
+    })
+    .await;
+    match res {
+        Ok(Ok(payload)) => (StatusCode::OK, Json(payload)).into_response(),
+        _ => json_error(StatusCode::INTERNAL_SERVER_ERROR, "读取 OAuth2 配置失败"),
+    }
+}
+
+fn apply_provider_oauth_input(
+    target: &mut rustmail_core::model::SharedOAuthClient,
+    input: ProviderOAuthInput,
+) {
+    let cid = input.client_id.trim().to_owned();
+    if cid.is_empty() {
+        target.client_id.clear();
+        target.client_secret.clear();
+        return;
+    }
+    target.client_id = cid;
+    if let Some(sec) = input
+        .client_secret
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        target.client_secret = sec.to_owned();
+    }
+}
+
+async fn update_oauth_settings(
+    State(state): State<Arc<AppState>>,
+    _admin: AdminContext,
+    Json(req): Json<UpdateMailboxOAuthSettingsRequest>,
+) -> Response {
+    let res = tokio::task::spawn_blocking(move || {
+        let mk = state.master_key();
+        let db = state.open_db()?;
+        let mut cfg: MailboxOAuthSettings = db
+            .load_mailbox_oauth_settings_secure(Some(&mk))
+            .unwrap_or_default()
+            .with_env_fallback();
+        if let Some(outlook) = req.outlook {
+            apply_provider_oauth_input(&mut cfg.outlook, outlook);
+        }
+        if let Some(gmail) = req.gmail {
+            apply_provider_oauth_input(&mut cfg.gmail, gmail);
+        }
+        db.save_mailbox_oauth_settings_secure(&cfg, Some(&mk))
+            .map_err(|e| e.to_string())
+    })
+    .await;
+    match res {
+        Ok(Ok(())) => (StatusCode::OK, Json(json!({ "ok": true }))).into_response(),
+        Ok(Err(e)) => json_error(StatusCode::BAD_REQUEST, e),
+        Err(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "保存 OAuth2 配置失败"),
+    }
+}
+
+#[derive(Debug, Deserialize)]
 struct OAuthStartRequest {
     provider: String,
-    client_id: String,
+    #[serde(default)]
+    client_id: Option<String>,
     #[serde(default)]
     client_secret: Option<String>,
 }
@@ -890,7 +1091,7 @@ struct OAuthStartRequest {
 async fn oauth_start(
     State(state): State<Arc<AppState>>,
     auth: AuthContext,
-    Json(req): Json<OAuthStartRequest>,
+    Json(mut req): Json<OAuthStartRequest>,
 ) -> Response {
     let provider = req.provider.trim().to_ascii_lowercase();
     let Some(endpoint) = endpoint_for_provider(&provider) else {
@@ -899,10 +1100,33 @@ async fn oauth_start(
             format!("不支持的 OAuth2 提供商：{provider}"),
         );
     };
-    let client_id = req.client_id.trim().to_owned();
-    if client_id.is_empty() {
-        return json_error(StatusCode::BAD_REQUEST, "请填写 OAuth2 Client ID");
-    }
+    let (client_id, used_shared_client) = match req
+        .client_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(custom_id) => (custom_id.to_owned(), false),
+        None => {
+            let mk = state.master_key();
+            let shared = state
+                .open_db()
+                .ok()
+                .and_then(|db| db.load_mailbox_oauth_settings_secure(Some(&mk)).ok())
+                .unwrap_or_default()
+                .with_env_fallback()
+                .configured_for(&provider)
+                .cloned();
+            let Some(sc) = shared else {
+                return json_error(
+                    StatusCode::BAD_REQUEST,
+                    "尚未配置该服务商的平台共用 OAuth2 凭据，请先由管理员在「系统设置」中配置或展开填写自定义 Client ID",
+                );
+            };
+            req.client_secret = (!sc.client_secret.is_empty()).then(|| sc.client_secret.clone());
+            (sc.client_id.trim().to_owned(), true)
+        }
+    };
     let Ok(cookie_nonce) = generate_random_token() else {
         return json_error(StatusCode::INTERNAL_SERVER_ERROR, "随机数生成失败");
     };
@@ -927,6 +1151,7 @@ async fn oauth_start(
                 cookie_nonce: cookie_nonce.clone(),
                 provider,
                 client_id,
+                used_shared_client,
                 client_secret: req.client_secret.filter(|s| !s.is_empty()),
                 redirect_uri: redirect_uri.clone(),
                 verifier: pkce.verifier,
@@ -1111,6 +1336,7 @@ async fn oauth_callback(
                         user_id: flow.user_id,
                         provider: flow.provider.clone(),
                         client_id: flow.client_id,
+                        used_shared_client: flow.used_shared_client,
                         client_secret: flow.client_secret,
                         access_token: tok.access_token,
                         refresh_token: tok.refresh_token,

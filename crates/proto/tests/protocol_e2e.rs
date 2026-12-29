@@ -1018,6 +1018,170 @@ async fn oauth2_expired_token_auto_refreshes_and_persists_to_vault() {
 }
 
 #[tokio::test]
+async fn shared_oauth_client_refreshes_and_rotates_secret_dynamically() {
+    rustmail_proto::tls::set_allow_private_hosts(true);
+    use rustmail_core::model::MailboxOAuthSettings;
+    use rustmail_proto::service::{decrypt_account_secret_for, ensure_valid_account_secret};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let captured = Arc::new(Mutex::new(Vec::<String>::new()));
+    let captured_srv = captured.clone();
+    tokio::spawn(async move {
+        for idx in 1..=3 {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                captured_srv
+                    .lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&buf[..n]).into_owned());
+                let body = format!(
+                    r#"{{"access_token":"SHARED_ACC_{idx}","refresh_token":"SHARED_REF_{idx}","expires_in":3600,"token_type":"Bearer"}}"#
+                );
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        }
+    });
+
+    let db = MailDb::open_in_memory().unwrap();
+    let key = MasterKey::from_bytes([23u8; 32]);
+    let mut shared = MailboxOAuthSettings::default();
+    shared.outlook.client_id = "shared-ms-cid".into();
+    shared.outlook.client_secret = "secret-v1".into();
+    db.save_mailbox_oauth_settings_secure(&shared, Some(&key))
+        .unwrap();
+
+    let cfg = AccountConfig {
+        protocol: AccountProtocol::Imap,
+        imap_host: "outlook.office365.com".into(),
+        imap_port: 993,
+        imap_tls: TlsSecurity::ImplicitTls,
+        pop3_host: String::new(),
+        pop3_port: 995,
+        pop3_tls: TlsSecurity::ImplicitTls,
+        smtp_host: "smtp.office365.com".into(),
+        smtp_port: 587,
+        smtp_tls: TlsSecurity::StartTls,
+        username: "user@live.com".into(),
+        auth_mode: AccountAuthMode::OAuth2,
+        keep_on_server: true,
+        oauth_provider: Some("outlook".into()),
+        oauth_client_id: None,
+    };
+    let expired = AccountSecret {
+        password: None,
+        oauth_access_token: Some("expired-tok".into()),
+        oauth_refresh_token: Some("old-ref".into()),
+        oauth_expires_at: Some(chrono::Utc::now().timestamp() - 10),
+        oauth_client_secret: None,
+    };
+    let cred = encrypt_account_secret(&key, &expired).unwrap();
+    db.save_account_full(
+        "acc-shared-oauth",
+        "Live",
+        "user@live.com",
+        &cfg,
+        Some(&cred),
+        true,
+        100,
+    )
+    .unwrap();
+
+    let token_url = format!("http://127.0.0.1:{port}/token");
+    let first = ensure_valid_account_secret(
+        &db,
+        "acc-shared-oauth",
+        &cfg,
+        &key,
+        expired,
+        Some(&token_url),
+    )
+    .await
+    .unwrap();
+    assert_eq!(first.oauth_access_token.as_deref(), Some("SHARED_ACC_1"));
+    assert_eq!(first.oauth_client_secret, None);
+
+    // Rotate platform secret and expire the account token again.
+    shared.outlook.client_secret = "secret-v2".into();
+    db.save_mailbox_oauth_settings_secure(&shared, Some(&key))
+        .unwrap();
+    let mut expired_again = first;
+    expired_again.oauth_expires_at = Some(chrono::Utc::now().timestamp() - 10);
+    let second = ensure_valid_account_secret(
+        &db,
+        "acc-shared-oauth",
+        &cfg,
+        &key,
+        expired_again,
+        Some(&token_url),
+    )
+    .await
+    .unwrap();
+    assert_eq!(second.oauth_access_token.as_deref(), Some("SHARED_ACC_2"));
+
+    let (_, _, stored_cred) = db.get_account_full("acc-shared-oauth").unwrap().unwrap();
+    let decrypted = decrypt_account_secret_for(
+        &key,
+        stored_cred.as_deref().unwrap(),
+        "acc-shared-oauth",
+        "",
+    )
+    .unwrap();
+    assert_eq!(decrypted.oauth_client_secret, None);
+    {
+        let reqs = captured.lock().unwrap();
+        assert_eq!(reqs.len(), 2);
+        assert!(reqs[0].contains("client_id=shared-ms-cid"));
+        assert!(reqs[0].contains("client_secret=secret-v1"));
+        assert!(reqs[1].contains("client_id=shared-ms-cid"));
+        assert!(reqs[1].contains("client_secret=secret-v2"));
+    }
+
+    // Legacy account storing the same client_id and a stale client_secret must prefer the rotated platform secret.
+    let mut legacy_cfg = cfg;
+    legacy_cfg.oauth_client_id = Some("shared-ms-cid".into());
+    let legacy_expired = AccountSecret {
+        password: None,
+        oauth_access_token: Some("expired-legacy".into()),
+        oauth_refresh_token: Some("legacy-ref".into()),
+        oauth_expires_at: Some(chrono::Utc::now().timestamp() - 10),
+        oauth_client_secret: Some("stale-old-secret".into()),
+    };
+    let legacy_cred = encrypt_account_secret(&key, &legacy_expired).unwrap();
+    db.save_account_full(
+        "acc-legacy-same-cid",
+        "Legacy Live",
+        "legacy@live.com",
+        &legacy_cfg,
+        Some(&legacy_cred),
+        true,
+        101,
+    )
+    .unwrap();
+    let third = ensure_valid_account_secret(
+        &db,
+        "acc-legacy-same-cid",
+        &legacy_cfg,
+        &key,
+        legacy_expired,
+        Some(&token_url),
+    )
+    .await
+    .unwrap();
+    assert_eq!(third.oauth_access_token.as_deref(), Some("SHARED_ACC_3"));
+    let reqs = captured.lock().unwrap();
+    assert_eq!(reqs.len(), 3);
+    assert!(reqs[2].contains("client_id=shared-ms-cid"));
+    assert!(reqs[2].contains("client_secret=secret-v2"));
+    assert!(!reqs[2].contains("stale-old-secret"));
+}
+
+#[tokio::test]
 async fn imap_move_create_mailbox_expunge_and_bcc_envelope() {
     rustmail_proto::tls::set_allow_private_hosts(true);
     use rustmail_proto::imap::{ImapAuth, ImapClient};

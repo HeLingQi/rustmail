@@ -65,6 +65,11 @@ export interface ProviderPreset {
   }
 }
 
+export interface SharedOAuthAvailability {
+  outlook: boolean
+  gmail: boolean
+}
+
 export interface DiscoverAccountResponse {
   detected_by: 'domain' | 'mx' | 'heuristic'
   mx_host: string | null

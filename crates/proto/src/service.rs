@@ -132,6 +132,19 @@ pub async fn test_account_connection(
     }
 }
 
+fn load_shared_oauth_client(
+    db: &MailDb,
+    key: &MasterKey,
+    config: &AccountConfig,
+) -> Option<rustmail_core::model::SharedOAuthClient> {
+    let provider = config.oauth_provider.as_deref()?;
+    let settings = db
+        .load_mailbox_oauth_settings_secure(Some(key))
+        .unwrap_or_default()
+        .with_env_fallback();
+    settings.configured_for(provider).cloned()
+}
+
 /// Refreshes an expired OAuth2 access token if needed and returns `(secret, Option<new_encrypted_cred>)`
 /// so callers never hold `&MailDb` (which is `!Sync`) across an `.await` point.
 pub async fn refresh_oauth_secret_if_needed(
@@ -140,6 +153,7 @@ pub async fn refresh_oauth_secret_if_needed(
     account_id: &str,
     owner_user_id: &str,
     mut secret: AccountSecret,
+    shared_client: Option<&rustmail_core::model::SharedOAuthClient>,
     token_url_override: Option<&str>,
 ) -> Result<(AccountSecret, Option<String>), ProtoError> {
     if config.auth_mode != AccountAuthMode::OAuth2 {
@@ -161,11 +175,38 @@ pub async fn refresh_oauth_secret_if_needed(
         .ok_or_else(|| {
             ProtoError::Auth("OAuth2 access token expired and no refresh token".into())
         })?;
-    let client_id = config
+    let custom_client_id = config
         .oauth_client_id
         .as_deref()
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| ProtoError::Auth("OAuth2 missing client_id for token refresh".into()))?;
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let (client_id, client_secret) = match custom_client_id {
+        Some(cid) => {
+            let sec = shared_client
+                .filter(|sc| sc.client_id.trim() == cid && !sc.client_secret.is_empty())
+                .map(|sc| sc.client_secret.as_str())
+                .or_else(|| {
+                    secret
+                        .oauth_client_secret
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                });
+            (cid, sec)
+        }
+        None => {
+            let sc = shared_client.ok_or_else(|| {
+                ProtoError::Auth("OAuth2 missing client_id for token refresh".into())
+            })?;
+            let cid = sc.client_id.trim();
+            if cid.is_empty() {
+                return Err(ProtoError::Auth(
+                    "OAuth2 missing client_id for token refresh".into(),
+                ));
+            }
+            let sec = (!sc.client_secret.is_empty()).then_some(sc.client_secret.as_str());
+            (cid, sec)
+        }
+    };
     let token_url = token_url_override
         .or_else(|| {
             config
@@ -176,13 +217,9 @@ pub async fn refresh_oauth_secret_if_needed(
         })
         .ok_or_else(|| ProtoError::Auth("OAuth2 unsupported provider for token refresh".into()))?;
 
-    let tok = crate::oauth::refresh_access_token(
-        token_url,
-        client_id,
-        secret.oauth_client_secret.as_deref(),
-        refresh_token,
-    )
-    .await?;
+    let tok =
+        crate::oauth::refresh_access_token(token_url, client_id, client_secret, refresh_token)
+            .await?;
     secret.oauth_access_token = Some(tok.access_token);
     if let Some(new_ref) = tok.refresh_token.filter(|s| !s.is_empty()) {
         secret.oauth_refresh_token = Some(new_ref);
@@ -205,9 +242,17 @@ pub async fn ensure_valid_account_secret(
         .ok()
         .flatten()
         .unwrap_or_default();
-    let (updated, encrypted) =
-        refresh_oauth_secret_if_needed(config, key, account_id, &owner, secret, token_url_override)
-            .await?;
+    let shared_client = load_shared_oauth_client(db, key, config);
+    let (updated, encrypted) = refresh_oauth_secret_if_needed(
+        config,
+        key,
+        account_id,
+        &owner,
+        secret,
+        shared_client.as_ref(),
+        token_url_override,
+    )
+    .await?;
     if let Some(enc) = encrypted {
         db.update_account_credential_ref(account_id, &enc)
             .map_err(|e| ProtoError::Protocol(e.to_string()))?;
@@ -245,7 +290,7 @@ pub async fn idle_once_for_account(
     max_wait: Duration,
     stop: &AtomicBool,
 ) -> Result<Option<IdleEvent>, ProtoError> {
-    let (config, cred_ref, owner_uid) = {
+    let (config, cred_ref, owner_uid, shared_client) = {
         let db = MailDb::open(db_path).map_err(|e| ProtoError::Protocol(e.to_string()))?;
         let Some((_, config, Some(cred_ref))) = db
             .get_account_full(account_id)
@@ -258,15 +303,23 @@ pub async fn idle_once_for_account(
             .ok()
             .flatten()
             .unwrap_or_default();
-        (config, cred_ref, owner_uid)
+        let shared_client = load_shared_oauth_client(&db, key, &config);
+        (config, cred_ref, owner_uid, shared_client)
     };
     if config.protocol != AccountProtocol::Imap {
         return Ok(None);
     }
     let raw_secret = decrypt_account_secret_for(key, &cred_ref, account_id, &owner_uid)?;
-    let (secret, updated_cred) =
-        refresh_oauth_secret_if_needed(&config, key, account_id, &owner_uid, raw_secret, None)
-            .await?;
+    let (secret, updated_cred) = refresh_oauth_secret_if_needed(
+        &config,
+        key,
+        account_id,
+        &owner_uid,
+        raw_secret,
+        shared_client.as_ref(),
+        None,
+    )
+    .await?;
     if let Some(enc) = updated_cred {
         let db = MailDb::open(db_path).map_err(|e| ProtoError::Protocol(e.to_string()))?;
         db.update_account_credential_ref(account_id, &enc)
@@ -513,9 +566,17 @@ pub async fn send_draft_for_account(
             ));
         }
     };
-    let (secret, updated_cred) =
-        refresh_oauth_secret_if_needed(&config, key, account_id, &owner_uid, raw_secret, None)
-            .await?;
+    let shared_client = load_shared_oauth_client(db, key, &config);
+    let (secret, updated_cred) = refresh_oauth_secret_if_needed(
+        &config,
+        key,
+        account_id,
+        &owner_uid,
+        raw_secret,
+        shared_client.as_ref(),
+        None,
+    )
+    .await?;
     if let Some(enc) = updated_cred {
         db.update_account_credential_ref(account_id, &enc)
             .map_err(|e| ProtoError::Protocol(e.to_string()))?;
@@ -783,13 +844,8 @@ pub async fn sync_move_to_remote(
         .flatten()
         .unwrap_or_default();
     let raw_secret = decrypt_account_secret_for(key, &cred_ref, account_id, &owner_uid)?;
-    let (secret, updated_cred) =
-        refresh_oauth_secret_if_needed(&config, key, account_id, &owner_uid, raw_secret, None)
-            .await?;
-    if let Some(enc) = updated_cred {
-        db.update_account_credential_ref(account_id, &enc)
-            .map_err(|e| ProtoError::Protocol(e.to_string()))?;
-    }
+    let secret =
+        ensure_valid_account_secret(db, account_id, &config, key, raw_secret, None).await?;
     let auth = imap_auth(&config, &secret)?;
     let mut imap = ImapClient::connect(
         &config.imap_host,
@@ -828,13 +884,8 @@ pub async fn create_remote_folder(
         .flatten()
         .unwrap_or_default();
     let raw_secret = decrypt_account_secret_for(key, &cred_ref, account_id, &owner_uid)?;
-    let (secret, updated_cred) =
-        refresh_oauth_secret_if_needed(&config, key, account_id, &owner_uid, raw_secret, None)
-            .await?;
-    if let Some(enc) = updated_cred {
-        db.update_account_credential_ref(account_id, &enc)
-            .map_err(|e| ProtoError::Protocol(e.to_string()))?;
-    }
+    let secret =
+        ensure_valid_account_secret(db, account_id, &config, key, raw_secret, None).await?;
     let auth = imap_auth(&config, &secret)?;
     let mut imap = ImapClient::connect(
         &config.imap_host,
@@ -884,13 +935,8 @@ pub async fn expunge_remote_trash(
         .flatten()
         .unwrap_or_default();
     let raw_secret = decrypt_account_secret_for(key, &cred_ref, account_id, &owner_uid)?;
-    let (secret, updated_cred) =
-        refresh_oauth_secret_if_needed(&config, key, account_id, &owner_uid, raw_secret, None)
-            .await?;
-    if let Some(enc) = updated_cred {
-        db.update_account_credential_ref(account_id, &enc)
-            .map_err(|e| ProtoError::Protocol(e.to_string()))?;
-    }
+    let secret =
+        ensure_valid_account_secret(db, account_id, &config, key, raw_secret, None).await?;
     let auth = imap_auth(&config, &secret)?;
     let mut imap = ImapClient::connect(
         &config.imap_host,

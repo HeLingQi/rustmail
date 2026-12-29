@@ -9,6 +9,7 @@ import type {
   MessageSummary,
   ProviderPreset,
   SavedSearch,
+  SharedOAuthAvailability,
   Signature,
   Tag,
 } from '@/types'
@@ -30,6 +31,7 @@ export const useMailStore = defineStore('mail', () => {
   const templates = ref<MailTemplate[]>([])
   const presets = ref<ProviderPreset[]>([])
   const oauthRedirectUri = ref('')
+  const sharedOAuth = ref<SharedOAuthAvailability>({ outlook: false, gmail: false })
 
   const activeScope = ref<ListScope>({ type: 'saved', id: 'today_unread', title: '今天未读' })
   const filter = ref<'all' | 'unread' | 'flagged'>('all')
@@ -69,7 +71,11 @@ export const useMailStore = defineStore('mail', () => {
         }>('/api/saved-searches'),
         api.get<{ items: Signature[] }>('/api/signatures'),
         api.get<{ items: MailTemplate[] }>('/api/templates'),
-        api.get<{ presets: ProviderPreset[]; oauth_redirect_uri: string }>('/api/presets'),
+        api.get<{
+          presets: ProviderPreset[]
+          oauth_redirect_uri: string
+          shared_oauth?: SharedOAuthAvailability
+        }>('/api/presets'),
       ])
       accounts.value = accRes.accounts
       tags.value = tagRes.tags
@@ -80,6 +86,7 @@ export const useMailStore = defineStore('mail', () => {
       templates.value = tplRes.items
       presets.value = presetRes.presets
       oauthRedirectUri.value = presetRes.oauth_redirect_uri
+      sharedOAuth.value = presetRes.shared_oauth || { outlook: false, gmail: false }
 
       await Promise.all(accounts.value.map((a) => loadFolders(a.id)))
 
@@ -94,6 +101,17 @@ export const useMailStore = defineStore('mail', () => {
     } finally {
       bootstrapped.value = true
     }
+  }
+
+  async function loadPresets() {
+    const res = await api.get<{
+      presets: ProviderPreset[]
+      oauth_redirect_uri: string
+      shared_oauth?: SharedOAuthAvailability
+    }>('/api/presets')
+    presets.value = res.presets
+    oauthRedirectUri.value = res.oauth_redirect_uri
+    sharedOAuth.value = res.shared_oauth || { outlook: false, gmail: false }
   }
 
   async function loadAccounts() {
@@ -205,6 +223,7 @@ export const useMailStore = defineStore('mail', () => {
     templates,
     presets,
     oauthRedirectUri,
+    sharedOAuth,
     activeScope,
     filter,
     sort,
@@ -225,6 +244,7 @@ export const useMailStore = defineStore('mail', () => {
     syncStatus,
     lastOAuthResult,
     loadBootstrap,
+    loadPresets,
     loadAccounts,
     loadFolders,
     loadTags,

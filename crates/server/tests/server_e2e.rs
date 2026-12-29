@@ -2082,3 +2082,138 @@ async fn security_regressions_campaign_rules_mcp_pagination_oauth_and_ssrf() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::FORBIDDEN);
 }
+
+#[tokio::test]
+async fn shared_mailbox_oauth_settings_admin_only_and_one_click_start() {
+    let h = TestHarness::new_with_admin_uids(false, false, 100, vec![999]).await;
+    h.mock.set_user(MockUser {
+        uid: 999,
+        name: "admin".into(),
+        screen_name: "Admin".into(),
+        mail: "admin@example.com".into(),
+        role: "admin".into(),
+    });
+    h.mock.set_user(MockUser {
+        uid: 10,
+        name: "member".into(),
+        screen_name: "Member".into(),
+        mail: "member@example.com".into(),
+        role: "member".into(),
+    });
+    let (admin_cookie, admin_csrf, _) = h.login_via_connect(999).await;
+    let (member_cookie, member_csrf, _) = h.login_via_connect(10).await;
+
+    // Non-admin cannot read or update platform OAuth settings.
+    let (st, _, _) = h
+        .json_req(
+            Method::GET,
+            "/api/oauth/settings",
+            Some(&member_cookie),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    let (st, _, _) = h
+        .json_req(
+            Method::PUT,
+            "/api/oauth/settings",
+            Some(&member_cookie),
+            Some(&member_csrf),
+            Some(json!({ "outlook": { "client_id": "x", "client_secret": "y" } })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // Before configuration, starting without client_id fails cleanly.
+    let (st, _, _) = h
+        .json_req(
+            Method::POST,
+            "/api/oauth/start",
+            Some(&member_cookie),
+            Some(&member_csrf),
+            Some(json!({ "provider": "outlook" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // Admin saves platform Outlook client credentials.
+    let (st, _, _) = h
+        .json_req(
+            Method::PUT,
+            "/api/oauth/settings",
+            Some(&admin_cookie),
+            Some(&admin_csrf),
+            Some(json!({
+                "outlook": { "client_id": "ms-shared-cid", "client_secret": "ms-shared-secret-1" }
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // GET never leaks plaintext client_secret.
+    let (st, _, body) = h
+        .json_req(
+            Method::GET,
+            "/api/oauth/settings",
+            Some(&admin_cookie),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(body["outlook"]["client_id"], "ms-shared-cid");
+    assert_eq!(body["outlook"]["has_client_secret"], true);
+    assert!(!body.to_string().contains("ms-shared-secret-1"));
+
+    // Updating without client_secret preserves the stored secret.
+    let (st, _, _) = h
+        .json_req(
+            Method::PUT,
+            "/api/oauth/settings",
+            Some(&admin_cookie),
+            Some(&admin_csrf),
+            Some(json!({
+                "outlook": { "client_id": "ms-shared-cid-2" }
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let stored = h
+        .state
+        .open_db()
+        .unwrap()
+        .load_mailbox_oauth_settings_secure(Some(&h.state.master_key()))
+        .unwrap();
+    assert_eq!(stored.outlook.client_id, "ms-shared-cid-2");
+    assert_eq!(stored.outlook.client_secret, "ms-shared-secret-1");
+
+    // Member sees availability boolean only (no client_id leakage).
+    let (st, _, presets) = h
+        .json_req(
+            Method::GET,
+            "/api/presets",
+            Some(&member_cookie),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(presets["shared_oauth"]["outlook"], true);
+    assert_eq!(presets["shared_oauth"]["gmail"], false);
+    assert!(!presets.to_string().contains("ms-shared-cid-2"));
+
+    // Member can start Outlook OAuth2 without passing client_id.
+    let (st, _, start_res) = h
+        .json_req(
+            Method::POST,
+            "/api/oauth/start",
+            Some(&member_cookie),
+            Some(&member_csrf),
+            Some(json!({ "provider": "outlook" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let auth_url = start_res["authorize_url"].as_str().unwrap();
+    assert!(auth_url.contains("client_id=ms-shared-cid-2"));
+}

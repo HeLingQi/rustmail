@@ -50,6 +50,7 @@ const detectedSource = ref<DetectedSource>('manual')
 const detectedMxHost = ref<string | null>(null)
 const discovering = ref(false)
 const showInlineServers = ref(false)
+const useCustomOAuth = ref(false)
 
 const testing = ref(false)
 const saving = ref(false)
@@ -85,6 +86,14 @@ const currentPreset = computed<ProviderPreset | null>(() => {
   return mail.presets.find((p) => p.id === selectedPresetId.value) || null
 })
 
+const PERSONAL_MICROSOFT_DOMAINS = ['outlook.com', 'hotmail.com', 'live.com', 'msn.com']
+
+const isPersonalMicrosoftEmail = computed(() => {
+  const v = email.value.trim().toLowerCase()
+  const at = v.lastIndexOf('@')
+  return at > 0 && PERSONAL_MICROSOFT_DOMAINS.includes(v.slice(at + 1))
+})
+
 const isOAuthCapable = computed(() => {
   return (
     config.value.auth_mode === 'oauth2' ||
@@ -93,6 +102,15 @@ const isOAuthCapable = computed(() => {
     selectedPresetId.value === 'outlook'
   )
 })
+
+const activeOAuthProvider = computed<'outlook' | 'gmail' | null>(() => {
+  const p = (selectedPresetId.value || config.value.oauth_provider || '').toLowerCase()
+  return p === 'outlook' || p === 'gmail' ? p : null
+})
+
+const hasSharedOAuth = computed(() =>
+  activeOAuthProvider.value ? Boolean(mail.sharedOAuth[activeOAuthProvider.value]) : false,
+)
 
 const activeGuide = computed(() => {
   const preset = currentPreset.value
@@ -182,6 +200,14 @@ function applyPresetToConfig(p: ProviderPreset, addr?: string) {
   }
 }
 
+watch(isPersonalMicrosoftEmail, (isMs) => {
+  if (isMs && config.value.auth_mode === 'password') {
+    config.value.auth_mode = 'oauth2'
+    config.value.oauth_provider = 'outlook'
+    selectedPresetId.value = 'outlook'
+  }
+})
+
 watch(email, (val) => {
   if (props.editingAccountId) return
   const matched = matchLocalPresetByEmail(val)
@@ -232,11 +258,17 @@ watch(
       detectedPreset.value = matched
       selectedPresetId.value = matched?.id || res.config.oauth_provider || null
       detectedSource.value = matched ? 'domain' : 'manual'
+      useCustomOAuth.value = Boolean(res.config.oauth_client_id?.trim())
+      if (isPersonalMicrosoftEmail.value && config.value.auth_mode === 'password') {
+        config.value.auth_mode = 'oauth2'
+        config.value.oauth_provider = 'outlook'
+      }
     } else {
       step.value = 1
       accountName.value = ''
       email.value = ''
       oauthClientId.value = ''
+      useCustomOAuth.value = false
       selectedPresetId.value = null
       detectedPreset.value = null
       detectedSource.value = 'manual'
@@ -262,6 +294,9 @@ watch(
 
 function buildFailureHint(errText: string): string {
   const lower = errText.toLowerCase()
+  if (lower.includes('basic authentication is disabled')) {
+    return '提示：微软已彻底停用个人邮箱（Live / Outlook / Hotmail）的密码与应用密码登录，请切换为「OAuth2 安全授权」。'
+  }
   if (lower.includes('auth') || lower.includes('login') || lower.includes('535') || lower.includes('认证') || lower.includes('密码')) {
     if (currentPreset.value && currentPreset.value.auth_mode === 'password') {
       return `提示：${currentPreset.value.label} 通常需要填写「授权码 / 客户端专用密码」，而非网页登录密码。`
@@ -380,6 +415,21 @@ async function copyRedirectUri() {
   }
 }
 
+async function startSharedOAuth() {
+  try {
+    const provider = activeOAuthProvider.value || selectedPresetId.value
+    config.value.oauth_provider = provider
+    config.value.oauth_client_id = null
+    oauthClientId.value = ''
+    oauthClientSecret.value = ''
+    const res = await api.post<{ authorize_url: string }>('/api/oauth/start', { provider })
+    window.open(res.authorize_url, '_blank', 'noopener,noreferrer,width=560,height=680')
+    toast.info('已在新窗口打开 OAuth2 授权页面，完成授权后将自动回传')
+  } catch (e) {
+    toast.error((e as Error).message)
+  }
+}
+
 async function startOAuth() {
   try {
     config.value.oauth_provider = selectedPresetId.value
@@ -416,8 +466,16 @@ async function runTest(): Promise<boolean> {
     testMsg.value = { ok: false, text: '请先填写完整邮箱地址' }
     return false
   }
+  if (config.value.auth_mode === 'oauth2' && !oauthResultId.value && !hasSavedOAuth.value) {
+    testMsg.value = { ok: false, text: '请先点击上方「发起 OAuth2 授权」完成邮箱登录授权' }
+    return false
+  }
   testing.value = true
   testMsg.value = null
+  if (config.value.auth_mode === 'oauth2' && hasSharedOAuth.value && !useCustomOAuth.value) {
+    oauthClientId.value = ''
+    oauthClientSecret.value = ''
+  }
   try {
     config.value.username = config.value.username.trim() || email.value.trim()
     config.value.oauth_client_id = oauthClientId.value.trim() || null
@@ -450,6 +508,10 @@ async function persistAccount() {
   saving.value = true
   try {
     const payload = preparePayload()
+    if (config.value.auth_mode === 'oauth2' && hasSharedOAuth.value && !useCustomOAuth.value) {
+      payload.config.oauth_client_id = null
+      payload.oauth_client_secret = undefined
+    }
     if (props.editingAccountId) {
       await api.put(`/api/accounts/${props.editingAccountId}`, payload)
       toast.success('账号配置已更新')
@@ -658,11 +720,12 @@ async function testAndSave() {
           type="button"
           class="px-2.5 py-1 rounded-inner"
           :class="config.auth_mode === 'oauth2' ? 'bg-accent text-white' : 'bg-surface-3 text-ink-secondary'"
-          @click="config.auth_mode = 'oauth2'"
+          @click="config.auth_mode = 'oauth2'; if (!config.oauth_provider && selectedPresetId) config.oauth_provider = selectedPresetId"
         >
           OAuth2 安全授权
         </button>
         <button
+          v-if="!isPersonalMicrosoftEmail"
           type="button"
           class="px-2.5 py-1 rounded-inner"
           :class="config.auth_mode === 'password' ? 'bg-accent text-white' : 'bg-surface-3 text-ink-secondary'"
@@ -670,11 +733,14 @@ async function testAndSave() {
         >
           应用专用密码
         </button>
+        <span v-else class="text-[11px] text-ink-muted">
+          微软已对个人邮箱停用密码与应用密码，仅支持 OAuth2 授权
+        </span>
       </div>
 
       <!-- Step-by-step guide synced with selected login mode -->
       <div
-        v-if="currentPreset && activeGuide"
+        v-if="currentPreset && activeGuide && !(config.auth_mode === 'oauth2' && hasSharedOAuth && !useCustomOAuth)"
         class="p-3.5 rounded-inner bg-accent-soft/80 text-xs text-ink-primary space-y-2"
       >
         <div class="flex flex-wrap items-center justify-between gap-2">
@@ -736,29 +802,56 @@ async function testAndSave() {
 
       <!-- OAuth2 section -->
       <div v-else class="space-y-3">
-        <div class="flex items-center justify-between gap-2 text-xs text-ink-muted bg-surface-2 p-2.5 rounded-inner hairline">
-          <span class="break-all">回调地址：{{ mail.oauthRedirectUri }}</span>
-          <button
-            type="button"
-            class="inline-flex items-center gap-1 text-accent hover:underline shrink-0"
-            @click="copyRedirectUri"
-          >
-            <Copy :size="13" />
-            复制
-          </button>
-        </div>
-        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
-          <label class="block text-xs text-ink-secondary space-y-1">
-            <span>OAuth2 Client ID</span>
-            <AppInput v-model="oauthClientId" placeholder="Google / Microsoft Client ID" />
-          </label>
-          <label class="block text-xs text-ink-secondary space-y-1">
-            <span>Client Secret（可选）</span>
-            <AppInput v-model="oauthClientSecret" type="password" placeholder="Web 客户端密钥（如有）" />
-          </label>
-        </div>
+        <template v-if="hasSharedOAuth && !useCustomOAuth">
+          <div class="flex flex-wrap items-center justify-between gap-2 text-xs bg-accent-soft/80 text-ink-primary p-3 rounded-inner">
+            <span>
+              已启用平台共用 {{ currentPreset?.label || 'OAuth2' }} 授权应用，无需填写 Client ID，直接点击下方按钮登录邮箱即可。
+            </span>
+            <button
+              type="button"
+              class="text-accent hover:underline shrink-0"
+              @click="useCustomOAuth = true"
+            >
+              改用自定义 OAuth2 应用
+            </button>
+          </div>
+        </template>
+        <template v-else>
+          <div v-if="hasSharedOAuth" class="flex justify-end">
+            <button
+              type="button"
+              class="text-xs text-accent hover:underline"
+              @click="useCustomOAuth = false; oauthClientId = ''; oauthClientSecret = ''"
+            >
+              返回使用平台共用凭据
+            </button>
+          </div>
+          <div class="flex items-center justify-between gap-2 text-xs text-ink-muted bg-surface-2 p-2.5 rounded-inner hairline">
+            <span class="break-all">回调地址：{{ mail.oauthRedirectUri }}</span>
+            <button
+              type="button"
+              class="inline-flex items-center gap-1 text-accent hover:underline shrink-0"
+              @click="copyRedirectUri"
+            >
+              <Copy :size="13" />
+              复制
+            </button>
+          </div>
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <label class="block text-xs text-ink-secondary space-y-1">
+              <span>OAuth2 Client ID</span>
+              <AppInput v-model="oauthClientId" placeholder="Google / Microsoft Client ID" />
+            </label>
+            <label class="block text-xs text-ink-secondary space-y-1">
+              <span>Client Secret（可选）</span>
+              <AppInput v-model="oauthClientSecret" type="password" placeholder="Web 客户端密钥（如有）" />
+            </label>
+          </div>
+        </template>
         <div class="flex items-center gap-3">
-          <AppButton variant="primary" size="sm" @click="startOAuth">发起 OAuth2 授权</AppButton>
+          <AppButton variant="primary" size="sm" @click="hasSharedOAuth && !useCustomOAuth ? startSharedOAuth() : startOAuth()">
+            发起 OAuth2 授权
+          </AppButton>
           <span v-if="oauthResultId" class="text-xs text-emerald-600">已完成授权，请点击保存</span>
           <span v-else-if="hasSavedOAuth" class="text-xs text-ink-muted">已存在有效授权凭据</span>
         </div>

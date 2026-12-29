@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
+import { Copy } from 'lucide-vue-next'
 import { api } from '@/api/client'
 import { useAuthStore } from '@/stores/auth'
 import { useMailStore } from '@/stores/mail'
@@ -59,6 +60,11 @@ const aiCfg = ref({
   llm_api_key: '',
   has_llm_api_key: false,
 })
+const oauthCfg = ref({
+  redirect_uri: '',
+  outlook: { client_id: '', client_secret: '', has_client_secret: false },
+  gmail: { client_id: '', client_secret: '', has_client_secret: false },
+})
 
 async function load() {
   const [s, tg, sg, tp, rl] = await Promise.all([
@@ -75,7 +81,7 @@ async function load() {
   rules.value = rl.rules
 
   if (isAdmin.value) {
-    const [u, tr, ai] = await Promise.all([
+    const [u, tr, ai, oa] = await Promise.all([
       api.get<{ users: PublicUser[] }>('/api/users'),
       api.get<{
         enabled: boolean
@@ -90,10 +96,20 @@ async function load() {
         llm_model: string
         has_llm_api_key: boolean
       }>('/api/ai/settings'),
+      api.get<{
+        redirect_uri: string
+        outlook: { client_id: string; has_client_secret: boolean }
+        gmail: { client_id: string; has_client_secret: boolean }
+      }>('/api/oauth/settings'),
     ])
     users.value = u.users
     trackerCfg.value = { ...trackerCfg.value, ...tr, api_token: '', signing_secret: '' }
     aiCfg.value = { ...aiCfg.value, ...ai, llm_api_key: '' }
+    oauthCfg.value = {
+      redirect_uri: oa.redirect_uri,
+      outlook: { ...oa.outlook, client_secret: '' },
+      gmail: { ...oa.gmail, client_secret: '' },
+    }
   }
 }
 
@@ -235,6 +251,36 @@ async function saveAiCfg() {
     })
     toast.success('AI / LLM 配置已保存')
     await load()
+  } catch (e) {
+    toast.error((e as Error).message)
+  }
+}
+
+async function copyOAuthRedirectUri() {
+  const uri = oauthCfg.value.redirect_uri || mail.oauthRedirectUri
+  if (!uri) return
+  try {
+    await navigator.clipboard.writeText(uri)
+    toast.success('回调地址已复制')
+  } catch {
+    toast.error('复制失败，请手动选中复制')
+  }
+}
+
+async function saveOAuthCfg() {
+  try {
+    await api.put('/api/oauth/settings', {
+      outlook: {
+        client_id: oauthCfg.value.outlook.client_id.trim(),
+        client_secret: oauthCfg.value.outlook.client_secret.trim() || undefined,
+      },
+      gmail: {
+        client_id: oauthCfg.value.gmail.client_id.trim(),
+        client_secret: oauthCfg.value.gmail.client_secret.trim() || undefined,
+      },
+    })
+    toast.success('邮箱 OAuth2 平台凭据已保存')
+    await Promise.all([load(), mail.loadPresets()])
   } catch (e) {
     toast.error((e as Error).message)
   }
@@ -385,6 +431,59 @@ onMounted(load)
           </div>
         </div>
       </div>
+    </section>
+
+    <section v-if="isAdmin" class="bg-surface-1 rounded-outer hairline p-5 space-y-4">
+      <div class="space-y-1">
+        <h2 class="text-sm font-semibold">邮箱 OAuth2 平台凭据（仅管理员）</h2>
+        <p class="text-xs text-ink-muted">
+          配置一次后，全站用户添加 Outlook / Live / Hotmail 与 Gmail 邮箱可直接一键授权，无需每次填写应用凭据（主密钥加密存储，不回显明文）。
+        </p>
+      </div>
+      <div class="flex items-center justify-between gap-2 text-xs text-ink-muted bg-surface-2 p-2.5 rounded-inner hairline">
+        <span class="break-all">回调地址：{{ oauthCfg.redirect_uri || mail.oauthRedirectUri }}</span>
+        <button
+          type="button"
+          class="inline-flex items-center gap-1 text-accent hover:underline shrink-0"
+          @click="copyOAuthRedirectUri"
+        >
+          <Copy :size="13" />
+          复制
+        </button>
+      </div>
+      <div class="space-y-2">
+        <div class="flex items-center gap-2 text-xs font-medium">
+          <span>Microsoft（Outlook / Live / Hotmail / Microsoft 365）</span>
+          <AppBadge :tone="oauthCfg.outlook.client_id.trim() ? 'green' : 'neutral'">
+            {{ oauthCfg.outlook.client_id.trim() ? '已配置' : '未配置' }}
+          </AppBadge>
+        </div>
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
+          <AppInput v-model="oauthCfg.outlook.client_id" placeholder="Microsoft 应用程序（客户端）ID" />
+          <AppInput
+            v-model="oauthCfg.outlook.client_secret"
+            type="password"
+            :placeholder="oauthCfg.outlook.has_client_secret ? '密钥已加密保存（留空保留）' : 'Microsoft 客户端密码值（Value）'"
+          />
+        </div>
+      </div>
+      <div class="space-y-2">
+        <div class="flex items-center gap-2 text-xs font-medium">
+          <span>Google（Gmail / Google Workspace）</span>
+          <AppBadge :tone="oauthCfg.gmail.client_id.trim() ? 'green' : 'neutral'">
+            {{ oauthCfg.gmail.client_id.trim() ? '已配置' : '未配置' }}
+          </AppBadge>
+        </div>
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
+          <AppInput v-model="oauthCfg.gmail.client_id" placeholder="Google OAuth2 Client ID" />
+          <AppInput
+            v-model="oauthCfg.gmail.client_secret"
+            type="password"
+            :placeholder="oauthCfg.gmail.has_client_secret ? '密钥已加密保存（留空保留）' : 'Google Client Secret'"
+          />
+        </div>
+      </div>
+      <AppButton size="sm" variant="primary" @click="saveOAuthCfg">保存 OAuth2 凭据</AppButton>
     </section>
 
     <section v-if="isAdmin" class="bg-surface-1 rounded-outer hairline p-5 space-y-3">

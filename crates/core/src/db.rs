@@ -2752,7 +2752,7 @@ impl MailDb {
         master_key: &crate::vault::MasterKey,
     ) -> Result<usize, CoreError> {
         let mut upgraded = 0usize;
-        for key in ["tracker_config", "ai_settings"] {
+        for key in ["tracker_config", "ai_settings", "mailbox_oauth_settings"] {
             let Some(raw) = self.get_setting(key)? else {
                 continue;
             };
@@ -2857,6 +2857,33 @@ impl MailDb {
         match master_key {
             Some(k) => self.set_encrypted_setting("tracker_config", &json, k),
             None => self.set_setting("tracker_config", &json),
+        }
+    }
+
+    pub fn load_mailbox_oauth_settings_secure(
+        &self,
+        master_key: Option<&crate::vault::MasterKey>,
+    ) -> Result<crate::model::MailboxOAuthSettings, CoreError> {
+        let raw = match master_key {
+            Some(k) => self.get_encrypted_setting("mailbox_oauth_settings", k)?,
+            None => self.get_setting("mailbox_oauth_settings")?,
+        };
+        let Some(raw) = raw else {
+            return Ok(crate::model::MailboxOAuthSettings::default());
+        };
+        serde_json::from_str(&raw).map_err(|e| CoreError::InvalidInput(e.to_string()))
+    }
+
+    pub fn save_mailbox_oauth_settings_secure(
+        &self,
+        cfg: &crate::model::MailboxOAuthSettings,
+        master_key: Option<&crate::vault::MasterKey>,
+    ) -> Result<(), CoreError> {
+        let json =
+            serde_json::to_string(cfg).map_err(|e| CoreError::InvalidInput(e.to_string()))?;
+        match master_key {
+            Some(k) => self.set_encrypted_setting("mailbox_oauth_settings", &json, k),
+            None => self.set_setting("mailbox_oauth_settings", &json),
         }
     }
 
