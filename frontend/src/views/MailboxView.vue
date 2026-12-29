@@ -400,9 +400,6 @@ onUnmounted(() => window.removeEventListener('keydown', onHotkeys))
               {{ mail.threaded ? '会话' : '列表' }}
             </button>
           </div>
-          <button class="text-ink-muted hover:text-ink-primary" @click="toggleSelectAll">
-            {{ mail.selectedIds.size ? '取消' : '全选' }}
-          </button>
         </div>
 
         <div v-if="mail.selectedIds.size > 0" class="flex items-center gap-1.5 pt-1 text-xs">
@@ -412,9 +409,20 @@ onUnmounted(() => window.removeEventListener('keydown', onHotkeys))
           <AppButton size="sm" variant="ghost" @click="batchAction('trash')">删除</AppButton>
         </div>
 
-        <div class="flex items-center justify-between text-[11px] text-ink-muted tabular-nums">
-          <span>{{ mail.activeScope.title }} · 共 {{ mail.total }} 封</span>
-          <div class="flex items-center gap-2">
+        <div class="flex items-center justify-between gap-2 text-[11px] text-ink-muted tabular-nums">
+          <label class="flex items-center gap-2 pl-0.5 min-w-0 cursor-pointer select-none">
+            <input
+              type="checkbox"
+              class="rounded shrink-0"
+              :checked="mail.messages.length > 0 && mail.selectedIds.size === mail.messages.length"
+              :indeterminate="mail.selectedIds.size > 0 && mail.selectedIds.size < mail.messages.length"
+              :disabled="mail.messages.length === 0"
+              aria-label="全选当前页邮件"
+              @change="toggleSelectAll"
+            />
+            <span class="truncate">{{ mail.activeScope.title }} · 共 {{ mail.total }} 封</span>
+          </label>
+          <div class="flex items-center gap-2 shrink-0">
             <button :disabled="mail.page <= 1" class="disabled:opacity-40" @click="mail.page--; mail.loadMessages()">上一页</button>
             <span>{{ mail.page }}</span>
             <button
