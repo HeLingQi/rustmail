@@ -548,8 +548,8 @@ onUnmounted(() => window.removeEventListener('keydown', onHotkeys))
             v-if="(mail.detail?.blocked_remote_images || 0) > 0 && !allowRemoteImages && readerTab === 'body'"
             class="px-3 py-2 rounded-inner bg-amber-500/10 text-amber-800 dark:text-amber-300 text-xs flex flex-wrap items-center justify-between gap-2"
           >
-            <span>已拦截 {{ mail.detail?.blocked_remote_images }} 张外部追踪图片以保护隐私。</span>
-            <button class="underline font-medium shrink-0" @click="reloadRemoteImages">加载外部图片</button>
+            <span>已拦截 {{ mail.detail?.blocked_remote_images }} 张外部图片以保护隐私。</span>
+            <button class="underline font-medium shrink-0" @click="reloadRemoteImages">通过服务器代理加载图片</button>
           </div>
 
           <div

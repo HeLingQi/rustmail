@@ -1426,6 +1426,72 @@ async fn end_to_end_mail_crm_campaign_tracking_ai_and_backup() {
     assert!(html_dark.contains("color-scheme:dark"));
     assert!(!html_dark.contains("<script"));
 
+    // Remote image proxy: invalid token rejected, allowed images rewritten with tightened CSP,
+    // and loopback target blocked even when allow_private_hosts is enabled for mail tests.
+    let (st, _, _) = h
+        .send(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/image-proxy?t=bad.token")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    let (st, _, detail_proxy) = h
+        .json_req(
+            Method::GET,
+            "/api/messages/msg-1?allow_remote_images=true",
+            Some(&cookie),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let html_proxy = detail_proxy["sanitized_html"].as_str().unwrap();
+    assert!(html_proxy.contains("img-src http://localhost:8080 data: cid:;"));
+    assert!(!html_proxy.contains("img-src https: http:"));
+    assert!(html_proxy.contains("http://localhost:8080/api/image-proxy?t="));
+    assert!(!html_proxy.contains("cdn.example.com/spring-banner.png"));
+
+    let proxy_key: [u8; 32] = {
+        let mut hasher = Sha256::new();
+        hasher.update(b"rustmail-image-proxy-v1:");
+        hasher.update(h.state.master_key().as_bytes());
+        hasher.finalize().into()
+    };
+    let payload_b64 = URL_SAFE_NO_PAD.encode(
+        serde_json::to_vec(&json!({
+            "u": "http://127.0.0.1:9999/secret.png",
+            "e": chrono::Utc::now().timestamp() + 300
+        }))
+        .unwrap(),
+    );
+    let mut ipad = [0x36u8; 64];
+    let mut opad = [0x5cu8; 64];
+    for i in 0..32 {
+        ipad[i] ^= proxy_key[i];
+        opad[i] ^= proxy_key[i];
+    }
+    let mut inner = Sha256::new();
+    inner.update(ipad);
+    inner.update(payload_b64.as_bytes());
+    let mut outer = Sha256::new();
+    outer.update(opad);
+    outer.update(inner.finalize());
+    let sig_b64 = URL_SAFE_NO_PAD.encode(outer.finalize());
+    let (st, _, _) = h
+        .send(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/api/image-proxy?t={payload_b64}.{sig_b64}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
     let (st, _, flag_res) = h
         .json_req(
             Method::POST,

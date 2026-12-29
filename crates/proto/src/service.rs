@@ -81,14 +81,43 @@ pub async fn test_account_connection(
     match config.protocol {
         AccountProtocol::Imap => {
             let auth = imap_auth(config, secret)?;
-            let mut imap = ImapClient::connect(
+            let mut imap = match ImapClient::connect(
                 &config.imap_host,
                 config.imap_port,
                 config.imap_tls,
                 &config.username,
                 auth,
             )
-            .await?;
+            .await
+            {
+                Ok(client) => client,
+                Err(err) => {
+                    if err
+                        .to_string()
+                        .to_ascii_lowercase()
+                        .contains("authenticated but not connected")
+                        && let Ok(s_auth) = smtp_auth(config, secret)
+                    {
+                        let smtp_note = match SmtpClient::test_connection(
+                            &config.smtp_host,
+                            config.smtp_port,
+                            config.smtp_tls,
+                            &s_auth,
+                        )
+                        .await
+                        {
+                            Ok(()) => "（诊断：SMTP 同令牌验证成功）".to_owned(),
+                            Err(se) => format!("（诊断：SMTP 同样失败：{se}）"),
+                        };
+                        let base_msg = match err {
+                            ProtoError::Auth(m) => m,
+                            other => other.to_string(),
+                        };
+                        return Err(ProtoError::Auth(format!("{base_msg} {smtp_note}")));
+                    }
+                    return Err(err);
+                }
+            };
             let folders = imap.list_folders().await.unwrap_or_default();
             let _ = imap.logout().await;
             let smtp_auth = smtp_auth(config, secret)?;

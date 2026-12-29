@@ -51,6 +51,21 @@ pub fn sanitize_email_html_with_theme(
     allow_remote_images: bool,
     dark: bool,
 ) -> SanitizedHtml {
+    sanitize_email_html_with_proxy(raw_html, allow_remote_images, dark, None, |u| {
+        Some(u.to_owned())
+    })
+}
+
+pub fn sanitize_email_html_with_proxy<F>(
+    raw_html: &str,
+    allow_remote_images: bool,
+    dark: bool,
+    img_csp_origin: Option<&str>,
+    mut rewrite_remote_img: F,
+) -> SanitizedHtml
+where
+    F: FnMut(&str) -> Option<String>,
+{
     let doc = Html::parse_document(raw_html);
     let mut blocks = Vec::new();
     let mut blocked_remote_images = 0usize;
@@ -69,12 +84,14 @@ pub fn sanitize_email_html_with_theme(
             &mut blocks,
             &mut 0,
             &mut is_complex_edm,
+            &mut rewrite_remote_img,
         );
         sanitize_node_into(
             body,
             allow_remote_images,
             &mut body_html,
             &mut blocked_remote_images,
+            &mut rewrite_remote_img,
         );
     } else {
         extract_blocks(
@@ -83,12 +100,14 @@ pub fn sanitize_email_html_with_theme(
             &mut blocks,
             &mut 0,
             &mut is_complex_edm,
+            &mut rewrite_remote_img,
         );
         sanitize_node_into(
             *doc.root_element(),
             allow_remote_images,
             &mut body_html,
             &mut blocked_remote_images,
+            &mut rewrite_remote_img,
         );
     }
 
@@ -96,10 +115,21 @@ pub fn sanitize_email_html_with_theme(
         is_complex_edm = true;
     }
 
+    let safe_origin = img_csp_origin.map(str::trim).filter(|o| {
+        !o.is_empty()
+            && (o.starts_with("http://") || o.starts_with("https://"))
+            && !o.chars().any(|c| {
+                c.is_control() || c.is_whitespace() || matches!(c, ';' | '"' | '\'' | '<' | '>')
+            })
+    });
     let img_src_csp = if allow_remote_images {
-        "https: http: data: cid:"
+        if let Some(origin) = safe_origin {
+            format!("{origin} data: cid:")
+        } else {
+            "https: http: data: cid:".to_owned()
+        }
     } else {
-        "data: cid:"
+        "data: cid:".to_owned()
     };
     let theme_css = if dark {
         ":root{color-scheme:dark;}html,body{font-family:-apple-system,BlinkMacSystemFont,'Noto Sans CJK SC',sans-serif;line-height:1.6;background:#182231;color:#E8EEF5;padding:20px;margin:0;}table{border-collapse:collapse;width:100%;margin:12px 0;}th,td{border:1px solid #2A3648;padding:8px 10px;text-align:left;}th{background:#1E2A3B;color:#E8EEF5;}blockquote{border-left:3px solid #3B82F6;margin:10px 0;padding:4px 12px;color:#CBD5E1;background:#1C2737;}a{color:#60A5FA;}"
@@ -143,7 +173,10 @@ fn safe_href(url: &str) -> Option<String> {
     }
 }
 
-fn safe_img_src(src: &str, allow_remote: bool) -> (Option<String>, bool) {
+fn safe_img_src<F>(src: &str, allow_remote: bool, rewrite_remote: &mut F) -> (Option<String>, bool)
+where
+    F: FnMut(&str) -> Option<String>,
+{
     let trimmed = src.trim();
     let lower = trimmed.to_ascii_lowercase();
     if lower.starts_with("javascript:")
@@ -154,7 +187,10 @@ fn safe_img_src(src: &str, allow_remote: bool) -> (Option<String>, bool) {
     }
     if is_remote_url(trimmed) {
         if allow_remote {
-            (Some(trimmed.to_owned()), false)
+            match rewrite_remote(trimmed) {
+                Some(rewritten) => (Some(rewritten), false),
+                None => (None, true),
+            }
         } else {
             (None, true)
         }
@@ -203,13 +239,16 @@ fn collapse_ws(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn extract_blocks(
+fn extract_blocks<F>(
     node: ego_tree::NodeRef<'_, Node>,
     allow_remote: bool,
     blocks: &mut Vec<HtmlBlock>,
     blocked_remote: &mut usize,
     is_complex_edm: &mut bool,
-) {
+    rewrite_remote: &mut F,
+) where
+    F: FnMut(&str) -> Option<String>,
+{
     for child in node.children() {
         let Node::Element(el) = child.value() else {
             if let Node::Text(t) = child.value() {
@@ -238,7 +277,7 @@ fn extract_blocks(
             "img" => {
                 let src = el.attr("src").unwrap_or("").trim();
                 let alt = el.attr("alt").unwrap_or("图片").trim();
-                let (allowed, blocked) = safe_img_src(src, allow_remote);
+                let (allowed, blocked) = safe_img_src(src, allow_remote, rewrite_remote);
                 if blocked {
                     *blocked_remote += 1;
                 }
@@ -249,7 +288,7 @@ fn extract_blocks(
                         } else {
                             alt.to_owned()
                         },
-                        src: src.to_owned(),
+                        src: allowed.unwrap_or_else(|| src.to_owned()),
                         blocked,
                     });
                 }
@@ -316,7 +355,14 @@ fn extract_blocks(
                     }
                 }
                 if has_rich_child {
-                    extract_blocks(child, allow_remote, blocks, blocked_remote, is_complex_edm);
+                    extract_blocks(
+                        child,
+                        allow_remote,
+                        blocks,
+                        blocked_remote,
+                        is_complex_edm,
+                        rewrite_remote,
+                    );
                 } else {
                     let mut t = String::new();
                     collect_visible_text(child, &mut t);
@@ -327,7 +373,14 @@ fn extract_blocks(
                 }
             }
             _ => {
-                extract_blocks(child, allow_remote, blocks, blocked_remote, is_complex_edm);
+                extract_blocks(
+                    child,
+                    allow_remote,
+                    blocks,
+                    blocked_remote,
+                    is_complex_edm,
+                    rewrite_remote,
+                );
             }
         }
     }
@@ -359,12 +412,15 @@ fn extract_table_rows(node: ego_tree::NodeRef<'_, Node>, rows: &mut Vec<Vec<Stri
     }
 }
 
-fn sanitize_node_into(
+fn sanitize_node_into<F>(
     node: ego_tree::NodeRef<'_, Node>,
     allow_remote: bool,
     out: &mut String,
     blocked: &mut usize,
-) {
+    rewrite_remote: &mut F,
+) where
+    F: FnMut(&str) -> Option<String>,
+{
     for child in node.children() {
         match child.value() {
             Node::Text(t) => out.push_str(&escape_html(t)),
@@ -374,7 +430,7 @@ fn sanitize_node_into(
                     continue;
                 }
                 if tag == "body" {
-                    sanitize_node_into(child, allow_remote, out, blocked);
+                    sanitize_node_into(child, allow_remote, out, blocked, rewrite_remote);
                     continue;
                 }
                 let allowed_tag = matches!(
@@ -413,7 +469,7 @@ fn sanitize_node_into(
                         | "img"
                 );
                 if !allowed_tag {
-                    sanitize_node_into(child, allow_remote, out, blocked);
+                    sanitize_node_into(child, allow_remote, out, blocked, rewrite_remote);
                     continue;
                 }
                 out.push('<');
@@ -435,7 +491,7 @@ fn sanitize_node_into(
                 if tag == "img" {
                     let src = el.attr("src").unwrap_or("");
                     let alt = el.attr("alt").unwrap_or("");
-                    let (ok_src, is_blocked) = safe_img_src(src, allow_remote);
+                    let (ok_src, is_blocked) = safe_img_src(src, allow_remote, rewrite_remote);
                     if is_blocked {
                         *blocked += 1;
                     }
@@ -452,7 +508,7 @@ fn sanitize_node_into(
                     out.push('>');
                 } else {
                     out.push('>');
-                    sanitize_node_into(child, allow_remote, out, blocked);
+                    sanitize_node_into(child, allow_remote, out, blocked, rewrite_remote);
                     out.push_str("</");
                     out.push_str(&tag);
                     out.push('>');
@@ -667,5 +723,39 @@ mod tests {
         let dark = sanitize_email_html_with_theme("<p>Hello</p>", false, true);
         assert!(dark.sandbox_document.contains("color-scheme:dark"));
         assert!(dark.sandbox_document.contains("background:#182231"));
+    }
+
+    #[test]
+    fn rewrites_remote_images_via_proxy_and_tightens_csp() {
+        let html = r#"<img src="https://cdn.example.com/a.png" alt="a"><img src="https://blocked.example.com/b.png" alt="b">"#;
+        let res = sanitize_email_html_with_proxy(
+            html,
+            true,
+            false,
+            Some("https://mail.example.com"),
+            |u| {
+                if u.contains("blocked.example.com") {
+                    None
+                } else {
+                    Some("https://mail.example.com/api/image-proxy?t=tok".to_owned())
+                }
+            },
+        );
+        assert_eq!(res.blocked_remote_images, 1);
+        assert!(
+            res.sandbox_document
+                .contains("img-src https://mail.example.com data: cid:;")
+        );
+        assert!(
+            res.sandbox_document
+                .contains("src=\"https://mail.example.com/api/image-proxy?t=tok\"")
+        );
+        assert!(!res.sandbox_document.contains("cdn.example.com/a.png"));
+        assert!(!res.sandbox_document.contains("blocked.example.com/b.png"));
+        assert!(res.blocks.iter().any(|b| matches!(
+            b,
+            HtmlBlock::ImageCard { src, blocked: false, .. }
+            if src == "https://mail.example.com/api/image-proxy?t=tok"
+        )));
     }
 }

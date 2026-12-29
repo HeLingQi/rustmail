@@ -4,16 +4,19 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use axum::extract::{Multipart, Path, Query, State};
-use axum::http::header::{CONTENT_DISPOSITION, CONTENT_SECURITY_POLICY, CONTENT_TYPE};
+use axum::http::header::{
+    CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_SECURITY_POLICY, CONTENT_TYPE, LOCATION,
+    X_CONTENT_TYPE_OPTIONS,
+};
 use axum::http::{HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, patch, post};
 use axum::{Json, Router};
 use base64::Engine;
-use base64::engine::general_purpose::STANDARD as BASE64;
+use base64::engine::general_purpose::{STANDARD as BASE64, URL_SAFE_NO_PAD};
 use chrono::Utc;
 use rustmail_core::blob::BlobStore;
-use rustmail_core::html::{inline_cid_images, sanitize_email_html_with_theme};
+use rustmail_core::html::{inline_cid_images, sanitize_email_html_with_proxy};
 use rustmail_core::io_port::{
     export_folder_to_mbox, export_message_to_eml, import_eml_file, import_mbox_file,
 };
@@ -26,15 +29,20 @@ use rustmail_proto::service::{
     create_remote_folder, expunge_remote_trash, send_draft_for_account, sync_flag_to_remote,
     sync_move_to_remote,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use crate::auth::{AuthContext, json_error};
+use crate::auth::{AuthContext, constant_time_eq, json_error};
 use crate::state::AppState;
 
 const MAX_UPLOAD_BYTES: usize = 25 * 1024 * 1024;
 const MAX_IMPORT_BYTES: usize = 120 * 1024 * 1024;
+const IMAGE_PROXY_TTL_SECS: i64 = 3600;
+const MAX_IMAGE_PROXY_URL_LEN: usize = 2048;
+const MAX_IMAGE_PROXY_BYTES: usize = 10 * 1024 * 1024;
+const MAX_IMAGE_PROXY_REDIRECTS: usize = 3;
 
 pub fn router() -> Router<Arc<AppState>> {
     Router::new()
@@ -100,6 +108,7 @@ pub fn router() -> Router<Arc<AppState>> {
             "/api/io/import-eml",
             post(import_eml).layer(axum::extract::DefaultBodyLimit::max(55 * 1024 * 1024)),
         )
+        .route("/api/image-proxy", get(image_proxy))
         .route(
             "/api/io/import-mbox",
             post(import_mbox).layer(axum::extract::DefaultBodyLimit::max(128 * 1024 * 1024)),
@@ -451,7 +460,20 @@ async fn get_message(
 
         let (sanitized_html, blocked_remote_images, is_complex_edm) =
             if let Some(raw_html) = detail.html_body.as_deref() {
-                let mut san = sanitize_email_html_with_theme(raw_html, allow_remote, dark);
+                let proxy_key = derive_image_proxy_key(state.master_key().as_bytes());
+                let public_base = state.config.server.public_base_url.trim_end_matches('/');
+                let public_origin = state.config.public_origin();
+                let now_ts = Utc::now().timestamp();
+                let mut san = sanitize_email_html_with_proxy(
+                    raw_html,
+                    allow_remote,
+                    dark,
+                    Some(&public_origin),
+                    |url| {
+                        let tok = sign_image_proxy_token(&proxy_key, url, now_ts)?;
+                        Some(format!("{public_base}/api/image-proxy?t={tok}"))
+                    },
+                );
                 let mut cid_map: HashMap<String, (String, Vec<u8>)> = HashMap::new();
                 if let Ok(blobs) = BlobStore::new(&state.paths.blobs_dir) {
                     for att in &detail.attachments {
@@ -1674,5 +1696,308 @@ async fn export_mbox(
         Ok(Err(e)) if e == "文件夹不存在" => json_error(StatusCode::NOT_FOUND, e),
         Ok(Err(e)) => json_error(StatusCode::BAD_REQUEST, e),
         Err(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "导出 MBOX 失败"),
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct ImageProxyClaims {
+    u: String,
+    e: i64,
+}
+
+#[derive(Debug, Deserialize)]
+struct ImageProxyQuery {
+    t: String,
+}
+
+fn derive_image_proxy_key(master_key: &[u8; 32]) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(b"rustmail-image-proxy-v1:");
+    h.update(master_key);
+    h.finalize().into()
+}
+
+fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
+    let mut block = [0u8; 64];
+    if key.len() > 64 {
+        let digest: [u8; 32] = Sha256::digest(key).into();
+        block[..32].copy_from_slice(&digest);
+    } else {
+        block[..key.len()].copy_from_slice(key);
+    }
+    let mut ipad = [0x36u8; 64];
+    let mut opad = [0x5cu8; 64];
+    for i in 0..64 {
+        ipad[i] ^= block[i];
+        opad[i] ^= block[i];
+    }
+    let mut inner = Sha256::new();
+    inner.update(ipad);
+    inner.update(msg);
+    let inner_hash = inner.finalize();
+
+    let mut outer = Sha256::new();
+    outer.update(opad);
+    outer.update(inner_hash);
+    outer.finalize().into()
+}
+
+fn sign_image_proxy_token(key: &[u8; 32], url: &str, now_ts: i64) -> Option<String> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_IMAGE_PROXY_URL_LEN {
+        return None;
+    }
+    let parsed = reqwest::Url::parse(trimmed).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
+    }
+    let payload = serde_json::to_vec(&ImageProxyClaims {
+        u: trimmed.to_owned(),
+        e: now_ts.saturating_add(IMAGE_PROXY_TTL_SECS),
+    })
+    .ok()?;
+    let payload_b64 = URL_SAFE_NO_PAD.encode(payload);
+    let sig_b64 = URL_SAFE_NO_PAD.encode(hmac_sha256(key, payload_b64.as_bytes()));
+    Some(format!("{payload_b64}.{sig_b64}"))
+}
+
+fn verify_image_proxy_token(key: &[u8; 32], token: &str, now_ts: i64) -> Option<String> {
+    if token.len() > 4096 {
+        return None;
+    }
+    let (payload_b64, sig_b64) = token.split_once('.')?;
+    if payload_b64.is_empty() || sig_b64.is_empty() || sig_b64.contains('.') {
+        return None;
+    }
+    let expected = URL_SAFE_NO_PAD.encode(hmac_sha256(key, payload_b64.as_bytes()));
+    if !constant_time_eq(sig_b64.as_bytes(), expected.as_bytes()) {
+        return None;
+    }
+    let raw = URL_SAFE_NO_PAD.decode(payload_b64).ok()?;
+    let claims: ImageProxyClaims = serde_json::from_slice(&raw).ok()?;
+    if claims.e < now_ts || claims.u.is_empty() || claims.u.len() > MAX_IMAGE_PROXY_URL_LEN {
+        return None;
+    }
+    let parsed = reqwest::Url::parse(&claims.u).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
+    }
+    Some(claims.u)
+}
+
+fn sniff_image_mime(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+        Some("image/png")
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some("image/jpeg")
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        Some("image/gif")
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else if bytes.len() >= 12
+        && &bytes[4..8] == b"ftyp"
+        && matches!(&bytes[8..12], b"avif" | b"avis")
+    {
+        Some("image/avif")
+    } else if bytes.starts_with(b"BM") {
+        Some("image/bmp")
+    } else if bytes.starts_with(&[0x00, 0x00, 0x01, 0x00]) {
+        Some("image/x-icon")
+    } else {
+        None
+    }
+}
+
+fn detect_safe_image_mime(header_ct: Option<&str>, bytes: &[u8]) -> Option<&'static str> {
+    let ct = header_ct
+        .and_then(|s| s.split(';').next())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    if ct.is_empty() || ct == "application/octet-stream" {
+        return sniff_image_mime(bytes);
+    }
+    let header_ok = matches!(
+        ct.as_str(),
+        "image/png"
+            | "image/jpeg"
+            | "image/jpg"
+            | "image/gif"
+            | "image/webp"
+            | "image/avif"
+            | "image/bmp"
+            | "image/x-icon"
+            | "image/vnd.microsoft.icon"
+    );
+    if !header_ok {
+        return None;
+    }
+    // Verify magic bytes so spoofed Content-Type headers cannot smuggle SVG/HTML/JS.
+    sniff_image_mime(bytes)
+}
+
+async fn image_proxy(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<ImageProxyQuery>,
+) -> Response {
+    let key = derive_image_proxy_key(state.master_key().as_bytes());
+    let Some(mut current_url) = verify_image_proxy_token(&key, &q.t, Utc::now().timestamp()) else {
+        return json_error(StatusCode::FORBIDDEN, "图片代理凭证无效或已过期");
+    };
+
+    // Always block private/loopback/metadata targets on every redirect hop to prevent SSRF/DNS rebinding.
+    for hop in 0..=MAX_IMAGE_PROXY_REDIRECTS {
+        let Ok((host, pinned_addrs)) =
+            rustmail_proto::tls::validate_outbound_http_url(&current_url, false).await
+        else {
+            return json_error(StatusCode::FORBIDDEN, "禁止代理访问该地址");
+        };
+
+        let mut builder = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(std::time::Duration::from_secs(5))
+            .timeout(std::time::Duration::from_secs(10))
+            .user_agent("RustMail-ImageProxy/1.0");
+        if !pinned_addrs.is_empty() {
+            builder = builder.resolve_to_addrs(&host, &pinned_addrs);
+        }
+        let Ok(client) = builder.build() else {
+            return json_error(StatusCode::INTERNAL_SERVER_ERROR, "初始化图片代理失败");
+        };
+
+        let Ok(mut resp) = client.get(&current_url).send().await else {
+            return json_error(StatusCode::BAD_GATEWAY, "拉取远程图片失败");
+        };
+
+        let status = resp.status();
+        if status.is_redirection() {
+            if hop >= MAX_IMAGE_PROXY_REDIRECTS {
+                return json_error(StatusCode::BAD_GATEWAY, "图片重定向次数过多");
+            }
+            let Some(loc) = resp.headers().get(LOCATION).and_then(|v| v.to_str().ok()) else {
+                return json_error(StatusCode::BAD_GATEWAY, "图片重定向缺少目标地址");
+            };
+            let Ok(next_url) = reqwest::Url::parse(&current_url).and_then(|b| b.join(loc)) else {
+                return json_error(StatusCode::BAD_GATEWAY, "图片重定向地址无效");
+            };
+            let next_str = next_url.to_string();
+            if !matches!(next_url.scheme(), "http" | "https")
+                || next_str.len() > MAX_IMAGE_PROXY_URL_LEN
+            {
+                return json_error(StatusCode::FORBIDDEN, "禁止代理访问该跳转地址");
+            }
+            current_url = next_str;
+            continue;
+        }
+
+        if !status.is_success() {
+            return json_error(StatusCode::BAD_GATEWAY, "远程图片服务返回异常");
+        }
+
+        if resp
+            .content_length()
+            .is_some_and(|len| len > MAX_IMAGE_PROXY_BYTES as u64)
+        {
+            return json_error(StatusCode::PAYLOAD_TOO_LARGE, "远程图片超过大小限制");
+        }
+
+        let header_ct = resp
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+
+        let mut buf = Vec::new();
+        loop {
+            match resp.chunk().await {
+                Ok(Some(chunk)) => {
+                    if buf.len().saturating_add(chunk.len()) > MAX_IMAGE_PROXY_BYTES {
+                        return json_error(StatusCode::PAYLOAD_TOO_LARGE, "远程图片超过大小限制");
+                    }
+                    buf.extend_from_slice(&chunk);
+                }
+                Ok(None) => break,
+                Err(_) => return json_error(StatusCode::BAD_GATEWAY, "读取远程图片中断"),
+            }
+        }
+
+        if buf.is_empty() {
+            return json_error(StatusCode::BAD_GATEWAY, "远程图片内容为空");
+        }
+        let Some(safe_mime) = detect_safe_image_mime(header_ct.as_deref(), &buf) else {
+            return json_error(StatusCode::UNSUPPORTED_MEDIA_TYPE, "不支持的图片格式");
+        };
+
+        return (
+            StatusCode::OK,
+            [
+                (CONTENT_TYPE, HeaderValue::from_static(safe_mime)),
+                (
+                    CACHE_CONTROL,
+                    HeaderValue::from_static("private, max-age=3600"),
+                ),
+                (
+                    CONTENT_SECURITY_POLICY,
+                    HeaderValue::from_static("default-src 'none'; sandbox"),
+                ),
+                (X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff")),
+            ],
+            buf,
+        )
+            .into_response();
+    }
+
+    json_error(StatusCode::BAD_GATEWAY, "拉取远程图片失败")
+}
+
+#[cfg(test)]
+mod image_proxy_tests {
+    use super::*;
+
+    #[test]
+    fn signs_verifies_and_rejects_tampered_or_expired_tokens() {
+        let key = derive_image_proxy_key(&[7u8; 32]);
+        let url = "https://cdn.example.com/banner.png";
+        let tok = sign_image_proxy_token(&key, url, 1_000).unwrap();
+        assert_eq!(
+            verify_image_proxy_token(&key, &tok, 1_000).as_deref(),
+            Some(url)
+        );
+        assert_eq!(
+            verify_image_proxy_token(&key, &tok, 1_000 + IMAGE_PROXY_TTL_SECS).as_deref(),
+            Some(url)
+        );
+        assert!(verify_image_proxy_token(&key, &tok, 1_001 + IMAGE_PROXY_TTL_SECS).is_none());
+
+        let (p, s) = tok.split_once('.').unwrap();
+        let flip = if s.ends_with('a') { 'b' } else { 'a' };
+        let bad_sig = format!("{p}.{}{flip}", &s[..s.len() - 1]);
+        assert!(verify_image_proxy_token(&key, &bad_sig, 1_000).is_none());
+        assert!(verify_image_proxy_token(&key, "invalid", 1_000).is_none());
+        assert!(sign_image_proxy_token(&key, "javascript:alert(1)", 1_000).is_none());
+        assert!(
+            sign_image_proxy_token(&key, &format!("https://a.test/{}", "x".repeat(2050)), 1_000)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn detects_safe_raster_mime_and_rejects_svg_or_spoofed_types() {
+        let png = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00];
+        let jpg = [0xFF, 0xD8, 0xFF, 0xE0];
+        let gif = b"GIF89a\x01\x00";
+        let svg = b"<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>";
+
+        assert_eq!(
+            detect_safe_image_mime(Some("image/png; charset=utf-8"), &png),
+            Some("image/png")
+        );
+        assert_eq!(
+            detect_safe_image_mime(Some("application/octet-stream"), &jpg),
+            Some("image/jpeg")
+        );
+        assert_eq!(detect_safe_image_mime(None, gif), Some("image/gif"));
+        assert_eq!(detect_safe_image_mime(Some("image/svg+xml"), svg), None);
+        assert_eq!(detect_safe_image_mime(Some("image/png"), svg), None);
+        assert_eq!(detect_safe_image_mime(Some("text/html"), &png), None);
     }
 }

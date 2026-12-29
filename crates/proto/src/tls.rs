@@ -83,6 +83,11 @@ pub fn is_forbidden_ip(ip: IpAddr) -> bool {
     }
 }
 
+fn prefer_ipv4(addrs: &mut [SocketAddr]) {
+    // Some dual-stack mail providers (e.g. Outlook.com) reject IMAP sessions over IPv6 while keeping IPv4 working.
+    addrs.sort_by_key(|a| a.is_ipv6());
+}
+
 pub async fn resolve_and_validate_addrs(
     host: &str,
     port: u16,
@@ -91,11 +96,12 @@ pub async fn resolve_and_validate_addrs(
     if clean.is_empty() || clean.bytes().any(|b| matches!(b, b'\r' | b'\n' | b'\0')) {
         return Err(ProtoError::Connection("invalid host".into()));
     }
-    let addrs: Vec<SocketAddr> = timeout(CONNECT_TIMEOUT, tokio::net::lookup_host((clean, port)))
-        .await
-        .map_err(|_| ProtoError::Connection(format!("dns timeout: {clean}")))?
-        .map_err(|e| ProtoError::Connection(format!("dns resolve {clean}: {e}")))?
-        .collect();
+    let mut addrs: Vec<SocketAddr> =
+        timeout(CONNECT_TIMEOUT, tokio::net::lookup_host((clean, port)))
+            .await
+            .map_err(|_| ProtoError::Connection(format!("dns timeout: {clean}")))?
+            .map_err(|e| ProtoError::Connection(format!("dns resolve {clean}: {e}")))?
+            .collect();
     if addrs.is_empty() {
         return Err(ProtoError::Connection(format!(
             "dns returned no address for {clean}"
@@ -110,6 +116,7 @@ pub async fn resolve_and_validate_addrs(
             }
         }
     }
+    prefer_ipv4(&mut addrs);
     Ok(addrs)
 }
 
@@ -145,7 +152,7 @@ pub async fn validate_outbound_http_url(
             }
             return Ok((host, vec![SocketAddr::new(ip, port)]));
         }
-        let addrs: Vec<SocketAddr> = timeout(
+        let mut addrs: Vec<SocketAddr> = timeout(
             CONNECT_TIMEOUT,
             tokio::net::lookup_host((host.as_str(), port)),
         )
@@ -158,6 +165,7 @@ pub async fn validate_outbound_http_url(
                 "禁止访问内网、环回或元数据地址".into(),
             ));
         }
+        prefer_ipv4(&mut addrs);
         return Ok((host, addrs));
     }
     Ok((host, Vec::new()))
@@ -291,5 +299,16 @@ mod tests {
         assert!(validate_xoauth2_field("tok", "ya29.valid").is_ok());
         assert!(validate_xoauth2_field("tok", "a\x01auth=Bearer evil").is_err());
         assert!(validate_xoauth2_field("tok", "a\r\nb").is_err());
+    }
+
+    #[test]
+    fn prefer_ipv4_keeps_ipv6_fallback() {
+        let v6_a: SocketAddr = "[2603:1036:308:2829::2]:993".parse().unwrap();
+        let v4_a: SocketAddr = "52.98.10.1:993".parse().unwrap();
+        let v6_b: SocketAddr = "[2603:1036:308:2829::3]:993".parse().unwrap();
+        let v4_b: SocketAddr = "52.98.10.2:993".parse().unwrap();
+        let mut addrs = vec![v6_a, v4_a, v6_b, v4_b];
+        prefer_ipv4(&mut addrs);
+        assert_eq!(addrs, vec![v4_a, v4_b, v6_a, v6_b]);
     }
 }
