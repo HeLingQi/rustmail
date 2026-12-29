@@ -30,6 +30,8 @@ const SPA_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' '
 pub fn build_app(state: Arc<AppState>) -> Router {
     let mut app = Router::new()
         .route("/api/healthz", get(api::system::healthz))
+        .route("/privacy", get(assets::serve_privacy))
+        .route("/terms", get(assets::serve_terms))
         .merge(api::auth::router())
         .merge(api::accounts::router())
         .merge(api::mail::router())

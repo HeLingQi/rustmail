@@ -45,6 +45,7 @@ async function handleLogin() {
       <div class="flex flex-col items-center gap-3">
         <img src="/favicon.svg" alt="RustMail" class="w-12 h-12 rounded-inner" />
         <h1 class="text-xl font-semibold text-ink-primary tracking-tight">RustMail</h1>
+        <p class="text-xs text-ink-muted">自托管安全网页邮箱客户端</p>
       </div>
 
       <AppButton
@@ -58,6 +59,12 @@ async function handleLogin() {
       </AppButton>
 
       <p v-if="errorText" class="text-xs text-red-500 text-center">{{ errorText }}</p>
+
+      <div class="flex items-center gap-3 text-xs text-ink-muted pt-1">
+        <a href="/privacy" class="hover:text-ink-primary hover:underline">隐私权政策</a>
+        <span>·</span>
+        <a href="/terms" class="hover:text-ink-primary hover:underline">服务条款</a>
+      </div>
     </div>
   </div>
 </template>

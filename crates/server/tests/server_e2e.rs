@@ -1510,6 +1510,63 @@ async fn end_to_end_mail_crm_campaign_tracking_ai_and_backup() {
         .await;
     assert_eq!(st, StatusCode::FORBIDDEN);
 
+    // Public OAuth branding pages and PNG logo (accessible without authentication).
+    let (st, hdrs, body) = h
+        .send(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/privacy")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(
+        hdrs.get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.starts_with("text/html"))
+    );
+    let privacy_text = String::from_utf8(body).unwrap();
+    assert!(privacy_text.contains("Privacy Policy"));
+    assert!(privacy_text.contains("Google API Services User Data Policy"));
+
+    let (st, hdrs, body) = h
+        .send(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/terms")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(
+        hdrs.get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.starts_with("text/html"))
+    );
+    assert!(
+        String::from_utf8(body)
+            .unwrap()
+            .contains("Terms of Service")
+    );
+
+    let (st, hdrs, body) = h
+        .send(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/logo.png")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        hdrs.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()),
+        Some("image/png")
+    );
+    assert!(body.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]));
+
     let (st, _, flag_res) = h
         .json_req(
             Method::POST,
