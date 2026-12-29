@@ -4,7 +4,9 @@ const toast = useToastStore()
 </script>
 
 <template>
-  <div
+  <TransitionGroup
+    name="toast-slide"
+    tag="div"
     class="fixed bottom-[calc(4.25rem+env(safe-area-inset-bottom))] left-4 right-4 md:left-auto md:bottom-5 md:right-5 md:max-w-sm flex flex-col gap-2 pointer-events-none"
     style="z-index: var(--z-toast)"
   >
@@ -20,5 +22,5 @@ const toast = useToastStore()
     >
       {{ t.message }}
     </div>
-  </div>
+  </TransitionGroup>
 </template>

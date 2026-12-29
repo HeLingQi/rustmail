@@ -132,7 +132,11 @@ onUnmounted(() => {
   <div v-if="auth.authenticated" class="h-full flex bg-surface-0 text-ink-primary overflow-hidden">
     <NavRail />
     <main class="flex-1 min-w-0 h-full pt-[env(safe-area-inset-top)] pb-[calc(3.5rem+env(safe-area-inset-bottom))] md:pt-0 md:pb-0 overflow-hidden">
-      <RouterView />
+      <RouterView v-slot="{ Component }">
+        <Transition name="route-fade" mode="out-in">
+          <component :is="Component" />
+        </Transition>
+      </RouterView>
     </main>
   </div>
 </template>

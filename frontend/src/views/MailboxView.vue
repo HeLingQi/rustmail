@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import {
+  ArrowDown,
+  Check,
   ChevronLeft,
   Clock,
   Flag,
@@ -43,6 +45,168 @@ const aiSummary = ref('')
 const aiLoading = ref(false)
 
 const mobilePane = ref<'folders' | 'list' | 'reader'>('list')
+
+// Mobile pull-to-refresh state on Pane 2 message list (GPU translate3d only).
+const listScrollRef = ref<HTMLElement | null>(null)
+const PTR_MAX = 84
+const PTR_THRESHOLD = 52
+const PTR_HOLD = 44
+const ptrState = ref<'idle' | 'pulling' | 'ready' | 'refreshing' | 'done'>('idle')
+const ptrOffset = ref(0)
+const ptrDragging = ref(false)
+let ptrStartY = 0
+let ptrStartX = 0
+let ptrTracking = false
+let ptrActive = false
+let ptrVibrated = false
+let ptrUnmounted = false
+let ptrCleanupTimer: ReturnType<typeof setTimeout> | null = null
+let ptrStopWatch: (() => void) | null = null
+
+function collapsePtr() {
+  if (ptrCleanupTimer) {
+    clearTimeout(ptrCleanupTimer)
+    ptrCleanupTimer = null
+  }
+  ptrOffset.value = 0
+  ptrCleanupTimer = setTimeout(() => {
+    ptrState.value = 'idle'
+    ptrCleanupTimer = null
+  }, 280)
+}
+
+function activeFolderAccountId(): string | null {
+  if (mail.activeScope.type !== 'folder') return null
+  const folderId = mail.activeScope.id
+  for (const [accId, folders] of Object.entries(mail.foldersByAccount)) {
+    if (folders.some((f) => f.id === folderId)) return accId
+  }
+  return null
+}
+
+function onPtrStart(e: TouchEvent) {
+  if (e.touches.length !== 1 || ptrState.value === 'refreshing') return
+  const el = listScrollRef.value
+  if (!el || el.scrollTop > 0) return
+  if (ptrCleanupTimer) {
+    clearTimeout(ptrCleanupTimer)
+    ptrCleanupTimer = null
+  }
+  ptrStartY = e.touches[0].clientY
+  ptrStartX = e.touches[0].clientX
+  ptrTracking = true
+  ptrActive = false
+  ptrVibrated = false
+}
+
+function onPtrMove(e: TouchEvent) {
+  if (!ptrTracking || e.touches.length !== 1) return
+  const el = listScrollRef.value
+  if (!el) return
+  const dy = e.touches[0].clientY - ptrStartY
+  const dx = e.touches[0].clientX - ptrStartX
+  if (!ptrActive) {
+    if (el.scrollTop > 0 || dy <= 0 || Math.abs(dx) > dy) {
+      ptrTracking = false
+      return
+    }
+    if (dy < 8) return
+    ptrActive = true
+    ptrDragging.value = true
+  }
+  if (dy <= 0) {
+    ptrOffset.value = 0
+    ptrState.value = 'idle'
+    return
+  }
+  if (e.cancelable) e.preventDefault()
+  const damped = Math.min(PTR_MAX, Math.round(PTR_MAX * (1 - Math.exp(-dy / 135))))
+  ptrOffset.value = damped
+  if (damped >= PTR_THRESHOLD) {
+    ptrState.value = 'ready'
+    if (!ptrVibrated) {
+      ptrVibrated = true
+      navigator.vibrate?.(10)
+    }
+  } else {
+    ptrState.value = 'pulling'
+    ptrVibrated = false
+  }
+}
+
+function onPtrEnd() {
+  if (!ptrTracking) return
+  ptrTracking = false
+  const shouldRefresh = ptrActive && ptrOffset.value >= PTR_THRESHOLD
+  ptrActive = false
+  ptrDragging.value = false
+  if (shouldRefresh) {
+    void triggerPullRefresh()
+  } else {
+    collapsePtr()
+  }
+}
+
+async function triggerPullRefresh() {
+  if (ptrCleanupTimer) {
+    clearTimeout(ptrCleanupTimer)
+    ptrCleanupTimer = null
+  }
+  ptrState.value = 'refreshing'
+  ptrOffset.value = PTR_HOLD
+  const startedAt = Date.now()
+  try {
+    let syncTriggered = false
+    const accId = activeFolderAccountId()
+    const targetEnabled = accId
+      ? mail.accounts.some((a) => a.id === accId && a.enabled)
+      : mail.accounts.some((a) => a.enabled)
+    if (targetEnabled) {
+      await api.post(
+        accId ? `/api/accounts/${encodeURIComponent(accId)}/sync` : '/api/accounts/sync-all',
+      )
+      mail.syncing = true
+      syncTriggered = true
+    }
+    await Promise.all([mail.loadMessages(), mail.refreshSideCounts()])
+    if (syncTriggered && mail.syncing && !ptrUnmounted) {
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(() => {
+          ptrStopWatch?.()
+          ptrStopWatch = null
+          if (mail.syncing && !mail.syncStatus) mail.syncing = false
+          resolve()
+        }, 6000)
+        ptrStopWatch = watch(
+          () => mail.syncing,
+          (syncing) => {
+            if (!syncing) {
+              clearTimeout(timer)
+              ptrStopWatch?.()
+              ptrStopWatch = null
+              resolve()
+            }
+          },
+        )
+      })
+      if (!ptrUnmounted) {
+        await Promise.all([mail.loadMessages(), mail.refreshSideCounts()]).catch(() => {})
+      }
+    }
+    if (ptrUnmounted) return
+    const elapsed = Date.now() - startedAt
+    if (elapsed < 420) {
+      await new Promise((r) => setTimeout(r, 420 - elapsed))
+    }
+    if (ptrUnmounted) return
+    ptrState.value = 'done'
+    ptrCleanupTimer = setTimeout(collapsePtr, 450)
+  } catch (e) {
+    if (ptrUnmounted) return
+    toast.error((e as Error).message || '刷新失败')
+    collapsePtr()
+  }
+}
 
 const selectedSummary = computed(
   () => mail.messages.find((m) => m.id === mail.selectedMessageId) || null,
@@ -209,7 +373,12 @@ function onHotkeys(e: KeyboardEvent) {
 }
 
 onMounted(() => window.addEventListener('keydown', onHotkeys))
-onUnmounted(() => window.removeEventListener('keydown', onHotkeys))
+onUnmounted(() => {
+  ptrUnmounted = true
+  if (ptrCleanupTimer) clearTimeout(ptrCleanupTimer)
+  ptrStopWatch?.()
+  window.removeEventListener('keydown', onHotkeys)
+})
 </script>
 
 <template>
@@ -239,8 +408,8 @@ onUnmounted(() => window.removeEventListener('keydown', onHotkeys))
     <template v-else>
     <!-- Pane 1: Folder Sidebar -->
     <aside
-      class="absolute inset-0 z-20 md:static md:z-auto w-full md:w-60 shrink-0 h-full flex flex-col bg-surface-2 hairline-r overflow-hidden transition-transform duration-200 ease-out will-change-transform motion-reduce:transition-none md:transition-none md:transform-none"
-      :class="mobilePane === 'folders' ? 'translate-x-0 pointer-events-auto' : '-translate-x-full pointer-events-none md:translate-x-0 md:pointer-events-auto'"
+      class="pane-slide absolute inset-0 z-20 md:static md:z-auto w-full md:w-60 shrink-0 h-full flex flex-col bg-surface-2 hairline-r overflow-hidden will-change-transform md:transition-none md:transform-none"
+      :class="mobilePane === 'folders' ? 'translate-x-0 opacity-100 shadow-2xl md:shadow-none pointer-events-auto' : '-translate-x-full opacity-95 pointer-events-none md:translate-x-0 md:opacity-100 md:pointer-events-auto'"
     >
       <div class="p-3 hairline-b space-y-2">
         <div class="flex items-center gap-1.5">
@@ -365,12 +534,19 @@ onUnmounted(() => window.removeEventListener('keydown', onHotkeys))
 
     <!-- Pane 2: Message List -->
     <section
-      class="relative z-10 md:static md:z-auto w-full md:w-80 lg:w-96 shrink-0 h-full flex flex-col bg-surface-1 hairline-r overflow-hidden"
+      class="pane-slide relative z-10 md:static md:z-auto w-full md:w-80 lg:w-96 shrink-0 h-full flex flex-col bg-surface-1 hairline-r overflow-hidden md:transition-none md:transform-none"
+      :class="
+        mobilePane === 'reader'
+          ? '-translate-x-8 opacity-90 md:translate-x-0 md:opacity-100'
+          : mobilePane === 'folders'
+            ? 'translate-x-8 opacity-90 md:translate-x-0 md:opacity-100'
+            : 'translate-x-0 opacity-100'
+      "
     >
       <div class="p-2.5 hairline-b space-y-2">
         <div class="flex items-center gap-1.5">
           <button
-            class="md:hidden min-h-[32px] px-2.5 py-1 rounded-inner bg-surface-3 active:bg-surface-2 text-xs shrink-0"
+            class="md:hidden min-h-[32px] px-2.5 py-1 rounded-inner bg-surface-3 active:bg-surface-2 active:scale-95 transition-[background-color,transform] duration-150 text-xs shrink-0"
             @click="mobilePane = 'folders'"
           >
             文件夹
@@ -393,14 +569,14 @@ onUnmounted(() => window.removeEventListener('keydown', onHotkeys))
             <button
               v-for="f in ([['all', '全部'], ['unread', '未读'], ['flagged', '旗标']] as const)"
               :key="f[0]"
-              class="px-2 py-1 rounded-inner transition-colors"
+              class="px-2 py-1 rounded-inner transition-[background-color,color,transform] duration-150 active:scale-95"
               :class="mail.filter === f[0] ? 'bg-accent-soft text-accent font-medium' : 'text-ink-secondary hover:bg-surface-3'"
               @click="mail.filter = f[0]; mail.loadMessages()"
             >
               {{ f[1] }}
             </button>
             <button
-              class="px-2 py-1 rounded-inner transition-colors"
+              class="px-2 py-1 rounded-inner transition-[background-color,color,transform] duration-150 active:scale-95"
               :class="mail.threaded ? 'bg-accent-soft text-accent font-medium' : 'text-ink-secondary hover:bg-surface-3'"
               @click="mail.threaded = !mail.threaded; mail.loadMessages()"
             >
@@ -458,65 +634,105 @@ onUnmounted(() => window.removeEventListener('keydown', onHotkeys))
         </div>
       </div>
 
-      <div class="flex-1 overflow-y-auto divide-y divide-[var(--border-hairline)]">
-        <AppEmptyState
-          v-if="!mail.loadingList && mail.messages.length === 0"
-          title="暂无匹配的邮件"
-          description="尝试切换文件夹、清空搜索词，或点击收取同步最新邮件。"
-        />
+      <div class="relative flex-1 min-h-0 overflow-hidden bg-surface-0">
+        <!-- Mobile Pull-to-Refresh Indicator -->
         <div
-          v-for="m in mail.messages"
-          :key="m.id"
-          class="px-3 py-2.5 cursor-pointer select-none transition-colors hover:bg-surface-2 active:bg-surface-3"
-          :class="mail.selectedMessageId === m.id ? 'bg-accent-soft/70' : ''"
-          @click="openMsg(m.id)"
+          v-show="ptrOffset > 0 || ptrState !== 'idle'"
+          class="absolute inset-x-0 top-0 h-11 flex items-center justify-center gap-1.5 text-xs text-ink-muted pointer-events-none select-none z-0 transition-opacity duration-150"
+          :style="{
+            opacity: ptrState === 'refreshing' || ptrState === 'done' ? 1 : Math.min(1, ptrOffset / 34),
+          }"
         >
-          <div class="flex items-center gap-2">
-            <input
-              type="checkbox"
-              :checked="mail.selectedIds.has(m.id)"
-              class="rounded shrink-0"
-              @click.stop="toggleRow(m.id)"
-            />
-            <span
-              class="w-1.5 h-1.5 rounded-full shrink-0"
-              :class="m.is_read ? 'bg-transparent' : 'bg-accent'"
-            />
-            <span class="text-xs truncate flex-1" :class="m.is_read ? 'text-ink-secondary' : 'font-semibold text-ink-primary'">
-              {{ m.from_name || m.from_addr }}
-            </span>
-            <span class="text-[11px] text-ink-muted tabular-nums shrink-0">
-              {{ formatTimeShort(m.sent_at) }}
-            </span>
-          </div>
-          <div class="mt-1 pl-6 flex items-center gap-1.5">
-            <span class="text-xs truncate flex-1" :class="m.is_read ? 'text-ink-primary' : 'font-semibold text-ink-primary'">
-              {{ m.subject || '(无主题)' }}
-            </span>
-            <Paperclip v-if="m.has_attachments" :size="12" class="text-ink-muted shrink-0" />
-            <Flag
-              :size="12"
-              class="shrink-0"
-              :class="m.is_flagged ? 'text-amber-500 fill-amber-500' : 'text-ink-muted/40 hover:text-amber-500'"
-              @click.stop="toggleFlag(m.id)"
-            />
-          </div>
-          <p class="mt-0.5 pl-6 text-[11px] text-ink-muted truncate">{{ m.snippet }}</p>
-          <div v-if="m.tags.length || m.track_status !== 'none' || (mail.threadCounts[m.thread_id] || 0) > 1" class="mt-1 pl-6 flex flex-wrap gap-1">
-            <AppBadge v-if="(mail.threadCounts[m.thread_id] || 0) > 1" tone="blue">
-              {{ mail.threadCounts[m.thread_id] }} 封会话
-            </AppBadge>
-            <AppBadge v-if="m.track_status !== 'none'" tone="green">
-              {{ trackStatusLabel(m.track_status) }}
-            </AppBadge>
-            <span
-              v-for="t in m.tags"
-              :key="t.id"
-              class="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] text-white"
-              :style="{ backgroundColor: t.color }"
-            >
-              {{ t.name }}
-            </span>
+          <Loader2 v-if="ptrState === 'refreshing'" :size="15" class="animate-spin text-accent shrink-0" />
+          <Check v-else-if="ptrState === 'done'" :size="15" class="text-emerald-500 shrink-0" />
+          <ArrowDown
+            v-else
+            :size="15"
+            class="transition-transform duration-200 shrink-0"
+            :class="ptrState === 'ready' ? 'rotate-180 text-accent scale-110' : 'text-ink-muted'"
+          />
+          <span class="truncate max-w-[240px]" :class="ptrState === 'ready' ? 'text-accent font-medium' : ''">
+            {{
+              ptrState === 'refreshing'
+                ? mail.syncStatus || '正在收取新邮件…'
+                : ptrState === 'done'
+                  ? '已刷新'
+                  : ptrState === 'ready'
+                    ? '松手立即收取'
+                    : '下拉刷新邮件'
+            }}
+          </span>
+        </div>
+
+        <div
+          ref="listScrollRef"
+          class="relative z-10 h-full overflow-y-auto overscroll-y-contain bg-surface-1 divide-y divide-[var(--border-hairline)]"
+          :class="ptrDragging ? '' : 'pane-slide'"
+          :style="ptrState !== 'idle' || ptrOffset > 0 ? { transform: `translate3d(0, ${ptrOffset}px, 0)` } : undefined"
+          @touchstart.passive="onPtrStart"
+          @touchmove="onPtrMove"
+          @touchend.passive="onPtrEnd"
+          @touchcancel.passive="onPtrEnd"
+        >
+          <AppEmptyState
+            v-if="!mail.loadingList && mail.messages.length === 0"
+            title="暂无匹配的邮件"
+            description="尝试切换文件夹、清空搜索词，或下拉刷新同步最新邮件。"
+          />
+          <div
+            v-for="m in mail.messages"
+            :key="m.id"
+            class="px-3 py-2.5 cursor-pointer select-none transition-[background-color,transform] duration-150 hover:bg-surface-2 active:bg-surface-3 active:scale-[0.992]"
+            :class="mail.selectedMessageId === m.id ? 'bg-accent-soft/70' : ''"
+            @click="openMsg(m.id)"
+          >
+            <div class="flex items-center gap-2">
+              <input
+                type="checkbox"
+                :checked="mail.selectedIds.has(m.id)"
+                class="rounded shrink-0"
+                @click.stop="toggleRow(m.id)"
+              />
+              <span
+                class="w-1.5 h-1.5 rounded-full shrink-0 transition-[opacity,transform,background-color] duration-200"
+                :class="m.is_read ? 'bg-transparent opacity-0 scale-0' : 'bg-accent opacity-100 scale-100'"
+              />
+              <span class="text-xs truncate flex-1" :class="m.is_read ? 'text-ink-secondary' : 'font-semibold text-ink-primary'">
+                {{ m.from_name || m.from_addr }}
+              </span>
+              <span class="text-[11px] text-ink-muted tabular-nums shrink-0">
+                {{ formatTimeShort(m.sent_at) }}
+              </span>
+            </div>
+            <div class="mt-1 pl-6 flex items-center gap-1.5">
+              <span class="text-xs truncate flex-1" :class="m.is_read ? 'text-ink-primary' : 'font-semibold text-ink-primary'">
+                {{ m.subject || '(无主题)' }}
+              </span>
+              <Paperclip v-if="m.has_attachments" :size="12" class="text-ink-muted shrink-0" />
+              <Flag
+                :size="12"
+                class="shrink-0 transition-transform duration-150 active:scale-125"
+                :class="m.is_flagged ? 'text-amber-500 fill-amber-500' : 'text-ink-muted/40 hover:text-amber-500'"
+                @click.stop="toggleFlag(m.id)"
+              />
+            </div>
+            <p class="mt-0.5 pl-6 text-[11px] text-ink-muted truncate">{{ m.snippet }}</p>
+            <div v-if="m.tags.length || m.track_status !== 'none' || (mail.threadCounts[m.thread_id] || 0) > 1" class="mt-1 pl-6 flex flex-wrap gap-1">
+              <AppBadge v-if="(mail.threadCounts[m.thread_id] || 0) > 1" tone="blue">
+                {{ mail.threadCounts[m.thread_id] }} 封会话
+              </AppBadge>
+              <AppBadge v-if="m.track_status !== 'none'" tone="green">
+                {{ trackStatusLabel(m.track_status) }}
+              </AppBadge>
+              <span
+                v-for="t in m.tags"
+                :key="t.id"
+                class="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] text-white"
+                :style="{ backgroundColor: t.color }"
+              >
+                {{ t.name }}
+              </span>
+            </div>
           </div>
         </div>
       </div>
@@ -524,8 +740,8 @@ onUnmounted(() => window.removeEventListener('keydown', onHotkeys))
 
     <!-- Pane 3: Reader -->
     <section
-      class="absolute inset-0 z-20 md:static md:z-auto flex-1 min-w-0 h-full flex flex-col bg-surface-1 overflow-hidden transition-transform duration-200 ease-out will-change-transform motion-reduce:transition-none md:transition-none md:transform-none"
-      :class="mobilePane === 'reader' ? 'translate-x-0 pointer-events-auto' : 'translate-x-full pointer-events-none md:translate-x-0 md:pointer-events-auto'"
+      class="pane-slide absolute inset-0 z-20 md:static md:z-auto flex-1 min-w-0 h-full flex flex-col bg-surface-1 overflow-hidden will-change-transform md:transition-none md:transform-none"
+      :class="mobilePane === 'reader' ? 'translate-x-0 opacity-100 shadow-2xl md:shadow-none pointer-events-auto' : 'translate-x-full opacity-95 pointer-events-none md:translate-x-0 md:opacity-100 md:pointer-events-auto'"
     >
       <div v-if="!headerSummary" class="flex-1 flex items-center justify-center">
         <AppEmptyState
@@ -538,7 +754,7 @@ onUnmounted(() => window.removeEventListener('keydown', onHotkeys))
         <div class="px-4 md:px-5 py-3.5 hairline-b space-y-2.5 shrink-0">
           <div class="grid grid-cols-[auto_1fr] md:grid-cols-[1fr_auto] items-center md:items-start gap-x-2 gap-y-2.5">
             <button
-              class="md:hidden inline-flex items-center gap-0.5 min-h-[36px] px-2 -ml-1 rounded-inner text-xs font-medium text-accent active:bg-surface-3 whitespace-nowrap"
+              class="md:hidden inline-flex items-center gap-0.5 min-h-[36px] px-2 -ml-1 rounded-inner text-xs font-medium text-accent active:bg-surface-3 active:scale-95 transition-[background-color,transform] duration-150 whitespace-nowrap"
               @click="mobilePane = 'list'"
             >
               <ChevronLeft :size="16" />
@@ -579,7 +795,7 @@ onUnmounted(() => window.removeEventListener('keydown', onHotkeys))
             <button
               v-for="tab in ([['body', '正文'], ['plain', '纯文本'], ['corr', `往来 (${detailMatchesSelected ? mail.detail?.correspondence.length || 0 : 0})`], ['track', `追踪 (${currentDetail?.track_events.length || 0})`]] as const)"
               :key="tab[0]"
-              class="px-2.5 py-1 rounded-inner transition-colors"
+              class="px-2.5 py-1 rounded-inner transition-[background-color,color,transform] duration-150 active:scale-95"
               :class="readerTab === tab[0] ? 'bg-accent-soft text-accent font-medium' : 'text-ink-secondary hover:bg-surface-3'"
               @click="readerTab = tab[0]"
             >
@@ -595,70 +811,90 @@ onUnmounted(() => window.removeEventListener('keydown', onHotkeys))
             <button class="underline font-medium shrink-0" @click="reloadRemoteImages">通过服务器代理加载图片</button>
           </div>
 
+          <Transition name="fade-up">
+            <div
+              v-if="aiSummary"
+              class="p-3 rounded-inner bg-accent-soft text-xs text-ink-primary whitespace-pre-wrap leading-relaxed"
+            >
+              {{ aiSummary }}
+            </div>
+          </Transition>
+        </div>
+
+        <Transition name="fade-up" mode="out-in">
           <div
-            v-if="aiSummary"
-            class="p-3 rounded-inner bg-accent-soft text-xs text-ink-primary whitespace-pre-wrap leading-relaxed"
+            v-if="!detailMatchesSelected || !currentDetail"
+            key="loading"
+            class="flex-1 min-h-0 p-5 space-y-3 overflow-hidden"
           >
-            {{ aiSummary }}
-          </div>
-        </div>
-
-        <div v-if="!detailMatchesSelected || !currentDetail" class="flex-1 min-h-0 flex items-center justify-center gap-2 text-xs text-ink-muted">
-          <Loader2 :size="18" class="animate-spin text-accent" />
-          <span>正在加载邮件正文…</span>
-        </div>
-
-        <div v-else class="flex-1 min-h-0 overflow-auto flex flex-col">
-          <!-- Sandboxed HTML Email Reader (no allow-scripts, no allow-same-origin) -->
-          <iframe
-            v-if="readerTab === 'body' && sanitizedHtml"
-            class="w-full flex-1 min-h-[360px] border-0"
-            sandbox="allow-popups allow-popups-to-escape-sandbox"
-            referrerpolicy="no-referrer"
-            :srcdoc="sanitizedHtml"
-            title="邮件正文"
-          />
-          <pre
-            v-else-if="readerTab === 'body' || readerTab === 'plain'"
-            class="p-5 text-sm text-ink-primary whitespace-pre-wrap font-sans leading-relaxed"
-          >{{ currentDetail.text_body }}</pre>
-
-          <div v-else-if="readerTab === 'corr'" class="p-4 space-y-2">
-            <div
-              v-for="c in mail.detail?.correspondence || []"
-              :key="c.id"
-              class="p-3 rounded-inner bg-surface-2 hairline cursor-pointer hover:bg-surface-3"
-              @click="openMsg(c.id)"
-            >
-              <div class="flex justify-between text-xs">
-                <span class="font-medium">{{ c.subject }}</span>
-                <span class="text-ink-muted tabular-nums">{{ formatDateTime(c.sent_at) }}</span>
-              </div>
-              <p class="text-xs text-ink-muted mt-1 truncate">{{ c.snippet }}</p>
+            <div class="flex items-center gap-2 text-xs text-ink-muted">
+              <Loader2 :size="15" class="animate-spin text-accent" />
+              <span>正在加载邮件正文…</span>
+            </div>
+            <div class="space-y-2.5 pt-2 animate-pulse">
+              <div class="h-3.5 w-3/4 rounded bg-surface-3" />
+              <div class="h-3.5 w-full rounded bg-surface-3" />
+              <div class="h-3.5 w-5/6 rounded bg-surface-3" />
+              <div class="h-28 w-full rounded-outer bg-surface-2 mt-4" />
             </div>
           </div>
 
-          <div v-else class="p-4 space-y-2">
-            <AppEmptyState v-if="currentDetail.track_events.length === 0" title="暂无追踪事件" />
-            <div
-              v-for="ev in currentDetail.track_events"
-              :key="ev.id"
-              class="p-3 rounded-inner bg-surface-2 hairline text-xs flex items-start justify-between gap-3"
-            >
-              <div>
-                <div class="font-medium text-ink-primary">
-                  {{ ev.kind }}
-                  <span v-if="ev.is_privacy_proxy" class="text-amber-600">（隐私代理预加载）</span>
+          <div
+            v-else
+            :key="`${currentDetail.summary.id}-${readerTab}`"
+            class="flex-1 min-h-0 overflow-auto flex flex-col"
+          >
+            <!-- Sandboxed HTML Email Reader (no allow-scripts, no allow-same-origin) -->
+            <iframe
+              v-if="readerTab === 'body' && sanitizedHtml"
+              class="w-full flex-1 min-h-[360px] border-0"
+              sandbox="allow-popups allow-popups-to-escape-sandbox"
+              referrerpolicy="no-referrer"
+              :srcdoc="sanitizedHtml"
+              title="邮件正文"
+            />
+            <pre
+              v-else-if="readerTab === 'body' || readerTab === 'plain'"
+              class="p-5 text-sm text-ink-primary whitespace-pre-wrap font-sans leading-relaxed"
+            >{{ currentDetail.text_body }}</pre>
+
+            <div v-else-if="readerTab === 'corr'" class="p-4 space-y-2">
+              <div
+                v-for="c in mail.detail?.correspondence || []"
+                :key="c.id"
+                class="p-3 rounded-inner bg-surface-2 hairline cursor-pointer hover:bg-surface-3 active:scale-[0.99] transition-[background-color,transform] duration-150"
+                @click="openMsg(c.id)"
+              >
+                <div class="flex justify-between text-xs">
+                  <span class="font-medium">{{ c.subject }}</span>
+                  <span class="text-ink-muted tabular-nums">{{ formatDateTime(c.sent_at) }}</span>
                 </div>
-                <div class="text-ink-muted mt-0.5">{{ ev.detail || ev.user_agent || '—' }}</div>
+                <p class="text-xs text-ink-muted mt-1 truncate">{{ c.snippet }}</p>
               </div>
-              <div class="text-right text-ink-muted tabular-nums shrink-0">
-                <div>{{ formatDateTime(ev.occurred_at) }}</div>
-                <div v-if="ev.ip">{{ ev.ip }}</div>
+            </div>
+
+            <div v-else class="p-4 space-y-2">
+              <AppEmptyState v-if="currentDetail.track_events.length === 0" title="暂无追踪事件" />
+              <div
+                v-for="ev in currentDetail.track_events"
+                :key="ev.id"
+                class="p-3 rounded-inner bg-surface-2 hairline text-xs flex items-start justify-between gap-3"
+              >
+                <div>
+                  <div class="font-medium text-ink-primary">
+                    {{ ev.kind }}
+                    <span v-if="ev.is_privacy_proxy" class="text-amber-600">（隐私代理预加载）</span>
+                  </div>
+                  <div class="text-ink-muted mt-0.5">{{ ev.detail || ev.user_agent || '—' }}</div>
+                </div>
+                <div class="text-right text-ink-muted tabular-nums shrink-0">
+                  <div>{{ formatDateTime(ev.occurred_at) }}</div>
+                  <div v-if="ev.ip">{{ ev.ip }}</div>
+                </div>
               </div>
             </div>
           </div>
-        </div>
+        </Transition>
 
         <div
           v-if="detailMatchesSelected && currentDetail && currentDetail.attachments.length"

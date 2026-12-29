@@ -21,7 +21,7 @@ withDefaults(
   <button
     :type="type"
     :disabled="disabled || loading"
-    class="inline-flex items-center justify-center gap-1.5 rounded-inner font-medium transition-colors focus-ring disabled:opacity-50 disabled:cursor-not-allowed whitespace-nowrap"
+    class="inline-flex items-center justify-center gap-1.5 rounded-inner font-medium transition-[background-color,color,border-color,transform,opacity] duration-150 active:scale-[0.97] disabled:active:scale-100 focus-ring disabled:opacity-50 disabled:cursor-not-allowed whitespace-nowrap"
     :class="[
       size === 'sm' ? 'h-8 px-2.5 text-xs' : 'h-9 px-3.5 text-sm',
       variant === 'primary' && 'bg-accent text-white hover:bg-accent-hover',

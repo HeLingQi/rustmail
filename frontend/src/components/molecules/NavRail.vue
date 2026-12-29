@@ -37,7 +37,7 @@ async function handleLogout() {
         v-for="item in nav.visibleNavItems"
         :key="item.key"
         :to="item.to"
-        class="w-10 h-10 rounded-inner flex flex-col items-center justify-center transition-colors"
+        class="w-10 h-10 rounded-inner flex flex-col items-center justify-center transition-[background-color,color,transform] duration-150 active:scale-95"
         :class="
           current.startsWith(item.to)
             ? 'bg-white/20 text-white'
@@ -79,10 +79,19 @@ async function handleLogout() {
       v-for="item in nav.visibleNavItems"
       :key="item.key"
       :to="item.to"
-      class="flex-1 min-w-[60px] flex flex-col items-center justify-center py-1.5 rounded-inner text-[11px]"
+      class="relative flex-1 min-w-[60px] flex flex-col items-center justify-center py-1.5 rounded-inner text-[11px] transition-[color,transform] duration-150 active:scale-95"
       :class="current.startsWith(item.to) ? 'text-accent font-medium' : 'text-ink-muted'"
     >
-      <component :is="item.icon" :size="18" />
+      <span
+        class="absolute top-0 left-1/2 -translate-x-1/2 h-0.5 w-6 rounded-full bg-accent transition-[transform,opacity] duration-200 origin-center"
+        :class="current.startsWith(item.to) ? 'opacity-100 scale-x-100' : 'opacity-0 scale-x-0'"
+      />
+      <component
+        :is="item.icon"
+        :size="18"
+        class="transition-transform duration-200"
+        :class="current.startsWith(item.to) ? 'scale-105' : ''"
+      />
       <span class="truncate">{{ item.label }}</span>
     </router-link>
   </nav>
