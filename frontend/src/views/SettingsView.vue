@@ -29,6 +29,7 @@ import { MAX_NAV_TABS, MIN_NAV_TABS, type NavTabKey, useNavStore } from '@/store
 import { useThemeStore } from '@/stores/theme'
 import { useToastStore } from '@/stores/toast'
 import { useHorizontalSwipe } from '@/composables/useHorizontalSwipe'
+import { useMobileBackHistory } from '@/composables/useMobileBackHistory'
 import {
   APP_BUILD_ID,
   APP_VERSION,
@@ -229,7 +230,13 @@ const activeMeta = computed<MenuItem>(() => {
   return menuGroups.value[0].items[0]
 })
 
+const detailHistory = useMobileBackHistory(() => {
+  mobileDetailOpen.value = false
+  creatingIn.value = null
+})
+
 function openSection(key: SectionKey) {
+  if (!mobileDetailOpen.value) detailHistory.push()
   activeSection.value = key
   creatingIn.value = null
   mobileDetailOpen.value = true
@@ -238,6 +245,7 @@ function openSection(key: SectionKey) {
 function closeMobileDetail() {
   mobileDetailOpen.value = false
   creatingIn.value = null
+  detailHistory.pop()
 }
 
 // Mobile right-swipe on detail subpage returns smoothly to the grouped settings menu.

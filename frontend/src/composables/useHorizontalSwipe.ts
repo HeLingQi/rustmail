@@ -6,6 +6,7 @@ export interface HorizontalSwipeHandlers {
 }
 
 const DEAD_ZONE = 10
+const EDGE_GUARD = 24
 const FORM_TAGS = new Set(['INPUT', 'TEXTAREA', 'SELECT', 'OPTION'])
 
 export function useHorizontalSwipe(handlers: HorizontalSwipeHandlers) {
@@ -32,9 +33,15 @@ export function useHorizontalSwipe(handlers: HorizontalSwipeHandlers) {
       reset()
       return
     }
+    const x = e.touches[0].clientX
+    // Leave outer screen edges free so OS back gestures take priority on mobile.
+    if (window.innerWidth < 768 && (x < EDGE_GUARD || x > window.innerWidth - EDGE_GUARD)) {
+      reset()
+      return
+    }
     tracking = true
     lock = 'none'
-    startX = e.touches[0].clientX
+    startX = x
     startY = e.touches[0].clientY
     startTime = Date.now()
     lastDx = 0

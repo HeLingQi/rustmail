@@ -4,6 +4,7 @@ import {
   ArrowDown,
   Check,
   ChevronLeft,
+  ChevronRight,
   Clock,
   Flag,
   FolderPlus,
@@ -32,6 +33,7 @@ import { useThemeStore } from '@/stores/theme'
 import { useToastStore } from '@/stores/toast'
 import { useImeEnter } from '@/composables/useImeEnter'
 import { useHorizontalSwipe } from '@/composables/useHorizontalSwipe'
+import { useMobileBackHistory } from '@/composables/useMobileBackHistory'
 import { formatDateTime, formatTimeShort, middleTruncate, trackStatusLabel } from '@/utils/format'
 import { renderMarkdown } from '@/utils/markdown'
 import type { Account } from '@/types'
@@ -50,6 +52,68 @@ const aiSummary = ref<{ modelLabel: string; content: string } | null>(null)
 const aiLoading = ref(false)
 
 const mobilePane = ref<'folders' | 'list' | 'reader'>('list')
+const paneHistory = useMobileBackHistory(() => {
+  mobilePane.value = 'list'
+})
+
+function setMobilePane(pane: 'folders' | 'list' | 'reader') {
+  if (pane === mobilePane.value) return
+  if (pane === 'list') {
+    mobilePane.value = 'list'
+    paneHistory.pop()
+  } else {
+    if (mobilePane.value === 'list') paneHistory.push()
+    mobilePane.value = pane
+  }
+}
+
+// Persistent mailbox collapse state in sidebar (stored in localStorage).
+const COLLAPSED_ACCOUNTS_KEY = 'rustmail:collapsedAccounts'
+function loadCollapsedAccounts(): Set<string> {
+  try {
+    const raw = localStorage.getItem(COLLAPSED_ACCOUNTS_KEY)
+    const parsed = raw ? JSON.parse(raw) : []
+    return new Set(Array.isArray(parsed) ? parsed.filter((v): v is string => typeof v === 'string') : [])
+  } catch {
+    return new Set()
+  }
+}
+const collapsedAccountIds = ref<Set<string>>(loadCollapsedAccounts())
+
+function isAccountCollapsed(accId: string): boolean {
+  return collapsedAccountIds.value.has(accId)
+}
+
+function toggleAccountCollapse(accId: string) {
+  const next = new Set(collapsedAccountIds.value)
+  if (next.has(accId)) next.delete(accId)
+  else next.add(accId)
+  collapsedAccountIds.value = next
+  try {
+    localStorage.setItem(COLLAPSED_ACCOUNTS_KEY, JSON.stringify(Array.from(next)))
+  } catch {
+    // Ignore storage quota / privacy mode errors.
+  }
+}
+
+function isAccountActive(accId: string): boolean {
+  if (mail.activeScope.type !== 'folder') return false
+  const folderId = mail.activeScope.id
+  return (mail.foldersByAccount[accId] || []).some((f) => f.id === folderId)
+}
+
+function accountUnreadBadge(acc: Account): number {
+  const inbox = (mail.foldersByAccount[acc.id] || []).find((f) => f.role === 'inbox')
+  return inbox ? inbox.unread_count : acc.unread_count
+}
+
+function openAccountInbox(accId: string) {
+  const folders = mail.foldersByAccount[accId] || []
+  const target = folders.find((f) => f.role === 'inbox') || folders[0]
+  if (!target) return
+  mail.setScope({ type: 'folder', id: target.id, title: target.name })
+  setMobilePane('list')
+}
 
 // Mobile horizontal swipe gestures (pane pull/push + mail row quick actions).
 const PANE_SWIPE_THRESHOLD = 76
@@ -145,7 +209,7 @@ const readerSwipe = useHorizontalSwipe({
   onEnd: (dx, vx) => {
     const shouldClose = dx > PANE_SWIPE_THRESHOLD || (vx > PANE_FLICK_VX && dx > PANE_FLICK_MIN_DX)
     resetPaneDrag()
-    if (shouldClose) mobilePane.value = 'list'
+    if (shouldClose) setMobilePane('list')
   },
   onCancel: resetPaneDrag,
 })
@@ -160,7 +224,7 @@ const foldersSwipe = useHorizontalSwipe({
     const shouldClose =
       dx < -PANE_SWIPE_THRESHOLD || (vx < -PANE_FLICK_VX && dx < -PANE_FLICK_MIN_DX)
     resetPaneDrag()
-    if (shouldClose) mobilePane.value = 'list'
+    if (shouldClose) setMobilePane('list')
   },
   onCancel: resetPaneDrag,
 })
@@ -223,7 +287,7 @@ const listSwipe = useHorizontalSwipe({
     if (mode === 'open-folders') {
       const shouldOpen = dx > PANE_SWIPE_THRESHOLD || (vx > PANE_FLICK_VX && dx > PANE_FLICK_MIN_DX)
       resetPaneDrag()
-      if (shouldOpen) mobilePane.value = 'folders'
+      if (shouldOpen) setMobilePane('folders')
       return
     }
     if ((mode === 'swipe-row' || mode === 'close-row') && rowId) {
@@ -477,10 +541,10 @@ function openMsg(id: string) {
     toast.error((e as Error).message || '加载邮件失败')
     if (mail.selectedMessageId === id) {
       mail.selectedMessageId = null
-      mobilePane.value = 'list'
+      setMobilePane('list')
     }
   })
-  mobilePane.value = 'reader'
+  setMobilePane('reader')
 }
 
 async function reloadRemoteImages() {
@@ -572,7 +636,7 @@ async function trashMessage(id: string) {
     if (mail.selectedMessageId === id) {
       mail.detail = null
       mail.selectedMessageId = null
-      mobilePane.value = 'list'
+      setMobilePane('list')
     }
     await mail.loadMessages()
     await mail.refreshSideCounts()
@@ -756,7 +820,7 @@ onUnmounted(() => {
                 ? 'bg-accent-soft text-accent font-medium'
                 : 'text-ink-secondary hover:bg-surface-3'
             "
-            @click="mail.setScope({ type: 'saved', id: 'today_unread', title: '今天未读' }); mobilePane = 'list'"
+            @click="mail.setScope({ type: 'saved', id: 'today_unread', title: '今天未读' }); setMobilePane('list')"
           >
             <span class="inline-flex items-center gap-2"><MailIcon :size="14" />今天未读</span>
             <span class="tabular-nums">{{ mail.todayUnreadCount }}</span>
@@ -768,7 +832,7 @@ onUnmounted(() => {
                 ? 'bg-accent-soft text-accent font-medium'
                 : 'text-ink-secondary hover:bg-surface-3'
             "
-            @click="mail.setScope({ type: 'saved', id: 'unreplied_3d', title: '三天内未回复' }); mobilePane = 'list'"
+            @click="mail.setScope({ type: 'saved', id: 'unreplied_3d', title: '三天内未回复' }); setMobilePane('list')"
           >
             <span class="inline-flex items-center gap-2"><Clock :size="14" />三天内未回复</span>
             <span class="tabular-nums">{{ mail.unreplied3dCount }}</span>
@@ -790,7 +854,7 @@ onUnmounted(() => {
                 ? 'bg-accent-soft text-accent font-medium'
                 : 'text-ink-secondary hover:bg-surface-3'
             "
-            @click="mail.setScope({ type: 'tag', id: tag.id, title: tag.name }); mobilePane = 'list'"
+            @click="mail.setScope({ type: 'tag', id: tag.id, title: tag.name }); setMobilePane('list')"
           >
             <span class="w-2.5 h-2.5 rounded-full shrink-0" :style="{ backgroundColor: tag.color }" />
             <span class="truncate">{{ tag.name }}</span>
@@ -815,34 +879,68 @@ onUnmounted(() => {
           @contextmenu.prevent="openAccountMenu($event, acc)"
         >
           <div
-            class="px-2.5 py-1 flex items-center justify-between text-[11px] font-semibold text-ink-primary transition-colors"
-            :class="accountMenu?.account.id === acc.id ? 'rounded-inner bg-surface-3/80' : ''"
+            class="px-1 py-1 rounded-inner flex items-center gap-1 text-[11px] font-semibold transition-colors"
+            :class="[
+              accountMenu?.account.id === acc.id
+                ? 'bg-surface-3/80 text-ink-primary'
+                : isAccountCollapsed(acc.id) && isAccountActive(acc.id)
+                  ? 'bg-accent-soft text-accent'
+                  : 'text-ink-primary hover:bg-surface-3/60',
+            ]"
           >
-            <span class="truncate">{{ acc.name }}</span>
             <button
-              class="text-ink-muted hover:text-accent"
+              type="button"
+              class="w-6 h-6 rounded flex items-center justify-center text-ink-muted hover:text-ink-primary shrink-0"
+              :aria-expanded="!isAccountCollapsed(acc.id)"
+              :title="isAccountCollapsed(acc.id) ? '展开文件夹' : '折叠文件夹'"
+              @click.stop="toggleAccountCollapse(acc.id)"
+            >
+              <ChevronRight
+                :size="13"
+                class="transition-transform duration-150"
+                :class="isAccountCollapsed(acc.id) ? '' : 'rotate-90'"
+              />
+            </button>
+            <button
+              type="button"
+              class="flex-1 min-w-0 text-left truncate py-0.5"
+              @click="openAccountInbox(acc.id)"
+            >
+              {{ acc.name }}
+            </button>
+            <span
+              v-if="isAccountCollapsed(acc.id) && accountUnreadBadge(acc) > 0"
+              class="tabular-nums text-[11px] font-semibold text-accent px-1 shrink-0"
+            >
+              {{ accountUnreadBadge(acc) }}
+            </span>
+            <button
+              type="button"
+              class="w-6 h-6 rounded flex items-center justify-center text-ink-muted hover:text-accent shrink-0"
               title="新建文件夹"
-              @click="createFolderPrompt(acc.id)"
+              @click.stop="createFolderPrompt(acc.id)"
             >
               <FolderPlus :size="13" />
             </button>
           </div>
-          <button
-            v-for="fld in mail.foldersByAccount[acc.id] || []"
-            :key="fld.id"
-            class="w-full px-2.5 py-1.5 rounded-inner text-xs flex items-center justify-between transition-colors"
-            :class="
-              mail.activeScope.type === 'folder' && mail.activeScope.id === fld.id
-                ? 'bg-accent-soft text-accent font-medium'
-                : 'text-ink-secondary hover:bg-surface-3'
-            "
-            @click="mail.setScope({ type: 'folder', id: fld.id, title: fld.name }); mobilePane = 'list'"
-          >
-            <span class="truncate">{{ fld.name }}</span>
-            <span v-if="fld.unread_count > 0" class="tabular-nums font-semibold text-accent">
-              {{ fld.unread_count }}
-            </span>
-          </button>
+          <div v-show="!isAccountCollapsed(acc.id)" class="space-y-0.5 pl-3">
+            <button
+              v-for="fld in mail.foldersByAccount[acc.id] || []"
+              :key="fld.id"
+              class="w-full px-2.5 py-1.5 rounded-inner text-xs flex items-center justify-between transition-colors"
+              :class="
+                mail.activeScope.type === 'folder' && mail.activeScope.id === fld.id
+                  ? 'bg-accent-soft text-accent font-medium'
+                  : 'text-ink-secondary hover:bg-surface-3'
+              "
+              @click="mail.setScope({ type: 'folder', id: fld.id, title: fld.name }); setMobilePane('list')"
+            >
+              <span class="truncate">{{ fld.name }}</span>
+              <span v-if="fld.unread_count > 0" class="tabular-nums font-semibold text-accent">
+                {{ fld.unread_count }}
+              </span>
+            </button>
+          </div>
         </div>
       </div>
 
@@ -868,7 +966,7 @@ onUnmounted(() => {
         <div class="flex items-center gap-1.5">
           <button
             class="md:hidden min-h-[32px] px-2.5 py-1 rounded-inner bg-surface-3 active:bg-surface-2 active:scale-95 transition-[background-color,transform] duration-150 text-xs shrink-0"
-            @click="mobilePane = 'folders'"
+            @click="setMobilePane('folders')"
           >
             文件夹
           </button>
@@ -1117,12 +1215,6 @@ onUnmounted(() => {
       @touchend.passive="readerSwipe.onTouchEnd"
       @touchcancel.passive="readerSwipe.onTouchCancel"
     >
-      <!-- Left-edge swipe zone so right-swipe back works even over the sandboxed email iframe -->
-      <div
-        v-if="mobilePane === 'reader'"
-        class="md:hidden absolute left-0 top-0 bottom-0 w-6 z-30"
-        aria-hidden="true"
-      />
       <div v-if="!headerSummary" class="flex-1 flex items-center justify-center">
         <AppEmptyState
           title="欢迎使用 RustMail"
@@ -1131,11 +1223,11 @@ onUnmounted(() => {
       </div>
 
       <template v-else>
-        <div class="px-4 md:px-5 py-3.5 hairline-b space-y-2.5 shrink-0">
+        <div class="px-3.5 py-2.5 md:px-5 md:py-3.5 hairline-b space-y-2 md:space-y-2.5 shrink-0">
           <div class="grid grid-cols-[auto_1fr] md:grid-cols-[1fr_auto] items-center md:items-start gap-x-2 gap-y-2.5">
             <button
               class="md:hidden inline-flex items-center gap-0.5 min-h-[36px] px-2 -ml-1 rounded-inner text-xs font-medium text-accent active:bg-surface-3 active:scale-95 transition-[background-color,transform] duration-150 whitespace-nowrap"
-              @click="mobilePane = 'list'"
+              @click="setMobilePane('list')"
             >
               <ChevronLeft :size="16" />
               返回列表
@@ -1237,12 +1329,13 @@ onUnmounted(() => {
           <div
             v-else
             :key="`${currentDetail.summary.id}-${readerTab}`"
-            class="flex-1 min-h-0 overflow-auto flex flex-col"
+            class="flex-1 min-h-0 flex flex-col"
+            :class="readerTab === 'body' && sanitizedHtml ? 'overflow-hidden' : 'overflow-y-auto'"
           >
             <!-- Sandboxed HTML Email Reader (no allow-scripts, no allow-same-origin) -->
             <iframe
               v-if="readerTab === 'body' && sanitizedHtml"
-              class="w-full flex-1 min-h-[360px] border-0"
+              class="w-full flex-1 min-h-0 border-0"
               sandbox="allow-popups allow-popups-to-escape-sandbox"
               referrerpolicy="no-referrer"
               :srcdoc="sanitizedHtml"
