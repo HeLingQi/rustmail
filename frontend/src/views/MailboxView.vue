@@ -34,6 +34,7 @@ import { useImeEnter } from '@/composables/useImeEnter'
 import { useHorizontalSwipe } from '@/composables/useHorizontalSwipe'
 import { formatDateTime, formatTimeShort, middleTruncate, trackStatusLabel } from '@/utils/format'
 import { renderMarkdown } from '@/utils/markdown'
+import type { Account } from '@/types'
 
 const mail = useMailStore()
 const theme = useThemeStore()
@@ -513,6 +514,29 @@ async function syncAll() {
   }
 }
 
+const accountMenu = ref<{ account: Account; x: number; y: number } | null>(null)
+
+function openAccountMenu(e: MouseEvent, acc: Account) {
+  const x = Math.max(8, Math.min(e.clientX, window.innerWidth - 224))
+  const y = Math.max(8, Math.min(e.clientY, window.innerHeight - 96))
+  accountMenu.value = { account: acc, x, y }
+}
+
+function closeAccountMenu() {
+  accountMenu.value = null
+}
+
+async function syncAccount(acc: Account) {
+  closeAccountMenu()
+  try {
+    await api.post(`/api/accounts/${encodeURIComponent(acc.id)}/sync`)
+    mail.syncing = true
+    toast.info(`已开始同步「${acc.name}」`)
+  } catch (e) {
+    toast.error((e as Error).message)
+  }
+}
+
 async function toggleFlag(id: string) {
   try {
     const res = await api.post<{ is_flagged: boolean }>(`/api/messages/${encodeURIComponent(id)}/flag`)
@@ -626,6 +650,10 @@ async function runAiSummary() {
 }
 
 function onHotkeys(e: KeyboardEvent) {
+  if (e.key === 'Escape' && accountMenu.value) {
+    closeAccountMenu()
+    return
+  }
   const tag = (e.target as HTMLElement | null)?.tagName
   if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return
   if (e.key === 'j' || e.key === 'k') {
@@ -638,13 +666,19 @@ function onHotkeys(e: KeyboardEvent) {
   }
 }
 
-onMounted(() => window.addEventListener('keydown', onHotkeys))
+onMounted(() => {
+  window.addEventListener('keydown', onHotkeys)
+  window.addEventListener('pointerdown', closeAccountMenu)
+  window.addEventListener('resize', closeAccountMenu)
+})
 onUnmounted(() => {
   ptrUnmounted = true
   if (ptrCleanupTimer) clearTimeout(ptrCleanupTimer)
   if (rowCloseTimer) clearTimeout(rowCloseTimer)
   ptrStopWatch?.()
   window.removeEventListener('keydown', onHotkeys)
+  window.removeEventListener('pointerdown', closeAccountMenu)
+  window.removeEventListener('resize', closeAccountMenu)
 })
 </script>
 
@@ -708,7 +742,7 @@ onUnmounted(() => {
         </button>
       </div>
 
-      <div class="flex-1 overflow-y-auto p-2 space-y-4">
+      <div class="flex-1 overflow-y-auto p-2 space-y-4" @scroll.passive="closeAccountMenu">
         <!-- Saved Searches -->
         <div>
           <div class="px-2.5 py-1 text-[11px] font-medium text-ink-muted flex items-center gap-1.5">
@@ -774,8 +808,16 @@ onUnmounted(() => {
           </AppButton>
         </div>
 
-        <div v-for="acc in mail.accounts" :key="acc.id" class="space-y-0.5">
-          <div class="px-2.5 py-1 flex items-center justify-between text-[11px] font-semibold text-ink-primary">
+        <div
+          v-for="acc in mail.accounts"
+          :key="acc.id"
+          class="space-y-0.5"
+          @contextmenu.prevent="openAccountMenu($event, acc)"
+        >
+          <div
+            class="px-2.5 py-1 flex items-center justify-between text-[11px] font-semibold text-ink-primary transition-colors"
+            :class="accountMenu?.account.id === acc.id ? 'rounded-inner bg-surface-3/80' : ''"
+          >
             <span class="truncate">{{ acc.name }}</span>
             <button
               class="text-ink-muted hover:text-accent"
@@ -1277,5 +1319,40 @@ onUnmounted(() => {
       @close="composeOpen = false"
       @sent="mail.loadMessages()"
     />
+
+    <Teleport to="body">
+      <Transition name="fade-up">
+        <div
+          v-if="accountMenu"
+          role="menu"
+          class="fixed w-52 rounded-outer bg-surface-1 hairline shadow-lg overflow-hidden py-1"
+          :style="{
+            left: `${accountMenu.x}px`,
+            top: `${accountMenu.y}px`,
+            zIndex: 'var(--z-popover)',
+          }"
+          @pointerdown.stop
+          @contextmenu.prevent
+        >
+          <div class="px-3 py-1.5 hairline-b">
+            <div class="text-xs font-semibold text-ink-primary truncate">
+              {{ accountMenu.account.name }}
+            </div>
+            <div class="text-[11px] text-ink-muted truncate">
+              {{ accountMenu.account.email }}
+            </div>
+          </div>
+          <button
+            type="button"
+            role="menuitem"
+            class="w-full px-3 py-2 text-left text-xs text-ink-primary hover:bg-surface-2 active:bg-surface-3 flex items-center gap-2 transition-colors"
+            @click="syncAccount(accountMenu.account)"
+          >
+            <RefreshCw :size="14" class="text-accent shrink-0" />
+            <span>拉取此邮箱邮件</span>
+          </button>
+        </div>
+      </Transition>
+    </Teleport>
   </div>
 </template>
