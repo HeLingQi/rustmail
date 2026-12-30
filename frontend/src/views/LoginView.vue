@@ -55,7 +55,7 @@ async function handleLogin() {
         class="w-full h-11 text-sm font-medium"
         @click="handleLogin"
       >
-        使用禾令奇互联登录
+        使用禾令奇登录
       </AppButton>
 
       <p v-if="errorText" class="text-xs text-red-500 text-center">{{ errorText }}</p>
