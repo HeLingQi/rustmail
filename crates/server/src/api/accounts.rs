@@ -479,37 +479,48 @@ async fn discover_account(_auth: AuthContext, Json(req): Json<DiscoverAccountReq
         .into_response()
 }
 
-async fn list_presets(State(state): State<Arc<AppState>>, _auth: AuthContext) -> Response {
+pub(crate) fn build_presets_payload(
+    state: &AppState,
+    db: &rustmail_core::db::MailDb,
+) -> serde_json::Value {
     let presets: Vec<PresetDto> = PROVIDER_PRESETS.iter().map(preset_to_dto).collect();
     let oauth_redirect_uri = format!("{}/api/oauth/callback", state.config.server.public_base_url);
-    let st = state.clone();
-    let (outlook_ready, gmail_ready) = tokio::task::spawn_blocking(move || {
-        let mk = st.master_key();
-        let settings = st
-            .open_db()
-            .ok()
-            .and_then(|db| db.load_mailbox_oauth_settings_secure(Some(&mk)).ok())
-            .unwrap_or_default()
-            .with_env_fallback();
-        (
-            settings.configured_for("outlook").is_some(),
-            settings.configured_for("gmail").is_some(),
-        )
+    let mk = state.master_key();
+    let settings = db
+        .load_mailbox_oauth_settings_secure(Some(&mk))
+        .unwrap_or_default()
+        .with_env_fallback();
+    json!({
+        "presets": presets,
+        "oauth_redirect_uri": oauth_redirect_uri,
+        "shared_oauth": {
+            "outlook": settings.configured_for("outlook").is_some(),
+            "gmail": settings.configured_for("gmail").is_some(),
+        },
     })
-    .await
-    .unwrap_or((false, false));
-    (
-        StatusCode::OK,
-        Json(json!({
+}
+
+async fn list_presets(State(state): State<Arc<AppState>>, _auth: AuthContext) -> Response {
+    let st = state.clone();
+    let payload = tokio::task::spawn_blocking(move || {
+        if let Ok(db) = st.open_db() {
+            return build_presets_payload(&st, &db);
+        }
+        let presets: Vec<PresetDto> = PROVIDER_PRESETS.iter().map(preset_to_dto).collect();
+        let oauth_redirect_uri = format!("{}/api/oauth/callback", st.config.server.public_base_url);
+        let settings = rustmail_core::model::MailboxOAuthSettings::default().with_env_fallback();
+        json!({
             "presets": presets,
             "oauth_redirect_uri": oauth_redirect_uri,
             "shared_oauth": {
-                "outlook": outlook_ready,
-                "gmail": gmail_ready,
+                "outlook": settings.configured_for("outlook").is_some(),
+                "gmail": settings.configured_for("gmail").is_some(),
             },
-        })),
-    )
-        .into_response()
+        })
+    })
+    .await
+    .unwrap_or_else(|_| json!({ "presets": [], "oauth_redirect_uri": "", "shared_oauth": { "outlook": false, "gmail": false } }));
+    (StatusCode::OK, Json(payload)).into_response()
 }
 
 async fn list_accounts(State(state): State<Arc<AppState>>, auth: AuthContext) -> Response {

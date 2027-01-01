@@ -103,11 +103,15 @@ export const useNavStore = defineStore('nav', () => {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(keys))
   }
 
+  function applyFromServer(tabs?: string[] | null) {
+    if (Array.isArray(tabs) && tabs.length >= MIN_NAV_TABS) {
+      applyLocal(sanitizeNavTabs(tabs))
+    }
+  }
+
   async function hydrateFromServer() {
     const res = await api.get<{ mobile_tabs?: string[] | null }>('/api/settings')
-    if (Array.isArray(res.mobile_tabs) && res.mobile_tabs.length >= MIN_NAV_TABS) {
-      applyLocal(sanitizeNavTabs(res.mobile_tabs))
-    }
+    applyFromServer(res.mobile_tabs)
   }
 
   async function saveNavTabs(next: NavTabKey[]) {
@@ -153,6 +157,7 @@ export const useNavStore = defineStore('nav', () => {
     tabKeys,
     visibleNavItems,
     hiddenNavItems,
+    applyFromServer,
     hydrateFromServer,
     saveNavTabs,
     addTab,

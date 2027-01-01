@@ -1,5 +1,12 @@
-use std::collections::{BTreeMap, HashSet};
-use std::path::Path;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+
+static INITIALIZED_DB_PATHS: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+
+fn canonical_db_key(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
 
 use rusqlite::{Connection, OptionalExtension, params};
 use rustmail_tracking::{TrackEvent, TrackEventKind, TrackerConfig};
@@ -316,9 +323,33 @@ pub struct MailDb {
 
 impl MailDb {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, CoreError> {
-        let conn = Connection::open(path)?;
+        let p = path.as_ref();
+        let conn = Connection::open(p)?;
         let db = Self { conn };
         db.init(true)?;
+        db.apply_fast_pragmas()?;
+        if let Ok(mut set) = INITIALIZED_DB_PATHS
+            .get_or_init(|| Mutex::new(HashSet::new()))
+            .lock()
+        {
+            set.insert(canonical_db_key(p));
+        }
+        Ok(db)
+    }
+
+    pub fn open_fast(path: impl AsRef<Path>) -> Result<Self, CoreError> {
+        let p = path.as_ref();
+        let key = canonical_db_key(p);
+        let already_init = INITIALIZED_DB_PATHS
+            .get()
+            .and_then(|m| m.lock().ok())
+            .is_some_and(|set| set.contains(&key));
+        if !already_init {
+            return Self::open(p);
+        }
+        let conn = Connection::open(p)?;
+        let db = Self { conn };
+        db.apply_fast_pragmas()?;
         Ok(db)
     }
 
@@ -326,7 +357,17 @@ impl MailDb {
         let conn = Connection::open_in_memory()?;
         let db = Self { conn };
         db.init(false)?;
+        db.apply_fast_pragmas()?;
         Ok(db)
+    }
+
+    fn apply_fast_pragmas(&self) -> Result<(), CoreError> {
+        self.conn.pragma_update(None, "foreign_keys", "ON")?;
+        self.conn.pragma_update(None, "busy_timeout", 5000)?;
+        self.conn.pragma_update(None, "synchronous", "NORMAL")?;
+        self.conn.pragma_update(None, "temp_store", "MEMORY")?;
+        self.conn.pragma_update(None, "cache_size", -16000)?;
+        Ok(())
     }
 
     fn init(&self, enable_wal: bool) -> Result<(), CoreError> {
@@ -5310,12 +5351,74 @@ impl MailDb {
         &self,
         rows: Vec<(MessageSummary, Option<String>)>,
     ) -> Result<Vec<MessageSummary>, CoreError> {
+        if rows.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let msg_ids: Vec<&str> = rows.iter().map(|(m, _)| m.id.as_str()).collect();
+        let mut tags_map: HashMap<String, Vec<Tag>> = HashMap::new();
+        for chunk in msg_ids.chunks(500) {
+            let placeholders = std::iter::repeat_n("?", chunk.len())
+                .collect::<Vec<_>>()
+                .join(",");
+            let sql = format!(
+                "SELECT mt.message_id, t.id, t.name, t.color
+                 FROM tags t
+                 JOIN message_tags mt ON mt.tag_id = t.id
+                 WHERE mt.message_id IN ({placeholders})
+                 ORDER BY t.name ASC"
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
+            let mapped = stmt.query_map(rusqlite::params_from_iter(chunk.iter().copied()), |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    Tag {
+                        id: r.get(1)?,
+                        name: r.get(2)?,
+                        color: r.get(3)?,
+                    },
+                ))
+            })?;
+            for entry in mapped {
+                let (mid, tag) = entry?;
+                tags_map.entry(mid).or_default().push(tag);
+            }
+        }
+
+        let track_ids: Vec<&str> = rows
+            .iter()
+            .filter_map(|(_, tid)| tid.as_deref())
+            .collect();
+        let mut events_map: HashMap<String, Vec<TrackEvent>> = HashMap::new();
+        for chunk in track_ids.chunks(500) {
+            let placeholders = std::iter::repeat_n("?", chunk.len())
+                .collect::<Vec<_>>()
+                .join(",");
+            let sql = format!(
+                "SELECT id, track_id, kind, occurred_at, ip, location, user_agent, detail, is_privacy_proxy
+                 FROM track_events
+                 WHERE track_id IN ({placeholders})
+                 ORDER BY occurred_at DESC"
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
+            let mapped = stmt.query_map(
+                rusqlite::params_from_iter(chunk.iter().copied()),
+                map_track_event_row,
+            )?;
+            for entry in mapped {
+                let ev = entry?;
+                events_map.entry(ev.track_id.clone()).or_default().push(ev);
+            }
+        }
+
         let mut out = Vec::with_capacity(rows.len());
         for (mut item, track_id) in rows {
-            item.tags = self.load_tags_for_message(&item.id)?;
+            if let Some(tags) = tags_map.remove(&item.id) {
+                item.tags = tags;
+            }
             if let Some(tid) = track_id {
-                let events = self.load_track_events(&tid)?;
-                item.track_status = compute_track_badge(&events, true);
+                let events = events_map.get(&tid).map(Vec::as_slice).unwrap_or(&[]);
+                item.track_status = compute_track_badge(events, true);
             }
             out.push(item);
         }
@@ -6286,5 +6389,89 @@ mod tests {
         assert!(!db.tag_belongs_to("t-a", &u2.id).unwrap());
         assert!(!db.account_belongs_to("acc-old", &u2.id).unwrap());
         assert!(db.list_accounts_for_user(&u2.id).unwrap().is_empty());
+    }
+
+    #[test]
+    fn open_fast_and_batch_hydrate_tags_and_tracking() {
+        let dir = std::env::temp_dir().join(format!("rustmail-fast-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("test.db");
+
+        {
+            let mut db = MailDb::open(&db_path).unwrap();
+            db.upsert_account("acc-1", "Test", "t@example.com", "imap", true, 1_700_000_000)
+                .unwrap();
+            db.upsert_folder("fld-1", "acc-1", "收件箱", FolderRole::Inbox, Some("INBOX"), 1)
+                .unwrap();
+            db.upsert_tag(&Tag {
+                id: "tag-a".into(),
+                name: "重要".into(),
+                color: "#2563eb".into(),
+            })
+            .unwrap();
+            db.upsert_tag(&Tag {
+                id: "tag-b".into(),
+                name: "待办".into(),
+                color: "#f59e0b".into(),
+            })
+            .unwrap();
+            for (idx, tid) in [("1", Some("trk-1")), ("2", None)] {
+                let id = format!("msg-{idx}");
+                db.insert_message(&NewMessage {
+                    id: &id,
+                    account_id: "acc-1",
+                    folder_id: "fld-1",
+                    message_id: &format!("<{id}@example.com>"),
+                    thread_id: &format!("thr-{idx}"),
+                    in_reply_to: None,
+                    from_name: "Alice",
+                    from_addr: "alice@example.com",
+                    to_addrs: &["t@example.com".into()],
+                    cc_addrs: &[],
+                    subject: &format!("Subj {idx}"),
+                    snippet: "hi",
+                    text_body: "hi",
+                    html_body: None,
+                    raw_blob_hash: None,
+                    sent_at: 1_700_000_000 + idx.parse::<i64>().unwrap(),
+                    size_bytes: 120,
+                    is_read: false,
+                    is_flagged: false,
+                    track_id: tid,
+                    attachments: &[],
+                })
+                .unwrap();
+            }
+            db.add_tag_to_message("msg-1", "tag-a").unwrap();
+            db.add_tag_to_message("msg-1", "tag-b").unwrap();
+            db.add_tag_to_message("msg-2", "tag-b").unwrap();
+            db.insert_track_event(&TrackEvent {
+                id: "ev-1".into(),
+                track_id: "trk-1".into(),
+                kind: TrackEventKind::Opened,
+                occurred_at: 1_700_000_100,
+                ip: Some("1.2.3.4".into()),
+                location: None,
+                user_agent: None,
+                detail: None,
+                is_privacy_proxy: false,
+            })
+            .unwrap();
+        }
+
+        let fast = MailDb::open_fast(&db_path).unwrap();
+        let page = fast
+            .list_messages_in_folder_page("fld-1", MessageFilter::All, MessageSort::DateDesc, 50, 0)
+            .unwrap();
+        assert_eq!(page.len(), 2);
+        let m1 = page.iter().find(|m| m.id == "msg-1").unwrap();
+        let m2 = page.iter().find(|m| m.id == "msg-2").unwrap();
+        assert_eq!(m1.tags.len(), 2);
+        assert_eq!(m1.track_status, TrackStatusBadge::Opened);
+        assert_eq!(m2.tags.len(), 1);
+        assert_eq!(m2.tags[0].id, "tag-b");
+        assert_eq!(m2.track_status, TrackStatusBadge::None);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -534,6 +534,14 @@ const sanitizedHtml = computed(() =>
 )
 
 watch(
+  () => mail.messages,
+  () => {
+    mail.prefetchTopMessages(theme.isDark)
+  },
+  { immediate: true },
+)
+
+watch(
   () => theme.isDark,
   (isDark) => {
     if (mail.selectedMessageId) {
@@ -618,6 +626,7 @@ async function toggleFlag(id: string) {
     if (currentDetail.value?.summary.id === id) {
       currentDetail.value.summary.is_flagged = res.is_flagged
     }
+    mail.updateCachedFlag(id, res.is_flagged)
   } catch (e) {
     toast.error((e as Error).message || '操作失败')
   }
@@ -641,6 +650,8 @@ async function trashMessage(id: string) {
   try {
     await api.del(`/api/messages/${encodeURIComponent(id)}`)
     toast.success('已移入废纸篓')
+    mail.evictMessageCache(id)
+    mail.invalidateListCache()
     if (swipedRowId.value === id) closeSwipedRow()
     if (mail.selectedMessageId === id) {
       mail.detail = null
@@ -664,6 +675,8 @@ async function batchAction(action: string, targetFolderId?: string) {
   const ids = Array.from(mail.selectedIds)
   if (ids.length === 0) return
   await api.post('/api/messages/batch', { ids, action, target_folder_id: targetFolderId })
+  ids.forEach((id) => mail.evictMessageCache(id))
+  mail.invalidateListCache()
   toast.success(`已处理 ${ids.length} 封邮件`)
   await mail.loadMessages()
   await mail.refreshSideCounts()
@@ -1317,12 +1330,10 @@ onUnmounted(() => {
           </Transition>
         </div>
 
-        <Transition name="fade-up" mode="out-in">
-          <div
-            v-if="!detailMatchesSelected || !currentDetail"
-            key="loading"
-            class="flex-1 min-h-0 p-5 space-y-3 overflow-hidden"
-          >
+        <div
+          v-if="!detailMatchesSelected || !currentDetail"
+          class="flex-1 min-h-0 p-5 space-y-3 overflow-hidden"
+        >
             <div class="flex items-center gap-2 text-xs text-ink-muted">
               <Loader2 :size="15" class="animate-spin text-accent" />
               <span>正在加载邮件正文…</span>
@@ -1337,7 +1348,6 @@ onUnmounted(() => {
 
           <div
             v-else
-            :key="`${currentDetail.summary.id}-${readerTab}`"
             class="flex-1 min-h-0 flex flex-col"
             :class="readerTab === 'body' && sanitizedHtml ? 'overflow-hidden' : 'overflow-y-auto'"
           >
@@ -1391,7 +1401,6 @@ onUnmounted(() => {
               </div>
             </div>
           </div>
-        </Transition>
 
         <div
           v-if="detailMatchesSelected && currentDetail && currentDetail.attachments.length"

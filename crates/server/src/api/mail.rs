@@ -40,6 +40,7 @@ use crate::state::AppState;
 const MAX_UPLOAD_BYTES: usize = 25 * 1024 * 1024;
 const MAX_IMPORT_BYTES: usize = 120 * 1024 * 1024;
 const IMAGE_PROXY_TTL_SECS: i64 = 3600;
+const IMAGE_PROXY_WINDOW_SECS: i64 = 1800;
 const MAX_IMAGE_PROXY_URL_LEN: usize = 2048;
 const MAX_IMAGE_PROXY_BYTES: usize = 10 * 1024 * 1024;
 const MAX_IMAGE_PROXY_REDIRECTS: usize = 3;
@@ -466,14 +467,16 @@ async fn get_message(
                 let proxy_key = derive_image_proxy_key(state.master_key().as_bytes());
                 let public_base = state.config.server.public_base_url.trim_end_matches('/');
                 let public_origin = state.config.public_origin();
-                let now_ts = Utc::now().timestamp();
+                // Align signing timestamp to 30m windows so repeated opens reuse the same browser-cached URL.
+                let bucket_ts =
+                    (Utc::now().timestamp() / IMAGE_PROXY_WINDOW_SECS) * IMAGE_PROXY_WINDOW_SECS;
                 let mut san = sanitize_email_html_with_proxy(
                     raw_html,
                     allow_remote,
                     dark,
                     Some(&public_origin),
                     |url| {
-                        let tok = sign_image_proxy_token(&proxy_key, url, now_ts)?;
+                        let tok = sign_image_proxy_token(&proxy_key, url, bucket_ts)?;
                         Some(format!("{public_base}/api/image-proxy?t={tok}"))
                     },
                 );

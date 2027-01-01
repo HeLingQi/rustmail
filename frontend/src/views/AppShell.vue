@@ -58,6 +58,7 @@ function connectSse() {
           toast.error(`同步失败：${data.error}`)
         } else if (data.new_messages > 0) {
           toast.success(`收到 ${data.new_messages} 封新邮件`)
+          mail.invalidateListCache()
           mail.refreshSideCounts()
           mail.loadMessages()
         }
@@ -112,10 +113,12 @@ function onOnline() {
 }
 
 onMounted(async () => {
-  await Promise.all([
-    mail.loadBootstrap().catch((e) => toast.error(e.message)),
-    nav.hydrateFromServer().catch(() => {}),
-  ])
+  if (!mail.bootstrapped) {
+    await Promise.all([
+      mail.loadBootstrap().catch((e) => toast.error(e.message)),
+      nav.hydrateFromServer().catch(() => {}),
+    ])
+  }
   lastResumeRefresh = Date.now()
   checkForAppUpdate().catch(() => {})
   connectSse()
@@ -152,11 +155,7 @@ onUnmounted(() => {
         </div>
       </Transition>
       <div class="flex-1 min-h-0 overflow-hidden">
-        <RouterView v-slot="{ Component }">
-          <Transition name="route-fade" mode="out-in">
-            <component :is="Component" />
-          </Transition>
-        </RouterView>
+        <RouterView />
       </div>
     </main>
   </div>

@@ -8,6 +8,17 @@ export const useAuthStore = defineStore('auth', () => {
   const authenticated = ref(false)
   const initialized = ref(false)
 
+  function applySession(payload: {
+    authenticated: boolean
+    user: PublicUser | null
+    csrf_token: string | null
+  }) {
+    authenticated.value = payload.authenticated
+    user.value = payload.user
+    setCsrfToken(payload.csrf_token || '')
+    initialized.value = true
+  }
+
   async function fetchMe() {
     try {
       const res = await api.get<{
@@ -15,9 +26,7 @@ export const useAuthStore = defineStore('auth', () => {
         user: PublicUser | null
         csrf_token: string | null
       }>('/api/auth/me')
-      authenticated.value = res.authenticated
-      user.value = res.user
-      setCsrfToken(res.csrf_token || '')
+      applySession(res)
     } finally {
       initialized.value = true
     }
@@ -57,6 +66,7 @@ export const useAuthStore = defineStore('auth', () => {
     user,
     authenticated,
     initialized,
+    applySession,
     fetchMe,
     startConnectLogin,
     exchangeOAuthTicket,

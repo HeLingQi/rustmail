@@ -141,7 +141,7 @@ pub struct AppState {
 
 impl AppState {
     pub fn open_db(&self) -> Result<MailDb, String> {
-        MailDb::open(&self.paths.db_path).map_err(|e| e.to_string())
+        MailDb::open_fast(&self.paths.db_path).map_err(|e| e.to_string())
     }
 
     pub fn emit_to(&self, owner_user_id: impl Into<String>, ev: ServerEvent) {

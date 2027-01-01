@@ -7,20 +7,25 @@ use std::time::Duration;
 
 use axum::extract::{Multipart, State};
 use axum::http::header::{CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_TYPE, HeaderName};
-use axum::http::{HeaderValue, StatusCode};
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::Utc;
 use rustmail_core::backup::{create_backup_zip, restore_backup_zip_with_options};
+use rustmail_core::db::MailDb;
+use rustmail_core::ipc::{MessageFilter, MessageSort};
+use rustmail_core::model::{Folder, FolderRole, SavedSearchKind};
 use rustmail_core::storage::{FileKeyStore, load_or_create_master_key, write_restricted_temp_file};
 use serde::Deserialize;
 use serde_json::json;
 use tokio_stream::StreamExt;
 use tokio_stream::wrappers::BroadcastStream;
 
-use crate::auth::{AdminContext, AuthContext, json_error};
+use crate::auth::{
+    AdminContext, AuthContext, SESSION_COOKIE_NAME, extract_cookie, hash_session_token, json_error,
+};
 use crate::state::AppState;
 
 const MAX_BACKUP_UPLOAD_BYTES: usize = 100 * 1024 * 1024;
@@ -57,6 +62,7 @@ fn validate_mobile_tabs(raw: &[String]) -> Result<Vec<String>, String> {
 
 pub fn router() -> Router<Arc<AppState>> {
     Router::new()
+        .route("/api/bootstrap", get(bootstrap))
         .route("/api/events", get(events_sse))
         .route("/api/settings", get(get_settings).put(update_settings))
         .route("/api/backup/export", get(export_backup))
@@ -64,6 +70,133 @@ pub fn router() -> Router<Arc<AppState>> {
             "/api/backup/restore",
             post(restore_backup).layer(axum::extract::DefaultBodyLimit::max(105 * 1024 * 1024)),
         )
+}
+
+async fn bootstrap(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    let raw_token = extract_cookie(&headers, SESSION_COOKIE_NAME);
+    let now = Utc::now().timestamp();
+    let res = tokio::task::spawn_blocking(move || {
+        let Some(tok) = raw_token else {
+            return Ok::<_, String>(json!({
+                "authenticated": false,
+                "user": null,
+                "csrf_token": null,
+            }));
+        };
+        let db = state.open_db()?;
+        let hash = hash_session_token(&tok);
+        let Some((session, user)) = db
+            .get_valid_web_session(&hash, now)
+            .map_err(|e| e.to_string())?
+        else {
+            return Ok(json!({
+                "authenticated": false,
+                "user": null,
+                "csrf_token": null,
+            }));
+        };
+        let uid = user.id.clone();
+        let tabs_key = format!("user:{uid}:mobile_tabs");
+        let mobile_tabs: Option<Vec<String>> = db
+            .get_setting(&tabs_key)
+            .ok()
+            .flatten()
+            .and_then(|raw| serde_json::from_str::<Vec<String>>(&raw).ok())
+            .and_then(|v| validate_mobile_tabs(&v).ok());
+
+        let accounts = db.list_accounts_for_user(&uid).map_err(|e| e.to_string())?;
+        let mut folders_by_account: serde_json::Map<String, serde_json::Value> =
+            serde_json::Map::new();
+        let mut first_inbox: Option<Folder> = None;
+        for acc in &accounts {
+            let folders = db
+                .list_folders_with_counts(&acc.id)
+                .map_err(|e| e.to_string())?;
+            if first_inbox.is_none()
+                && let Some(inbox) = folders.iter().find(|f| f.role == FolderRole::Inbox)
+            {
+                first_inbox = Some(inbox.clone());
+            }
+            folders_by_account.insert(
+                acc.id.clone(),
+                serde_json::to_value(folders).unwrap_or_else(|_| json!([])),
+            );
+        }
+
+        let tags = db.list_tags_for_user(&uid).map_err(|e| e.to_string())?;
+        let saved_searches = db
+            .list_saved_searches_for_user(&uid)
+            .map_err(|e| e.to_string())?;
+        let today_unread_all = db
+            .list_saved_search_for_user(&uid, &SavedSearchKind::TodayUnread, now)
+            .unwrap_or_default();
+        let today_unread_count = today_unread_all.len();
+        let unreplied_3d_count = db
+            .list_saved_search_for_user(&uid, &SavedSearchKind::UnrepliedThreeDays, now)
+            .map(|v| v.len())
+            .unwrap_or(0);
+        let signatures = db
+            .list_signatures_for_user(&uid)
+            .map_err(|e| e.to_string())?;
+        let templates = db
+            .list_templates_for_user(&uid)
+            .map_err(|e| e.to_string())?;
+        let presets_payload = crate::api::accounts::build_presets_payload(&state, &db);
+
+        let (initial_scope, messages, total) = if let Some(inbox) = first_inbox {
+            let total = db
+                .count_messages_in_folder(&inbox.id, MessageFilter::All)
+                .map_err(|e| e.to_string())?;
+            let msgs = db
+                .list_messages_in_folder_page(
+                    &inbox.id,
+                    MessageFilter::All,
+                    MessageSort::DateDesc,
+                    50,
+                    0,
+                )
+                .map_err(|e| e.to_string())?;
+            (
+                json!({ "type": "folder", "id": inbox.id, "title": inbox.name }),
+                msgs,
+                total,
+            )
+        } else {
+            let msgs = today_unread_all.into_iter().take(50).collect::<Vec<_>>();
+            (
+                json!({ "type": "saved", "id": "today_unread", "title": "今天未读" }),
+                msgs,
+                today_unread_count,
+            )
+        };
+
+        Ok(json!({
+            "authenticated": true,
+            "user": user,
+            "csrf_token": session.csrf_token,
+            "mobile_tabs": mobile_tabs,
+            "accounts": accounts,
+            "folders_by_account": folders_by_account,
+            "tags": tags,
+            "saved_searches": saved_searches,
+            "today_unread_count": today_unread_count,
+            "unreplied_3d_count": unreplied_3d_count,
+            "signatures": signatures,
+            "templates": templates,
+            "presets": presets_payload["presets"],
+            "oauth_redirect_uri": presets_payload["oauth_redirect_uri"],
+            "shared_oauth": presets_payload["shared_oauth"],
+            "initial_scope": initial_scope,
+            "messages": messages,
+            "total": total,
+            "thread_counts": {},
+        }))
+    })
+    .await;
+    match res {
+        Ok(Ok(payload)) => (StatusCode::OK, Json(payload)).into_response(),
+        _ => json_error(StatusCode::INTERNAL_SERVER_ERROR, "初始化工作台失败"),
+    }
 }
 
 pub async fn healthz() -> impl IntoResponse {
@@ -253,7 +386,8 @@ async fn restore_backup(
                 load_or_create_master_key(&FileKeyStore::new(&state.paths.key_path))
         {
             state.replace_master_key(new_key.clone());
-            if let Ok(db) = state.open_db()
+            // Re-run full open() so schema migrations apply to the restored database.
+            if let Ok(db) = MailDb::open(&state.paths.db_path)
                 && let Ok(trk) = db.load_tracker_config_secure(Some(&new_key))
                 && let Ok(mut sec) = state.tracking_secret.lock()
             {

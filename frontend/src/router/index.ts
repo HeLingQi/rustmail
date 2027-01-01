@@ -1,15 +1,9 @@
 import { createRouter, createWebHistory } from 'vue-router'
 import { useAuthStore } from '@/stores/auth'
+import { useMailStore } from '@/stores/mail'
 import AppShell from '@/views/AppShell.vue'
 import LoginView from '@/views/LoginView.vue'
 import MailboxView from '@/views/MailboxView.vue'
-import TodoView from '@/views/TodoView.vue'
-import ContactsView from '@/views/ContactsView.vue'
-import CampaignsView from '@/views/CampaignsView.vue'
-import TrackingView from '@/views/TrackingView.vue'
-import AiView from '@/views/AiView.vue'
-import AttachmentsView from '@/views/AttachmentsView.vue'
-import SettingsView from '@/views/SettingsView.vue'
 
 const router = createRouter({
   history: createWebHistory(),
@@ -21,13 +15,13 @@ const router = createRouter({
       redirect: '/mail',
       children: [
         { path: 'mail', name: 'mail', component: MailboxView },
-        { path: 'todo', name: 'todo', component: TodoView },
-        { path: 'contacts', name: 'contacts', component: ContactsView },
-        { path: 'campaigns', name: 'campaigns', component: CampaignsView },
-        { path: 'tracking', name: 'tracking', component: TrackingView },
-        { path: 'ai', name: 'ai', component: AiView },
-        { path: 'attachments', name: 'attachments', component: AttachmentsView },
-        { path: 'settings', name: 'settings', component: SettingsView },
+        { path: 'todo', name: 'todo', component: () => import('@/views/TodoView.vue') },
+        { path: 'contacts', name: 'contacts', component: () => import('@/views/ContactsView.vue') },
+        { path: 'campaigns', name: 'campaigns', component: () => import('@/views/CampaignsView.vue') },
+        { path: 'tracking', name: 'tracking', component: () => import('@/views/TrackingView.vue') },
+        { path: 'ai', name: 'ai', component: () => import('@/views/AiView.vue') },
+        { path: 'attachments', name: 'attachments', component: () => import('@/views/AttachmentsView.vue') },
+        { path: 'settings', name: 'settings', component: () => import('@/views/SettingsView.vue') },
       ],
     },
     { path: '/:pathMatch(.*)*', redirect: '/mail' },
@@ -56,7 +50,7 @@ router.beforeEach(async (to) => {
     }
   }
   if (!auth.initialized) {
-    await auth.fetchMe()
+    await useMailStore().bootstrapSession()
   }
   if (!to.meta.public && !auth.authenticated) {
     return '/login'

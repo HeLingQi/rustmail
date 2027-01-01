@@ -1,4 +1,4 @@
-const CACHE_NAME = 'rustmail-shell-v2'
+const CACHE_NAME = 'rustmail-shell-v3'
 const MAX_ASSET_CACHE_ENTRIES = 24
 const PRECACHE_URLS = [
   '/manifest.webmanifest',
@@ -122,25 +122,51 @@ self.addEventListener('fetch', (event) => {
     return
   }
 
-  // Navigation requests: network-first bypassing HTTP cache, falling back to cached shell or offline page.
+  // Navigation requests: stale-while-revalidate App Shell (force-update URLs bypass cache).
   if (req.mode === 'navigate') {
-    event.respondWith(
-      fetch(req, { cache: 'no-store' })
-        .then((resp) => {
-          if (resp && resp.status === 200) {
-            const copy = resp.clone()
-            caches.open(CACHE_NAME).then((cache) => cache.put('/mail', copy))
-          }
-          return resp
-        })
-        .catch(async () => {
-          const cached = (await caches.match(req)) || (await caches.match('/mail'))
-          if (cached) return cached
-          return new Response(OFFLINE_HTML, {
-            status: 503,
-            headers: { 'Content-Type': 'text/html; charset=utf-8' },
+    if (url.searchParams.has('_v')) {
+      event.respondWith(
+        fetch(req, { cache: 'no-store' })
+          .then((resp) => {
+            if (resp && resp.status === 200) {
+              const copy = resp.clone()
+              caches.open(CACHE_NAME).then((cache) => cache.put('/mail', copy))
+            }
+            return resp
           })
-        }),
+          .catch(async () => {
+            const cached = (await caches.match(req)) || (await caches.match('/mail'))
+            if (cached) return cached
+            return new Response(OFFLINE_HTML, {
+              status: 503,
+              headers: { 'Content-Type': 'text/html; charset=utf-8' },
+            })
+          }),
+      )
+      return
+    }
+    event.respondWith(
+      caches.open(CACHE_NAME).then(async (cache) => {
+        const cached = (await cache.match('/mail')) || (await cache.match(req))
+        const networkUpdate = fetch('/mail', { cache: 'no-store' })
+          .then((resp) => {
+            if (resp && resp.status === 200) {
+              return cache.put('/mail', resp.clone()).then(() => resp)
+            }
+            return resp
+          })
+          .catch(() => null)
+        if (cached) {
+          event.waitUntil(networkUpdate)
+          return cached
+        }
+        const net = await networkUpdate
+        if (net) return net
+        return new Response(OFFLINE_HTML, {
+          status: 503,
+          headers: { 'Content-Type': 'text/html; charset=utf-8' },
+        })
+      }),
     )
   }
 })

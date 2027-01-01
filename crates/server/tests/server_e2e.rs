@@ -563,6 +563,12 @@ async fn connect_oauth_security_legacy_404_and_logout_revoke() {
     assert!(health["build_id"].as_str().is_some_and(|s| !s.is_empty()));
     assert_eq!(hdrs.get(header::CACHE_CONTROL).unwrap(), "no-store");
 
+    let (st, _, boot_anon) = h
+        .json_req(Method::GET, "/api/bootstrap", None, None, None)
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(boot_anon["authenticated"], false);
+
     // Legacy password auth routes removed (404); POST /api/users disabled (405).
     for legacy in ["/api/auth/login", "/api/auth/setup", "/api/auth/password"] {
         let (st, _, _) = h
@@ -1205,6 +1211,22 @@ async fn legacy_email_migration_collision_and_multi_user_isolation() {
     assert_eq!(st, StatusCode::OK);
     assert!(b_settings["mobile_tabs"].is_null());
 
+    // Authenticated bootstrap aggregates session, nav, accounts, presets, and initial messages.
+    let (st, _, boot_a) = h
+        .json_req(Method::GET, "/api/bootstrap", Some(&a_cookie), None, None)
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(boot_a["authenticated"], true);
+    assert_eq!(
+        boot_a["mobile_tabs"],
+        json!(["mail", "ai", "attachments", "settings"])
+    );
+    assert!(boot_a["accounts"].is_array());
+    assert!(boot_a["folders_by_account"].is_object());
+    assert!(boot_a["presets"].is_array());
+    assert!(boot_a["messages"].is_array());
+    assert!(boot_a["initial_scope"].is_object());
+
     // 8 valid tabs must be accepted (unified desktop + mobile nav customization).
     let (st, _, _) = h
         .json_req(
@@ -1616,7 +1638,7 @@ async fn end_to_end_mail_crm_campaign_tracking_ai_and_backup() {
     assert!(
         String::from_utf8(body)
             .unwrap()
-            .contains("rustmail-shell-v2")
+            .contains("rustmail-shell-v3")
     );
 
     for icon_path in [

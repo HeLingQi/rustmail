@@ -1,6 +1,8 @@
 import { defineStore } from 'pinia'
 import { ref } from 'vue'
 import { api } from '@/api/client'
+import { useAuthStore } from '@/stores/auth'
+import { useNavStore } from '@/stores/nav'
 import type {
   Account,
   Folder,
@@ -8,11 +10,43 @@ import type {
   MessageDetailResponse,
   MessageSummary,
   ProviderPreset,
+  PublicUser,
   SavedSearch,
   SharedOAuthAvailability,
   Signature,
   Tag,
 } from '@/types'
+
+interface ListCacheEntry {
+  items: MessageSummary[]
+  total: number
+  threadCounts: Record<string, number>
+}
+
+interface BootstrapPayload {
+  authenticated: boolean
+  user: PublicUser | null
+  csrf_token: string | null
+  mobile_tabs?: string[] | null
+  accounts?: Account[]
+  folders_by_account?: Record<string, Folder[]>
+  tags?: Tag[]
+  saved_searches?: SavedSearch[]
+  today_unread_count?: number
+  unreplied_3d_count?: number
+  signatures?: Signature[]
+  templates?: MailTemplate[]
+  presets?: ProviderPreset[]
+  oauth_redirect_uri?: string
+  shared_oauth?: SharedOAuthAvailability
+  initial_scope?: ListScope
+  messages?: MessageSummary[]
+  total?: number
+  thread_counts?: Record<string, number>
+}
+
+const MAX_DETAIL_CACHE = 40
+const MAX_LIST_CACHE = 16
 
 export type ListScope =
   | { type: 'folder'; id: string; title: string }
@@ -50,6 +84,10 @@ export const useMailStore = defineStore('mail', () => {
   const loadingList = ref(false)
   const loadingDetail = ref(false)
   let openSeq = 0
+  let listSeq = 0
+  let prefetchRunning = false
+  const detailCache = new Map<string, MessageDetailResponse>()
+  const listCache = new Map<string, ListCacheEntry>()
   const bootstrapped = ref(false)
   const syncing = ref(false)
   const syncStatus = ref('')
@@ -60,6 +98,107 @@ export const useMailStore = defineStore('mail', () => {
     message: string
     authorized_email?: string | null
   } | null>(null)
+
+  function detailCacheKey(id: string, allowRemoteImages: boolean, dark: boolean): string {
+    return `${id}:${allowRemoteImages ? 1 : 0}:${dark ? 1 : 0}`
+  }
+
+  function putDetailCache(key: string, val: MessageDetailResponse) {
+    if (detailCache.has(key)) detailCache.delete(key)
+    detailCache.set(key, val)
+    if (detailCache.size > MAX_DETAIL_CACHE) {
+      const oldest = detailCache.keys().next().value
+      if (oldest !== undefined) detailCache.delete(oldest)
+    }
+  }
+
+  function getDetailCache(key: string): MessageDetailResponse | undefined {
+    const hit = detailCache.get(key)
+    if (hit) {
+      detailCache.delete(key)
+      detailCache.set(key, hit)
+    }
+    return hit
+  }
+
+  function evictMessageCache(id: string) {
+    const prefix = `${id}:`
+    for (const key of detailCache.keys()) {
+      if (key.startsWith(prefix)) detailCache.delete(key)
+    }
+  }
+
+  function updateCachedRead(id: string, isRead: boolean) {
+    const prefix = `${id}:`
+    for (const [key, entry] of detailCache.entries()) {
+      if (key.startsWith(prefix)) entry.detail.summary.is_read = isRead
+    }
+  }
+
+  function updateCachedFlag(id: string, isFlagged: boolean) {
+    const prefix = `${id}:`
+    for (const [key, entry] of detailCache.entries()) {
+      if (key.startsWith(prefix)) entry.detail.summary.is_flagged = isFlagged
+    }
+  }
+
+  function currentListCacheKey(): string {
+    const s = activeScope.value
+    const scopePart = s.type === 'flagged' ? 'flagged' : `${s.type}:${s.id}`
+    return `${scopePart}|${filter.value}|${sort.value}|${threaded.value ? 1 : 0}|${page.value}|${searchQuery.value.trim()}`
+  }
+
+  function putListCache(key: string, entry: ListCacheEntry) {
+    if (listCache.has(key)) listCache.delete(key)
+    listCache.set(key, entry)
+    if (listCache.size > MAX_LIST_CACHE) {
+      const oldest = listCache.keys().next().value
+      if (oldest !== undefined) listCache.delete(oldest)
+    }
+  }
+
+  function invalidateListCache() {
+    listCache.clear()
+  }
+
+  async function bootstrapSession() {
+    const auth = useAuthStore()
+    const nav = useNavStore()
+    try {
+      const res = await api.get<BootstrapPayload>('/api/bootstrap')
+      auth.applySession({
+        authenticated: res.authenticated,
+        user: res.user,
+        csrf_token: res.csrf_token,
+      })
+      if (!res.authenticated) return
+      nav.applyFromServer(res.mobile_tabs)
+      accounts.value = res.accounts || []
+      foldersByAccount.value = res.folders_by_account || {}
+      tags.value = res.tags || []
+      savedSearches.value = res.saved_searches || []
+      todayUnreadCount.value = res.today_unread_count || 0
+      unreplied3dCount.value = res.unreplied_3d_count || 0
+      signatures.value = res.signatures || []
+      templates.value = res.templates || []
+      presets.value = res.presets || []
+      oauthRedirectUri.value = res.oauth_redirect_uri || ''
+      sharedOAuth.value = res.shared_oauth || { outlook: false, gmail: false }
+      if (res.initial_scope) activeScope.value = res.initial_scope
+      messages.value = res.messages || []
+      total.value = res.total || 0
+      threadCounts.value = res.thread_counts || {}
+      selectedIds.value = new Set()
+      putListCache(currentListCacheKey(), {
+        items: [...messages.value],
+        total: total.value,
+        threadCounts: { ...threadCounts.value },
+      })
+      bootstrapped.value = true
+    } catch {
+      auth.initialized = true
+    }
+  }
 
   async function loadBootstrap() {
     try {
@@ -144,7 +283,17 @@ export const useMailStore = defineStore('mail', () => {
   }
 
   async function loadMessages() {
-    loadingList.value = true
+    const seq = ++listSeq
+    const cacheKey = currentListCacheKey()
+    const cached = listCache.get(cacheKey)
+    if (cached) {
+      messages.value = [...cached.items]
+      total.value = cached.total
+      threadCounts.value = { ...cached.threadCounts }
+      loadingList.value = false
+    } else {
+      loadingList.value = true
+    }
     try {
       const params = new URLSearchParams()
       params.set('page', String(page.value))
@@ -171,12 +320,18 @@ export const useMailStore = defineStore('mail', () => {
         total: number
         thread_counts: Record<string, number>
       }>(`/api/messages?${params.toString()}`)
+      if (seq !== listSeq) return
       messages.value = res.items
       total.value = res.total
       threadCounts.value = res.thread_counts || {}
       selectedIds.value = new Set()
+      putListCache(cacheKey, {
+        items: [...res.items],
+        total: res.total,
+        threadCounts: { ...(res.thread_counts || {}) },
+      })
     } finally {
-      loadingList.value = false
+      if (seq === listSeq) loadingList.value = false
     }
   }
 
@@ -207,26 +362,32 @@ export const useMailStore = defineStore('mail', () => {
   async function openMessage(id: string, allowRemoteImages = true, dark = false) {
     const seq = ++openSeq
     selectedMessageId.value = id
-    loadingDetail.value = true
+    const key = detailCacheKey(id, allowRemoteImages, dark)
+    const cached = getDetailCache(key)
+    if (cached) {
+      detail.value = cached
+      loadingDetail.value = false
+    } else {
+      loadingDetail.value = true
+    }
 
     const row = messages.value.find((m) => m.id === id)
     let markedOptimistically = false
     if (row && !row.is_read) {
       markedOptimistically = true
       row.is_read = true
+      updateCachedRead(id, true)
       adjustUnreadCount(row.account_id, row.folder_id, -1, row.sent_at)
-      api
-        .patch(`/api/messages/${encodeURIComponent(id)}/read`, { is_read: true })
-        .then(() => {
-          loadFolders(row.account_id).catch(() => {})
-          loadSavedSearches().catch(() => {})
-        })
-        .catch(() => {
-          row.is_read = false
-          loadFolders(row.account_id).catch(() => {})
-          loadSavedSearches().catch(() => {})
-        })
+      api.patch(`/api/messages/${encodeURIComponent(id)}/read`, { is_read: true }).catch(() => {
+        row.is_read = false
+        updateCachedRead(id, false)
+        adjustUnreadCount(row.account_id, row.folder_id, 1, row.sent_at)
+        loadFolders(row.account_id).catch(() => {})
+        loadSavedSearches().catch(() => {})
+      })
     }
+
+    if (cached) return
 
     try {
       const res = await api.get<MessageDetailResponse>(
@@ -238,22 +399,57 @@ export const useMailStore = defineStore('mail', () => {
         if (!markedOptimistically) {
           const s = res.detail.summary
           adjustUnreadCount(s.account_id, s.folder_id, -1, s.sent_at)
-          api
-            .patch(`/api/messages/${encodeURIComponent(id)}/read`, { is_read: true })
-            .then(() => {
-              loadFolders(s.account_id).catch(() => {})
-              loadSavedSearches().catch(() => {})
-            })
-            .catch(() => {
-              loadFolders(s.account_id).catch(() => {})
-              loadSavedSearches().catch(() => {})
-            })
+          api.patch(`/api/messages/${encodeURIComponent(id)}/read`, { is_read: true }).catch(() => {
+            updateCachedRead(id, false)
+            adjustUnreadCount(s.account_id, s.folder_id, 1, s.sent_at)
+            loadFolders(s.account_id).catch(() => {})
+            loadSavedSearches().catch(() => {})
+          })
         }
       }
+      putDetailCache(key, res)
       detail.value = res
     } finally {
       if (seq === openSeq) loadingDetail.value = false
     }
+  }
+
+  function prefetchTopMessages(dark = false) {
+    if (prefetchRunning || messages.value.length === 0) return
+    const unread = messages.value.filter((m) => !m.is_read)
+    const rest = messages.value.filter((m) => m.is_read)
+    const candidates = [...unread, ...rest]
+      .filter((m) => !detailCache.has(detailCacheKey(m.id, true, dark)))
+      .slice(0, 3)
+      .map((m) => m.id)
+    if (candidates.length === 0) return
+
+    const schedule =
+      typeof window !== 'undefined' && 'requestIdleCallback' in window
+        ? (fn: () => void) =>
+            (window as Window & { requestIdleCallback: (cb: () => void, o?: { timeout: number }) => number }).requestIdleCallback(
+              fn,
+              { timeout: 1500 },
+            )
+        : (fn: () => void) => window.setTimeout(fn, 300)
+
+    prefetchRunning = true
+    schedule(async () => {
+      try {
+        for (const id of candidates) {
+          const key = detailCacheKey(id, true, dark)
+          if (detailCache.has(key)) continue
+          const res = await api
+            .get<MessageDetailResponse>(
+              `/api/messages/${encodeURIComponent(id)}?allow_remote_images=true&dark=${dark}`,
+            )
+            .catch(() => null)
+          if (res) putDetailCache(key, res)
+        }
+      } finally {
+        prefetchRunning = false
+      }
+    })
   }
 
   async function refreshSideCounts() {
@@ -271,6 +467,7 @@ export const useMailStore = defineStore('mail', () => {
     if (detail.value?.detail.summary.id === id) {
       detail.value.detail.summary.is_read = isRead
     }
+    updateCachedRead(id, isRead)
     if (changed && targetSummary) {
       adjustUnreadCount(
         targetSummary.account_id,
@@ -282,15 +479,12 @@ export const useMailStore = defineStore('mail', () => {
 
     try {
       await api.patch(`/api/messages/${encodeURIComponent(id)}/read`, { is_read: isRead })
-      if (targetSummary) {
-        loadFolders(targetSummary.account_id).catch(() => {})
-      }
-      loadSavedSearches().catch(() => {})
     } catch (err) {
       if (row) row.is_read = prevRead
       if (detail.value?.detail.summary.id === id) {
         detail.value.detail.summary.is_read = prevRead
       }
+      updateCachedRead(id, prevRead)
       if (changed && targetSummary) {
         adjustUnreadCount(
           targetSummary.account_id,
@@ -348,6 +542,7 @@ export const useMailStore = defineStore('mail', () => {
     syncing,
     syncStatus,
     lastOAuthResult,
+    bootstrapSession,
     loadBootstrap,
     loadPresets,
     loadAccounts,
@@ -356,6 +551,10 @@ export const useMailStore = defineStore('mail', () => {
     loadSavedSearches,
     loadMessages,
     openMessage,
+    prefetchTopMessages,
+    evictMessageCache,
+    updateCachedFlag,
+    invalidateListCache,
     setReadState,
     refreshSideCounts,
     setScope,
