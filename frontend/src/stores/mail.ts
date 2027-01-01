@@ -291,6 +291,14 @@ export const useMailStore = defineStore('mail', () => {
       if (detail.value?.detail.summary.id === id) {
         detail.value.detail.summary.is_read = prevRead
       }
+      if (changed && targetSummary) {
+        adjustUnreadCount(
+          targetSummary.account_id,
+          targetSummary.folder_id,
+          isRead ? 1 : -1,
+          targetSummary.sent_at,
+        )
+      }
       if (targetSummary) {
         loadFolders(targetSummary.account_id).catch(() => {})
       }

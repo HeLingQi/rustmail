@@ -57,19 +57,6 @@ self.addEventListener('activate', (event) => {
   )
 })
 
-self.addEventListener('message', (event) => {
-  if (event.data && event.data.type === 'CLEAR_CACHE_AND_SKIP_WAITING') {
-    event.waitUntil(
-      caches
-        .keys()
-        .then((keys) =>
-          Promise.all(keys.filter((k) => k.startsWith('rustmail-shell-')).map((k) => caches.delete(k))),
-        )
-        .then(() => self.skipWaiting()),
-    )
-  }
-})
-
 self.addEventListener('fetch', (event) => {
   const req = event.request
   if (req.method !== 'GET') return

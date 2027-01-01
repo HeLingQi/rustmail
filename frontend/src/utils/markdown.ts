@@ -11,11 +11,21 @@ function escapeHtml(text: string): string {
 }
 
 function safeUrl(raw: string): string | null {
-  const unescaped = raw.replace(/&amp;/g, '&').trim()
-  if (/^(https?:\/\/|mailto:)/i.test(unescaped)) {
-    return escapeHtml(unescaped)
+  const trimmed = raw.trim()
+  if (!trimmed || trimmed.includes('\u0000')) return null
+  const unescaped = trimmed.replace(/&amp;/g, '&')
+  if (/^(https?:\/\/|mailto:)/i.test(unescaped) && !/[\s"<>]/.test(unescaped)) {
+    return trimmed
   }
   return null
+}
+
+function formatEmphasis(s: string): string {
+  return s
+    .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
+    .replace(/__([^_]+)__/g, '<strong>$1</strong>')
+    .replace(/~~([^~]+)~~/g, '<del>$1</del>')
+    .replace(/(^|[^\*])\*([^*\n]+)\*(?!\*)/g, '$1<em>$2</em>')
 }
 
 function renderInline(raw: string): string {
@@ -26,18 +36,20 @@ function renderInline(raw: string): string {
     return `\u0000CODE${idx}\u0000`
   })
 
+  // Stash rendered <a> tags before emphasis formatting so URLs containing __, *, or ~~ stay intact.
+  const linkSpans: string[] = []
   s = s.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (match, label: string, url: string) => {
     const safe = safeUrl(url)
     if (!safe) return match
-    return `<a href="${safe}" target="_blank" rel="noopener noreferrer">${label}</a>`
+    const idx =
+      linkSpans.push(
+        `<a href="${safe}" target="_blank" rel="noopener noreferrer">${formatEmphasis(label)}</a>`,
+      ) - 1
+    return `\u0000LINK${idx}\u0000`
   })
 
-  s = s
-    .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
-    .replace(/__([^_]+)__/g, '<strong>$1</strong>')
-    .replace(/~~([^~]+)~~/g, '<del>$1</del>')
-    .replace(/(^|[^\*])\*([^*\n]+)\*(?!\*)/g, '$1<em>$2</em>')
-
+  s = formatEmphasis(s)
+  s = s.replace(/\u0000LINK(\d+)\u0000/g, (_, idx: string) => linkSpans[Number(idx)] ?? '')
   return s.replace(/\u0000CODE(\d+)\u0000/g, (_, idx: string) => codeSpans[Number(idx)] ?? '')
 }
 
@@ -57,7 +69,7 @@ function isTableSeparator(line: string): boolean {
 
 export function renderMarkdown(src: string): string {
   if (!src) return ''
-  const normalized = src.replace(/\r\n?/g, '\n')
+  const normalized = src.replace(/\u0000/g, '').replace(/\r\n?/g, '\n')
 
   // Extract fenced code blocks first so their contents stay untouched except for HTML escaping.
   const codeBlocks: string[] = []

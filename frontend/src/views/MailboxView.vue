@@ -334,7 +334,7 @@ function onListTouchEnd() {
 
 function onListTouchCancel() {
   listSwipe.onTouchCancel()
-  onPtrEnd()
+  onPtrCancel()
   activeTouchRowId = null
 }
 
@@ -365,6 +365,7 @@ let ptrCleanupTimer: ReturnType<typeof setTimeout> | null = null
 let ptrStopWatch: (() => void) | null = null
 
 function collapsePtr() {
+  if (ptrState.value === 'idle' && ptrOffset.value === 0 && !ptrCleanupTimer) return
   if (ptrCleanupTimer) {
     clearTimeout(ptrCleanupTimer)
     ptrCleanupTimer = null
@@ -446,6 +447,14 @@ function onPtrEnd() {
   } else {
     collapsePtr()
   }
+}
+
+function onPtrCancel() {
+  if (!ptrTracking && !ptrActive && !ptrDragging.value) return
+  ptrTracking = false
+  ptrActive = false
+  ptrDragging.value = false
+  collapsePtr()
 }
 
 async function triggerPullRefresh() {
