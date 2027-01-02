@@ -124,13 +124,19 @@ self.addEventListener('fetch', (event) => {
 
   // Navigation requests: stale-while-revalidate App Shell (force-update URLs bypass cache).
   if (req.mode === 'navigate') {
+    let finishUpdate = () => {}
+    event.waitUntil(
+      new Promise((resolve) => {
+        finishUpdate = resolve
+      }),
+    )
     if (url.searchParams.has('_v')) {
       event.respondWith(
         fetch(req, { cache: 'no-store' })
-          .then((resp) => {
+          .then(async (resp) => {
             if (resp && resp.status === 200) {
-              const copy = resp.clone()
-              caches.open(CACHE_NAME).then((cache) => cache.put('/mail', copy))
+              const cache = await caches.open(CACHE_NAME)
+              await cache.put('/mail', resp.clone())
             }
             return resp
           })
@@ -141,32 +147,39 @@ self.addEventListener('fetch', (event) => {
               status: 503,
               headers: { 'Content-Type': 'text/html; charset=utf-8' },
             })
-          }),
+          })
+          .finally(finishUpdate),
       )
       return
     }
     event.respondWith(
-      caches.open(CACHE_NAME).then(async (cache) => {
-        const cached = (await cache.match('/mail')) || (await cache.match(req))
-        const networkUpdate = fetch('/mail', { cache: 'no-store' })
-          .then((resp) => {
-            if (resp && resp.status === 200) {
-              return cache.put('/mail', resp.clone()).then(() => resp)
-            }
-            return resp
+      caches
+        .open(CACHE_NAME)
+        .then(async (cache) => {
+          const cached = (await cache.match('/mail')) || (await cache.match(req))
+          const networkUpdate = fetch('/mail', { cache: 'no-store' })
+            .then((resp) => {
+              if (resp && resp.status === 200) {
+                return cache.put('/mail', resp.clone()).then(() => resp)
+              }
+              return resp
+            })
+            .catch(() => null)
+            .finally(finishUpdate)
+          if (cached) {
+            return cached
+          }
+          const net = await networkUpdate
+          if (net) return net
+          return new Response(OFFLINE_HTML, {
+            status: 503,
+            headers: { 'Content-Type': 'text/html; charset=utf-8' },
           })
-          .catch(() => null)
-        if (cached) {
-          event.waitUntil(networkUpdate)
-          return cached
-        }
-        const net = await networkUpdate
-        if (net) return net
-        return new Response(OFFLINE_HTML, {
-          status: 503,
-          headers: { 'Content-Type': 'text/html; charset=utf-8' },
         })
-      }),
+        .catch((err) => {
+          finishUpdate()
+          throw err
+        }),
     )
   }
 })

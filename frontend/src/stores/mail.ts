@@ -47,6 +47,8 @@ interface BootstrapPayload {
 
 const MAX_DETAIL_CACHE = 40
 const MAX_LIST_CACHE = 16
+// Keep cached detail entries shorter than the backend's 30m minimum image-proxy token TTL.
+const DETAIL_CACHE_TTL_MS = 25 * 60 * 1000
 
 export type ListScope =
   | { type: 'folder'; id: string; title: string }
@@ -86,7 +88,7 @@ export const useMailStore = defineStore('mail', () => {
   let openSeq = 0
   let listSeq = 0
   let prefetchRunning = false
-  const detailCache = new Map<string, MessageDetailResponse>()
+  const detailCache = new Map<string, { data: MessageDetailResponse; fetchedAt: number }>()
   const listCache = new Map<string, ListCacheEntry>()
   const bootstrapped = ref(false)
   const syncing = ref(false)
@@ -105,20 +107,33 @@ export const useMailStore = defineStore('mail', () => {
 
   function putDetailCache(key: string, val: MessageDetailResponse) {
     if (detailCache.has(key)) detailCache.delete(key)
-    detailCache.set(key, val)
+    detailCache.set(key, { data: val, fetchedAt: Date.now() })
     if (detailCache.size > MAX_DETAIL_CACHE) {
       const oldest = detailCache.keys().next().value
       if (oldest !== undefined) detailCache.delete(oldest)
     }
   }
 
+  function hasFreshDetailCache(key: string): boolean {
+    const hit = detailCache.get(key)
+    if (!hit) return false
+    if (Date.now() - hit.fetchedAt > DETAIL_CACHE_TTL_MS) {
+      detailCache.delete(key)
+      return false
+    }
+    return true
+  }
+
   function getDetailCache(key: string): MessageDetailResponse | undefined {
     const hit = detailCache.get(key)
-    if (hit) {
+    if (!hit) return undefined
+    if (Date.now() - hit.fetchedAt > DETAIL_CACHE_TTL_MS) {
       detailCache.delete(key)
-      detailCache.set(key, hit)
+      return undefined
     }
-    return hit
+    detailCache.delete(key)
+    detailCache.set(key, hit)
+    return hit.data
   }
 
   function evictMessageCache(id: string) {
@@ -131,15 +146,44 @@ export const useMailStore = defineStore('mail', () => {
   function updateCachedRead(id: string, isRead: boolean) {
     const prefix = `${id}:`
     for (const [key, entry] of detailCache.entries()) {
-      if (key.startsWith(prefix)) entry.detail.summary.is_read = isRead
+      if (key.startsWith(prefix)) entry.data.detail.summary.is_read = isRead
     }
   }
 
   function updateCachedFlag(id: string, isFlagged: boolean) {
     const prefix = `${id}:`
     for (const [key, entry] of detailCache.entries()) {
-      if (key.startsWith(prefix)) entry.detail.summary.is_flagged = isFlagged
+      if (key.startsWith(prefix)) entry.data.detail.summary.is_flagged = isFlagged
     }
+  }
+
+  function clearCaches() {
+    detailCache.clear()
+    listCache.clear()
+  }
+
+  function resetUserState() {
+    openSeq++
+    listSeq++
+    clearCaches()
+    accounts.value = []
+    foldersByAccount.value = {}
+    tags.value = []
+    savedSearches.value = []
+    todayUnreadCount.value = 0
+    unreplied3dCount.value = 0
+    signatures.value = []
+    templates.value = []
+    messages.value = []
+    threadCounts.value = {}
+    total.value = 0
+    selectedIds.value = new Set()
+    selectedMessageId.value = null
+    detail.value = null
+    bootstrapped.value = false
+    syncing.value = false
+    syncStatus.value = ''
+    lastOAuthResult.value = null
   }
 
   function currentListCacheKey(): string {
@@ -171,7 +215,10 @@ export const useMailStore = defineStore('mail', () => {
         user: res.user,
         csrf_token: res.csrf_token,
       })
-      if (!res.authenticated) return
+      if (!res.authenticated) {
+        resetUserState()
+        return
+      }
       nav.applyFromServer(res.mobile_tabs)
       accounts.value = res.accounts || []
       foldersByAccount.value = res.folders_by_account || {}
@@ -416,10 +463,12 @@ export const useMailStore = defineStore('mail', () => {
 
   function prefetchTopMessages(dark = false) {
     if (prefetchRunning || messages.value.length === 0) return
+    const auth = useAuthStore()
+    if (!auth.authenticated) return
     const unread = messages.value.filter((m) => !m.is_read)
     const rest = messages.value.filter((m) => m.is_read)
     const candidates = [...unread, ...rest]
-      .filter((m) => !detailCache.has(detailCacheKey(m.id, true, dark)))
+      .filter((m) => !hasFreshDetailCache(detailCacheKey(m.id, true, dark)))
       .slice(0, 3)
       .map((m) => m.id)
     if (candidates.length === 0) return
@@ -434,17 +483,19 @@ export const useMailStore = defineStore('mail', () => {
         : (fn: () => void) => window.setTimeout(fn, 300)
 
     prefetchRunning = true
+    const runSeq = listSeq
     schedule(async () => {
       try {
         for (const id of candidates) {
+          if (!auth.authenticated || loadingDetail.value || runSeq !== listSeq) break
           const key = detailCacheKey(id, true, dark)
-          if (detailCache.has(key)) continue
+          if (hasFreshDetailCache(key)) continue
           const res = await api
             .get<MessageDetailResponse>(
               `/api/messages/${encodeURIComponent(id)}?allow_remote_images=true&dark=${dark}`,
             )
             .catch(() => null)
-          if (res) putDetailCache(key, res)
+          if (res && auth.authenticated && runSeq === listSeq) putDetailCache(key, res)
         }
       } finally {
         prefetchRunning = false
@@ -555,6 +606,8 @@ export const useMailStore = defineStore('mail', () => {
     evictMessageCache,
     updateCachedFlag,
     invalidateListCache,
+    clearCaches,
+    resetUserState,
     setReadState,
     refreshSideCounts,
     setScope,

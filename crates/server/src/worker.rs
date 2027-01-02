@@ -68,7 +68,7 @@ pub fn spawn_background_workers(state: Arc<AppState>, shutdown: Arc<AtomicBool>)
                 let db_path = st_idle.paths.db_path.clone();
                 let imap_ids: std::collections::HashSet<String> =
                     tokio::task::spawn_blocking(move || {
-                        MailDb::open(&db_path)
+                        MailDb::open_fast(&db_path)
                             .and_then(|db| {
                                 let accs = db.list_accounts()?;
                                 Ok(accs
@@ -159,7 +159,7 @@ fn cleanup_expired(state: &Arc<AppState>) {
     let now_ts = Utc::now().timestamp();
     let db_path = state.paths.db_path.clone();
     tokio::task::spawn_blocking(move || {
-        if let Ok(db) = MailDb::open(&db_path) {
+        if let Ok(db) = MailDb::open_fast(&db_path) {
             let _ = db.purge_expired_web_sessions(now_ts);
         }
     });
@@ -184,7 +184,7 @@ fn cleanup_expired(state: &Arc<AppState>) {
 pub async fn sync_all_accounts(state: Arc<AppState>) {
     let db_path = state.paths.db_path.clone();
     let ids = tokio::task::spawn_blocking(move || {
-        MailDb::open(&db_path)
+        MailDb::open_fast(&db_path)
             .and_then(|db| {
                 let list = db.list_accounts()?;
                 Ok(list

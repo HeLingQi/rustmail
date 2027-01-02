@@ -407,6 +407,7 @@ async function saveSync() {
 async function deleteAccount(id: string) {
   if (!window.confirm('确定删除该邮箱账号及其本地邮件吗？')) return
   await api.del(`/api/accounts/${id}`)
+  mail.clearCaches()
   await mail.loadAccounts()
   toast.success('账号已删除')
 }
@@ -513,6 +514,7 @@ async function runRulesNow() {
     { folder_id: firstInbox.id },
   )
   toast.success(`已评估 ${res.evaluated_messages} 封，命中 ${res.matched_rules} 次规则，执行 ${res.executed_actions} 个动作`)
+  mail.clearCaches()
   await mail.loadMessages()
 }
 

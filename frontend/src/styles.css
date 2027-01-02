@@ -173,8 +173,6 @@ svg.inline-icon {
   .pane-slide,
   .fade-up-enter-active,
   .fade-up-leave-active,
-  .route-fade-enter-active,
-  .route-fade-leave-active,
   .toast-slide-enter-active,
   .toast-slide-leave-active,
   .toast-slide-move {
@@ -185,8 +183,6 @@ svg.inline-icon {
   .sheet-fade-leave-to .sheet-panel,
   .fade-up-enter-from,
   .fade-up-leave-to,
-  .route-fade-enter-from,
-  .route-fade-leave-to,
   .toast-slide-enter-from,
   .toast-slide-leave-to {
     transform: none !important;
@@ -211,23 +207,6 @@ svg.inline-icon {
 }
 
 .fade-up-leave-to {
-  opacity: 0;
-}
-
-.route-fade-enter-active {
-  transition: opacity 160ms var(--ease-spring), transform 180ms var(--ease-spring);
-}
-
-.route-fade-leave-active {
-  transition: opacity 100ms ease-out;
-}
-
-.route-fade-enter-from {
-  opacity: 0;
-  transform: translate3d(0, 4px, 0);
-}
-
-.route-fade-leave-to {
   opacity: 0;
 }
 

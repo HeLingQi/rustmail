@@ -1,6 +1,7 @@
 import { defineStore } from 'pinia'
 import { ref } from 'vue'
 import { api, setCsrfToken } from '@/api/client'
+import { useMailStore } from '@/stores/mail'
 import type { PublicUser } from '@/types'
 
 export const useAuthStore = defineStore('auth', () => {
@@ -17,19 +18,6 @@ export const useAuthStore = defineStore('auth', () => {
     user.value = payload.user
     setCsrfToken(payload.csrf_token || '')
     initialized.value = true
-  }
-
-  async function fetchMe() {
-    try {
-      const res = await api.get<{
-        authenticated: boolean
-        user: PublicUser | null
-        csrf_token: string | null
-      }>('/api/auth/me')
-      applySession(res)
-    } finally {
-      initialized.value = true
-    }
   }
 
   async function startConnectLogin() {
@@ -60,6 +48,7 @@ export const useAuthStore = defineStore('auth', () => {
     user.value = null
     authenticated.value = false
     setCsrfToken('')
+    useMailStore().resetUserState()
   }
 
   return {
@@ -67,7 +56,6 @@ export const useAuthStore = defineStore('auth', () => {
     authenticated,
     initialized,
     applySession,
-    fetchMe,
     startConnectLogin,
     exchangeOAuthTicket,
     logout,

@@ -328,7 +328,7 @@ pub async fn idle_once_for_account(
     stop: &AtomicBool,
 ) -> Result<Option<IdleEvent>, ProtoError> {
     let (config, cred_ref, owner_uid, shared_client) = {
-        let db = MailDb::open(db_path).map_err(|e| ProtoError::Protocol(e.to_string()))?;
+        let db = MailDb::open_fast(db_path).map_err(|e| ProtoError::Protocol(e.to_string()))?;
         let Some((_, config, Some(cred_ref))) = db
             .get_account_full(account_id)
             .map_err(|e| ProtoError::Protocol(e.to_string()))?
@@ -358,7 +358,7 @@ pub async fn idle_once_for_account(
     )
     .await?;
     if let Some(enc) = updated_cred {
-        let db = MailDb::open(db_path).map_err(|e| ProtoError::Protocol(e.to_string()))?;
+        let db = MailDb::open_fast(db_path).map_err(|e| ProtoError::Protocol(e.to_string()))?;
         db.update_account_credential_ref(account_id, &enc)
             .map_err(|e| ProtoError::Protocol(e.to_string()))?;
     }
