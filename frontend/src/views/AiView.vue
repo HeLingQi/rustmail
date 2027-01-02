@@ -15,12 +15,6 @@ const approvals = ref<PendingAiApproval[]>([])
 const logs = ref<AiAuditLog[]>([])
 const showHtmlMap = reactive<Record<string, boolean>>({})
 
-function wrapApprovalHtml(raw: string): string {
-  // Block remote images inside approval preview so opening it never leaks the reviewer's IP.
-  const csp = "default-src 'none'; style-src 'unsafe-inline'; img-src data:;"
-  return `<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="${csp}"></head><body>${raw}</body></html>`
-}
-
 const assistKind = ref('summarize')
 const subject = ref('')
 const body = ref('')
@@ -144,7 +138,7 @@ onMounted(load)
               class="w-full h-40 rounded-inner bg-white hairline"
               sandbox=""
               referrerpolicy="no-referrer"
-              :srcdoc="wrapApprovalHtml(a.draft.html_body)"
+              :srcdoc="a.sanitized_html_body || ''"
               title="待审批 HTML 正文预览"
             />
           </div>

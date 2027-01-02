@@ -70,7 +70,11 @@ pub fn export_message_to_eml(
     Ok(())
 }
 
-/// Imports standard RFC 4155 MBOX or Foxmail `.box` archives into `folder_id`.
+const MAX_MBOX_IMPORT_MESSAGES: usize = 10_000;
+const MAX_MBOX_SINGLE_MESSAGE_BYTES: usize = 50 * 1024 * 1024;
+const MAX_CONTACT_IMPORT_ROWS: usize = 20_000;
+
+/// Imports standard RFC 4155 MBOX or Foxmail `.box` archives into `folder_id` in streaming mode.
 pub fn import_mbox_file(
     db: &mut MailDb,
     blobs: &BlobStore,
@@ -83,15 +87,90 @@ pub fn import_mbox_file(
             "MBOX/BOX 文件超出 512MB 导入上限".into(),
         ));
     }
-    let raw = fs::read(path)?;
-    let chunks = split_mbox_or_foxmail(&raw);
+    const FOXMAIL_DELIM: &[u8] = &[0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x11, 0x11];
+    let mut is_foxmail = false;
+    {
+        use std::io::Read;
+        let mut probe = [0u8; 64 * 1024];
+        let mut f = fs::File::open(path)?;
+        let n = f.read(&mut probe)?;
+        if probe[..n].windows(FOXMAIL_DELIM.len()).any(|w| w == FOXMAIL_DELIM) {
+            is_foxmail = true;
+        }
+    }
     let mut imported = 0usize;
-    for chunk in chunks {
-        if chunk.iter().all(|b| b.is_ascii_whitespace()) {
+    let mut import_one = |buf: &[u8]| -> Result<(), CoreError> {
+        let trimmed = buf.trim_ascii();
+        if trimmed.is_empty() {
+            return Ok(());
+        }
+        if imported >= MAX_MBOX_IMPORT_MESSAGES {
+            return Err(CoreError::InvalidInput(format!(
+                "MBOX/BOX 邮件数量超过 {MAX_MBOX_IMPORT_MESSAGES} 封上限"
+            )));
+        }
+        import_raw_email_bytes(db, blobs, account_id, folder_id, trimmed)?;
+        imported += 1;
+        Ok(())
+    };
+
+    if is_foxmail {
+        use std::io::Read;
+        let mut reader = std::io::BufReader::new(fs::File::open(path)?);
+        let mut current = Vec::new();
+        let mut chunk = [0u8; 64 * 1024];
+        loop {
+            let n = reader.read(&mut chunk)?;
+            if n == 0 {
+                break;
+            }
+            if current.len().saturating_add(n) > MAX_MBOX_SINGLE_MESSAGE_BYTES + FOXMAIL_DELIM.len() {
+                return Err(CoreError::InvalidInput("单封邮件超出 50MB 导入上限".into()));
+            }
+            current.extend_from_slice(&chunk[..n]);
+            while let Some(pos) = current
+                .windows(FOXMAIL_DELIM.len())
+                .position(|w| w == FOXMAIL_DELIM)
+            {
+                let msg = current[..pos].to_vec();
+                current.drain(..pos + FOXMAIL_DELIM.len());
+                import_one(&msg)?;
+            }
+        }
+        import_one(&current)?;
+        return Ok(imported);
+    }
+
+    use std::io::BufRead;
+    let mut reader = std::io::BufReader::new(fs::File::open(path)?);
+    let mut line = Vec::with_capacity(1024);
+    let mut current: Option<Vec<u8>> = None;
+    loop {
+        line.clear();
+        let n = reader.read_until(b'\n', &mut line)?;
+        if n == 0 {
+            break;
+        }
+        if line.starts_with(b"From ") {
+            if let Some(buf) = current.take() {
+                import_one(&buf)?;
+            }
+            current = Some(Vec::new());
             continue;
         }
-        import_raw_email_bytes(db, blobs, account_id, folder_id, &chunk)?;
-        imported += 1;
+        let target = current.get_or_insert_with(Vec::new);
+        let slice = if line.starts_with(b">From ") {
+            &line[1..]
+        } else {
+            &line[..]
+        };
+        if target.len().saturating_add(slice.len()) > MAX_MBOX_SINGLE_MESSAGE_BYTES {
+            return Err(CoreError::InvalidInput("单封邮件超出 50MB 导入上限".into()));
+        }
+        target.extend_from_slice(slice);
+    }
+    if let Some(buf) = current {
+        import_one(&buf)?;
     }
     Ok(imported)
 }
@@ -227,6 +306,11 @@ pub fn import_contacts_csv_for_user(
     let mut count = 0usize;
     db.exec_in_transaction(|| {
         for rec in rdr.records() {
+            if count >= MAX_CONTACT_IMPORT_ROWS {
+                return Err(CoreError::InvalidInput(format!(
+                    "联系人 CSV 超过 {MAX_CONTACT_IMPORT_ROWS} 行上限"
+                )));
+            }
             let rec = rec.map_err(|e| CoreError::InvalidInput(format!("csv row error: {e}")))?;
             let email = rec.get(email_idx).unwrap_or("").trim();
             if !email.contains('@') {
@@ -422,58 +506,6 @@ fn import_raw_email_bytes(
         attachments: &atts,
     })?;
     Ok(id)
-}
-
-fn split_mbox_or_foxmail(raw: &[u8]) -> Vec<Vec<u8>> {
-    // Classic Foxmail `.box` archives mark message boundaries with `0x10 0x10 0x10 0x10 0x10 0x10 0x11 0x11`.
-    const FOXMAIL_DELIM: &[u8] = &[0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x11, 0x11];
-    if raw.windows(FOXMAIL_DELIM.len()).any(|w| w == FOXMAIL_DELIM) {
-        let mut out = Vec::new();
-        let mut start = 0;
-        let mut i = 0;
-        while i + FOXMAIL_DELIM.len() <= raw.len() {
-            if &raw[i..i + FOXMAIL_DELIM.len()] == FOXMAIL_DELIM {
-                let slice = &raw[start..i];
-                if !slice.is_empty() {
-                    out.push(slice.trim_ascii().to_vec());
-                }
-                i += FOXMAIL_DELIM.len();
-                start = i;
-            } else {
-                i += 1;
-            }
-        }
-        if start < raw.len() {
-            out.push(raw[start..].trim_ascii().to_vec());
-        }
-        return out;
-    }
-
-    let mut messages = Vec::new();
-    let mut current: Option<Vec<u8>> = None;
-    for line in raw.split_inclusive(|b| *b == b'\n') {
-        if line.starts_with(b"From ") {
-            if let Some(buf) = current.take()
-                && !buf.is_empty()
-            {
-                messages.push(buf);
-            }
-            current = Some(Vec::new());
-            continue;
-        }
-        let target = current.get_or_insert_with(Vec::new);
-        if line.starts_with(b">From ") {
-            target.extend_from_slice(&line[1..]);
-        } else {
-            target.extend_from_slice(line);
-        }
-    }
-    if let Some(buf) = current
-        && !buf.is_empty()
-    {
-        messages.push(buf);
-    }
-    messages
 }
 
 fn find_col(headers: &[String], candidates: &[&str]) -> Option<usize> {

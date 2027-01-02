@@ -21,6 +21,7 @@ pub async fn register_track_remote(
     let (host, addrs) =
         crate::tls::validate_outbound_http_url(base, crate::tls::allow_private_hosts()).await?;
     let mut builder = reqwest::Client::builder()
+        .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(std::time::Duration::from_secs(5));
     if !addrs.is_empty() {
@@ -63,6 +64,7 @@ pub async fn pull_tracking_events_to_db(
     let (host, addrs) =
         crate::tls::validate_outbound_http_url(base, crate::tls::allow_private_hosts()).await?;
     let mut builder = reqwest::Client::builder()
+        .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(std::time::Duration::from_secs(10));
     if !addrs.is_empty() {

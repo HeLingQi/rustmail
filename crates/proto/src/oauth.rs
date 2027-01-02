@@ -259,7 +259,10 @@ pub async fn exchange_code(
 }
 
 async fn build_oauth_http_client(url: &str) -> Result<reqwest::Client, ProtoError> {
-    let mut builder = reqwest::Client::builder().timeout(IO_TIMEOUT);
+    let mut builder = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(IO_TIMEOUT);
     if let Some((host, addrs)) = crate::tls::resolve_http_addrs_ipv4_first(url).await {
         builder = builder.resolve_to_addrs(&host, &addrs);
     }

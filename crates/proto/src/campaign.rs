@@ -65,6 +65,12 @@ impl CampaignSender for SmtpCampaignSender {
     ) -> Result<String, ProtoError> {
         let mut db =
             MailDb::open(&self.paths.db_path).map_err(|e| ProtoError::Protocol(e.to_string()))?;
+        if !db
+            .is_account_owner_active(account_id)
+            .map_err(|e| ProtoError::Protocol(e.to_string()))?
+        {
+            return Err(ProtoError::Auth("发件账号所属用户已禁用，停止群发".into()));
+        }
         let blobs = BlobStore::new(&self.paths.blobs_dir)
             .map_err(|e| ProtoError::Protocol(e.to_string()))?;
         let mut resolved = draft.clone();

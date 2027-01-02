@@ -35,6 +35,16 @@ impl McpServer {
         }
     }
 
+    pub fn is_owner_active(&self) -> bool {
+        let Some(ref uid) = self.owner_user_id else {
+            return true;
+        };
+        MailDb::open_fast(&self.db_path)
+            .ok()
+            .and_then(|db| db.is_user_active(uid).ok())
+            .unwrap_or(false)
+    }
+
     pub fn handle_jsonrpc(&self, client_name: &str, raw_json: &str) -> Option<Value> {
         let req: Value = match serde_json::from_str(raw_json) {
             Ok(v) => v,

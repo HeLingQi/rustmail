@@ -97,11 +97,17 @@ async fn handle_mcp_post(
     headers: HeaderMap,
     body: String,
 ) -> Response {
-    if !is_loopback_host_header(&headers) {
+    let has_proxy_header = headers.contains_key("x-forwarded-for")
+        || headers.contains_key("x-real-ip")
+        || headers.contains_key("forwarded");
+    if has_proxy_header || !is_loopback_host_header(&headers) {
         return with_security_headers((StatusCode::FORBIDDEN, "forbidden host").into_response());
     }
     if !verify_bearer(&headers, &state.bearer_token) {
         return with_security_headers((StatusCode::UNAUTHORIZED, "unauthorized").into_response());
+    }
+    if !state.server.is_owner_active() {
+        return with_security_headers((StatusCode::FORBIDDEN, "user disabled").into_response());
     }
     let client_name = headers
         .get("x-mcp-client")

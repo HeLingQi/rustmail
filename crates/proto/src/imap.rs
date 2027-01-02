@@ -12,7 +12,9 @@ use crate::tls::{
     validate_xoauth2_field,
 };
 
-const MAX_IMAP_LINE_BYTES: usize = 1024 * 1024;
+const MAX_IMAP_LINE_BYTES: usize = 64 * 1024;
+const MAX_IMAP_UNTAGGED_FRAMES: usize = 20_000;
+const MAX_IMAP_TOTAL_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
 use crate::utf7::decode_mutf7;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -516,13 +518,19 @@ impl ImapClient {
                 break;
             }
             let slice = (deadline - now).min(Duration::from_millis(250));
-            match tokio::time::timeout(slice, self.reader.read_line(&mut chunk)).await {
+            let mut limited = (&mut self.reader).take(MAX_IMAP_LINE_BYTES as u64 + 1);
+            match tokio::time::timeout(slice, limited.read_line(&mut chunk)).await {
                 Err(_) => continue,
                 Ok(Err(e)) => return Err(ProtoError::Connection(e.to_string())),
                 Ok(Ok(0)) => {
                     return Err(ProtoError::Connection("unexpected EOF during IDLE".into()));
                 }
                 Ok(Ok(_)) => {
+                    if chunk.len() > MAX_IMAP_LINE_BYTES && !chunk.ends_with('\n') {
+                        return Err(ProtoError::Protocol(
+                            "IMAP IDLE response line exceeds 64 KiB limit".into(),
+                        ));
+                    }
                     let trimmed = chunk.trim_end_matches(['\r', '\n']);
                     if trimmed.starts_with("* BYE") {
                         return Err(ProtoError::Connection(format!(
@@ -631,6 +639,7 @@ impl ImapClient {
         tag: &str,
     ) -> Result<(String, Vec<ImapFrame>), ProtoError> {
         let mut untagged = Vec::new();
+        let mut total_bytes = 0usize;
         loop {
             let frame = self.read_frame().await?;
             if frame.line.starts_with(tag)
@@ -648,6 +657,19 @@ impl ImapClient {
                     frame.line
                 )));
             }
+            if untagged.len() >= MAX_IMAP_UNTAGGED_FRAMES {
+                return Err(ProtoError::Protocol(
+                    "IMAP untagged response exceeded frame limit".into(),
+                ));
+            }
+            total_bytes = total_bytes
+                .saturating_add(frame.line.len())
+                .saturating_add(frame.literals.iter().map(Vec::len).sum::<usize>());
+            if total_bytes > MAX_IMAP_TOTAL_RESPONSE_BYTES {
+                return Err(ProtoError::Protocol(
+                    "IMAP response exceeded 64 MiB limit".into(),
+                ));
+            }
             untagged.push(frame);
         }
     }
@@ -659,20 +681,12 @@ impl ImapClient {
         let mut literals = Vec::new();
 
         loop {
-            let mut chunk = String::new();
-            let n = tokio::time::timeout(IO_TIMEOUT, self.reader.read_line(&mut chunk))
-                .await
-                .map_err(|_| ProtoError::Connection("IMAP I/O timeout".into()))?
-                .map_err(|e| ProtoError::Connection(e.to_string()))?;
-            if n == 0 {
-                return Err(ProtoError::Connection(
-                    "unexpected EOF from IMAP server".into(),
-                ));
-            }
+            let chunk = crate::tls::read_line_bounded(&mut self.reader, MAX_IMAP_LINE_BYTES, "IMAP")
+                .await?;
             let trimmed = chunk.trim_end_matches(['\r', '\n']);
             if line.len().saturating_add(trimmed.len()) > MAX_IMAP_LINE_BYTES {
                 return Err(ProtoError::Protocol(
-                    "IMAP response line exceeds 1 MiB limit".into(),
+                    "IMAP response line exceeds 64 KiB limit".into(),
                 ));
             }
             line.push_str(trimmed);

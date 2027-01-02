@@ -47,6 +47,76 @@ const MAX_IMAGE_PROXY_REDIRECTS: usize = 3;
 const MAX_CONCURRENT_IMAGE_PROXIES: usize = 16;
 static IMAGE_PROXY_SEM: tokio::sync::Semaphore =
     tokio::sync::Semaphore::const_new(MAX_CONCURRENT_IMAGE_PROXIES);
+static REMOTE_MAIL_SEM: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
+static IMPORT_SEM: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+
+fn spawn_remote_mail_op(f: impl FnOnce() + Send + 'static) {
+    let Ok(permit) = REMOTE_MAIL_SEM.try_acquire() else {
+        return;
+    };
+    let _ = std::thread::Builder::new()
+        .name("rustmail-remote-op".into())
+        .spawn(move || {
+            let _permit = permit;
+            f();
+        });
+}
+
+fn is_active_content_type(ct: &str) -> bool {
+    let base = ct
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    matches!(
+        base.as_str(),
+        "text/html"
+            | "application/xhtml+xml"
+            | "image/svg+xml"
+            | "text/xml"
+            | "application/xml"
+            | "text/javascript"
+            | "application/javascript"
+            | "application/ecmascript"
+    ) || base.ends_with("+xml")
+        || base.contains("javascript")
+        || base.contains("ecmascript")
+}
+
+fn build_attachment_disposition(filename: &str) -> HeaderValue {
+    let cleaned: String = filename
+        .chars()
+        .filter(|c| !matches!(c, '\r' | '\n' | '"' | '\\' | '/' | '\0'))
+        .take(200)
+        .collect();
+    let base = if cleaned.is_empty() {
+        "attachment"
+    } else {
+        cleaned.as_str()
+    };
+    let ascii: String = base
+        .chars()
+        .map(|c| {
+            if c.is_ascii_graphic() && !matches!(c, ';' | '%') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let mut encoded = String::with_capacity(base.len() * 2);
+    for b in base.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            encoded.push(b as char);
+        } else {
+            use std::fmt::Write;
+            let _ = write!(&mut encoded, "%{b:02X}");
+        }
+    }
+    let val = format!("attachment; filename=\"{ascii}\"; filename*=UTF-8''{encoded}");
+    HeaderValue::from_str(&val).unwrap_or_else(|_| HeaderValue::from_static("attachment"))
+}
 
 pub fn router() -> Router<Arc<AppState>> {
     Router::new()
@@ -189,7 +259,7 @@ async fn create_folder(
         Ok(Ok(())) => {
             let st_r = state.clone();
             let fid_r = folder_id.clone();
-            std::thread::spawn(move || {
+            spawn_remote_mail_op(move || {
                 if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
@@ -273,16 +343,21 @@ async fn empty_trash(
     .await;
     match res {
         Ok(Ok(removed)) => {
-            std::thread::spawn(move || {
-                if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    && let Ok(db) = state.open_db()
-                {
-                    let _ =
-                        rt.block_on(expunge_remote_trash(&db, &state.master_key(), &account_id));
-                }
-            });
+            if removed > 0 {
+                spawn_remote_mail_op(move || {
+                    if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        && let Ok(db) = state.open_db()
+                    {
+                        let _ = rt.block_on(expunge_remote_trash(
+                            &db,
+                            &state.master_key(),
+                            &account_id,
+                        ));
+                    }
+                });
+            }
             (StatusCode::OK, Json(json!({ "removed": removed }))).into_response()
         }
         Ok(Err(e)) if e == "账号不存在" => json_error(StatusCode::NOT_FOUND, e),
@@ -582,7 +657,7 @@ async fn set_message_read(
     .await;
     match res {
         Ok(Ok(())) => {
-            std::thread::spawn(move || {
+            spawn_remote_mail_op(move || {
                 if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
@@ -623,7 +698,7 @@ async fn toggle_message_flag(
     .await;
     match res {
         Ok(Ok(flagged)) => {
-            std::thread::spawn(move || {
+            spawn_remote_mail_op(move || {
                 if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
@@ -680,7 +755,7 @@ async fn move_message(
                 && let Ok(remote_uid) = uid_s.parse::<u32>()
             {
                 let target_clone = req.target_folder_id;
-                std::thread::spawn(move || {
+                spawn_remote_mail_op(move || {
                     if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
                         .enable_all()
                         .build()
@@ -723,7 +798,7 @@ async fn delete_message(
     .await;
     match res {
         Ok(Ok(())) => {
-            std::thread::spawn(move || {
+            spawn_remote_mail_op(move || {
                 if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
@@ -1112,21 +1187,19 @@ async fn download_attachment(
     .await;
     match res {
         Ok(Ok(Some((meta, bytes)))) => {
-            let safe_name: String = meta
-                .filename
-                .chars()
-                .filter(|c| !matches!(c, '\r' | '\n' | '"' | '\\' | '/'))
-                .collect();
-            let cd = format!("attachment; filename=\"{safe_name}\"");
-            let cd_val = HeaderValue::from_str(&cd)
-                .unwrap_or_else(|_| HeaderValue::from_static("attachment"));
-            let ct_val = HeaderValue::from_str(&meta.content_type)
-                .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
+            let cd_val = build_attachment_disposition(&meta.filename);
+            let ct_val = if is_active_content_type(&meta.content_type) {
+                HeaderValue::from_static("application/octet-stream")
+            } else {
+                HeaderValue::from_str(&meta.content_type)
+                    .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"))
+            };
             (
                 StatusCode::OK,
                 [
                     (CONTENT_TYPE, ct_val),
                     (CONTENT_DISPOSITION, cd_val),
+                    (X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff")),
                     (
                         CONTENT_SECURITY_POLICY,
                         HeaderValue::from_static("default-src 'none'; sandbox"),
@@ -1567,6 +1640,9 @@ async fn import_mbox(
     auth: AuthContext,
     multipart: Multipart,
 ) -> Response {
+    let Ok(_permit) = IMPORT_SEM.acquire().await else {
+        return json_error(StatusCode::SERVICE_UNAVAILABLE, "导入队列不可用");
+    };
     let (bytes, account_id) = match read_multipart_file_and_field(multipart, "account_id").await {
         Ok(v) => v,
         Err(e) => return json_error(StatusCode::BAD_REQUEST, e),
@@ -1601,6 +1677,7 @@ async fn import_mbox(
             &bytes,
         )
         .map_err(|e| e.to_string())?;
+        drop(bytes);
         let res =
             import_mbox_file(&mut db, &blobs, &acc_id, &folder_id, &tmp).map_err(|e| e.to_string());
         let _ = std::fs::remove_file(&tmp);
@@ -1646,6 +1723,7 @@ async fn export_eml(
             StatusCode::OK,
             [
                 (CONTENT_TYPE, HeaderValue::from_static("message/rfc822")),
+                (X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff")),
                 (
                     CONTENT_DISPOSITION,
                     HeaderValue::from_static("attachment; filename=\"message.eml\""),
@@ -1691,6 +1769,7 @@ async fn export_mbox(
             StatusCode::OK,
             [
                 (CONTENT_TYPE, HeaderValue::from_static("application/mbox")),
+                (X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff")),
                 (
                     CONTENT_DISPOSITION,
                     HeaderValue::from_static("attachment; filename=\"folder.mbox\""),

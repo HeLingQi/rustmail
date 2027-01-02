@@ -35,7 +35,7 @@ pub fn tokenize_for_fts(input: &str) -> String {
     let mut word = String::new();
     let mut cjk = Vec::new();
 
-    for ch in input.chars() {
+    for ch in input.chars().take(65_536) {
         if is_cjk(ch) {
             if !word.is_empty() {
                 tokens.push(std::mem::take(&mut word));

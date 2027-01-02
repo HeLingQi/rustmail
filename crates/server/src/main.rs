@@ -209,6 +209,7 @@ async fn main() {
         events_tx,
         login_limiter: LoginRateLimiter::new(Duration::from_secs(15 * 60), 20),
         campaign_cancels: Mutex::new(HashMap::new()),
+        in_flight_syncs: Mutex::new(std::collections::HashSet::new()),
         oauth_flows: Mutex::new(HashMap::new()),
         oauth_results: Mutex::new(HashMap::new()),
         oauth_statuses: Mutex::new(HashMap::new()),
@@ -243,11 +244,14 @@ async fn main() {
             }
         };
         info!("RustMail HTTPS 服务已启动：https://{local}");
+        let conn_sem = Arc::new(tokio::sync::Semaphore::new(2048));
+        let mut conn_tasks = tokio::task::JoinSet::new();
         let shutdown = shutdown_signal();
         tokio::pin!(shutdown);
         loop {
             tokio::select! {
                 _ = &mut shutdown => break,
+                Some(_) = conn_tasks.join_next(), if !conn_tasks.is_empty() => {}
                 accepted = listener.accept() => {
                     let (stream, peer_addr) = match accepted {
                         Ok(v) => v,
@@ -256,25 +260,42 @@ async fn main() {
                             continue;
                         }
                     };
+                    let Ok(permit) = conn_sem.clone().try_acquire_owned() else {
+                        drop(stream);
+                        continue;
+                    };
                     let acceptor = acceptor.clone();
                     let router = app.clone();
-                    tokio::spawn(async move {
-                        let Ok(tls_stream) = acceptor.accept(stream).await else {
+                    let mut builder = HyperAutoBuilder::new(TokioExecutor::new());
+                    builder
+                        .http1()
+                        .timer(hyper_util::rt::TokioTimer::new())
+                        .header_read_timeout(Duration::from_secs(15));
+                    conn_tasks.spawn(async move {
+                        let _permit = permit;
+                        let Ok(Ok(tls_stream)) = tokio::time::timeout(
+                            Duration::from_secs(10),
+                            acceptor.accept(stream),
+                        )
+                        .await
+                        else {
                             return;
                         };
                         let io = TokioIo::new(tls_stream);
-                        let svc_router = router.layer(axum::Extension(axum::extract::ConnectInfo(peer_addr)));
+                        let svc_router =
+                            router.layer(axum::Extension(axum::extract::ConnectInfo(peer_addr)));
                         let hyper_svc = TowerToHyperService::new(svc_router);
-                        if let Err(e) = HyperAutoBuilder::new(TokioExecutor::new())
-                            .serve_connection(io, hyper_svc)
-                            .await
-                        {
+                        if let Err(e) = builder.serve_connection(io, hyper_svc).await {
                             warn!("tls connection error from {peer_addr}: {e}");
                         }
                     });
                 }
             }
         }
+        let _ = tokio::time::timeout(Duration::from_secs(10), async {
+            while conn_tasks.join_next().await.is_some() {}
+        })
+        .await;
     } else {
         info!("RustMail HTTP 服务已启动：http://{local}");
         if let Err(e) = axum::serve(
@@ -290,6 +311,7 @@ async fn main() {
     }
 
     shutdown_flag.store(true, Ordering::Relaxed);
+    state.cancel_all_campaigns();
     info!("RustMail 已优雅退出");
 }
 

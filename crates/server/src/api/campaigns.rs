@@ -207,11 +207,16 @@ async fn list_recipients(
     }
 }
 
+static DATASET_PARSE_SEM: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+
 async fn parse_dataset(
     State(state): State<Arc<AppState>>,
     auth: AuthContext,
     mut multipart: Multipart,
 ) -> Response {
+    let Ok(_permit) = DATASET_PARSE_SEM.acquire().await else {
+        return json_error(StatusCode::SERVICE_UNAVAILABLE, "表格解析队列繁忙");
+    };
     let mut file_info: Option<(String, Vec<u8>)> = None;
     let mut raw_text: Option<String> = None;
     let mut from_crm = false;

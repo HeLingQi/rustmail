@@ -19,6 +19,13 @@ const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
 const MAX_DB_BYTES: u64 = 1024 * 1024 * 1024;
 const MAX_BLOB_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_TOTAL_RESTORE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+const MAX_BACKUP_ARCHIVE_ENTRIES: usize = 100_000;
+
+fn strip_sessions_from_snapshot(snapshot_db: &Path) {
+    if let Ok(conn) = rusqlite::Connection::open(snapshot_db) {
+        let _ = conn.execute("DELETE FROM web_sessions", []);
+    }
+}
 
 struct TempDirGuard(PathBuf);
 
@@ -136,6 +143,7 @@ pub fn create_backup_zip(
     let tmp_dir = create_private_temp_dir("rustmail-backup")?;
     let tmp_db = tmp_dir.0.join("rustmail.db");
     db.backup_to_path(&tmp_db)?;
+    strip_sessions_from_snapshot(&tmp_db);
     let db_sha256 = sha256_file(&tmp_db)?;
 
     write_atomic_restricted_zip(dest_zip, |zip| {
@@ -230,6 +238,7 @@ pub fn create_portable_bundle_zip(
     let tmp_dir = create_private_temp_dir("rustmail-portable")?;
     let tmp_db = tmp_dir.0.join("rustmail.db");
     db.backup_to_path(&tmp_db)?;
+    strip_sessions_from_snapshot(&tmp_db);
     let db_sha256 = sha256_file(&tmp_db)?;
 
     write_atomic_restricted_zip(dest_zip, |zip| {
@@ -339,8 +348,14 @@ pub fn restore_backup_zip_with_options(
     let file = File::open(src_zip)?;
     let mut archive = ZipArchive::new(file)
         .map_err(|e| CoreError::InvalidInput(format!("invalid backup zip: {e}")))?;
+    if archive.len() > MAX_BACKUP_ARCHIVE_ENTRIES {
+        return Err(CoreError::InvalidInput(
+            "backup archive contains too many entries".into(),
+        ));
+    }
 
-    // Validate all archive entries before extracting anything to block Zip-Slip traversal.
+    // Validate all archive entries before extracting anything to block Zip-Slip traversal and duplicates.
+    let mut seen_names = std::collections::HashSet::with_capacity(archive.len());
     for i in 0..archive.len() {
         let entry = archive
             .by_index(i)
@@ -352,6 +367,11 @@ pub fn restore_backup_zip_with_options(
         if !is_safe_rel_path(&name) {
             return Err(CoreError::InvalidInput(format!(
                 "unsafe path in backup archive: {name}"
+            )));
+        }
+        if !seen_names.insert(name.clone()) {
+            return Err(CoreError::InvalidInput(format!(
+                "duplicate entry in backup archive: {name}"
             )));
         }
     }
@@ -473,27 +493,34 @@ pub fn restore_backup_zip_with_options(
                 let (written, _) = copy_bounded_sha256(&mut entry, &mut out, limit)?;
                 out.sync_all()?;
                 drop(out);
-                // Verify decompressed payload is bounded and matches its content-addressed SHA-256.
+                // Stream-decompress with a fixed buffer so nested zstd bombs cannot OOM or bypass total_bytes.
                 let compressed = File::open(&tmp_blob)?;
                 let mut decoder = zstd::stream::read::Decoder::new(compressed)?;
-                let mut raw = Vec::new();
-                decoder
-                    .by_ref()
-                    .take(crate::blob::MAX_DECOMPRESSED_BLOB_BYTES.saturating_add(1))
-                    .read_to_end(&mut raw)?;
-                if raw.len() as u64 > crate::blob::MAX_DECOMPRESSED_BLOB_BYTES {
-                    return Err(CoreError::InvalidInput(
-                        "backup blob exceeds max decompressed size".into(),
-                    ));
+                let mut hasher = Sha256::new();
+                let mut buf = [0u8; 64 * 1024];
+                let mut decompressed = 0u64;
+                let max_blob = crate::blob::MAX_DECOMPRESSED_BLOB_BYTES.min(remaining);
+                loop {
+                    let n = decoder.read(&mut buf)?;
+                    if n == 0 {
+                        break;
+                    }
+                    decompressed = decompressed.saturating_add(n as u64);
+                    if decompressed > max_blob {
+                        return Err(CoreError::InvalidInput(
+                            "backup blob exceeds max decompressed size".into(),
+                        ));
+                    }
+                    hasher.update(&buf[..n]);
                 }
-                let actual_hash = hex::encode(Sha256::digest(&raw));
+                let actual_hash = hex::encode(hasher.finalize());
                 if actual_hash != expected_hash {
                     return Err(CoreError::IntegrityMismatch {
                         expected: expected_hash.to_owned(),
                         actual: actual_hash,
                     });
                 }
-                Ok(written)
+                Ok(written.max(decompressed))
             })();
             match copy_res {
                 Ok(written) => {

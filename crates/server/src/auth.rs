@@ -101,12 +101,36 @@ pub fn build_clear_oauth_nonce_cookie(secure: bool) -> HeaderValue {
     HeaderValue::from_str(&val).expect("valid clear oauth nonce cookie")
 }
 
+fn is_loopback_host(host: &str) -> bool {
+    let trimmed = host.trim();
+    let name = if let Some(rest) = trimmed.strip_prefix('[') {
+        rest.split_once(']')
+            .filter(|(_, after)| after.is_empty() || after.starts_with(':'))
+            .map(|(ip, _)| ip)
+            .unwrap_or("")
+    } else {
+        trimmed
+            .split_once(':')
+            .map(|(h, _)| h)
+            .unwrap_or(trimmed)
+    };
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "localhost" | "127.0.0.1" | "::1"
+    )
+}
+
 pub fn check_same_origin(headers: &HeaderMap, expected_origin: &str) -> bool {
     let Some(origin) = headers.get(ORIGIN).and_then(|v| v.to_str().ok()) else {
-        return !headers
+        return match headers
             .get("sec-fetch-site")
             .and_then(|v| v.to_str().ok())
-            .is_some_and(|s| s.trim().eq_ignore_ascii_case("cross-site"));
+            .map(|s| s.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            None | Some("same-origin" | "none") => true,
+            Some(_) => false,
+        };
     };
     let origin = origin.trim().trim_end_matches('/');
     let expected = expected_origin.trim().trim_end_matches('/');
@@ -117,8 +141,10 @@ pub fn check_same_origin(headers: &HeaderMap, expected_origin: &str) -> bool {
         .get(axum::http::header::HOST)
         .and_then(|v| v.to_str().ok())
         && let Some((orig_scheme, orig_host)) = origin.split_once("://")
-        && let Some((exp_scheme, _)) = expected.split_once("://")
+        && let Some((exp_scheme, exp_host)) = expected.split_once("://")
         && orig_scheme.eq_ignore_ascii_case(exp_scheme)
+        && is_loopback_host(exp_host)
+        && is_loopback_host(orig_host)
         && orig_host.eq_ignore_ascii_case(host.trim())
     {
         return true;

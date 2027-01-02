@@ -1,7 +1,7 @@
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use rustmail_core::model::TlsSecurity;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncWriteExt, BufReader};
 
 use crate::ProtoError;
 use crate::tls::{
@@ -93,6 +93,7 @@ impl Pop3Client {
     }
 
     pub async fn uidl(&mut self) -> Result<Vec<(u32, String)>, ProtoError> {
+        const MAX_POP3_UIDL_ENTRIES: usize = 50_000;
         self.send_cmd("UIDL").await?;
         let status = self.read_line().await?;
         if !status.starts_with("+OK") {
@@ -103,6 +104,9 @@ impl Pop3Client {
             let line = self.read_line().await?;
             if line == "." {
                 break;
+            }
+            if out.len() >= MAX_POP3_UIDL_ENTRIES {
+                return Err(ProtoError::Protocol("POP3 UIDL exceeds entry limit".into()));
             }
             if let Some((num_s, uidl)) = line.split_once(' ')
                 && let Ok(num) = num_s.trim().parse::<u32>()
@@ -115,18 +119,24 @@ impl Pop3Client {
 
     /// Downloads one message and unstuffs RFC 1939 leading `..` lines.
     pub async fn retr(&mut self, msg_num: u32) -> Result<Vec<u8>, ProtoError> {
+        const MAX_POP3_LINE_BYTES: usize = 16 * 1024;
         self.send_cmd(&format!("RETR {msg_num}")).await?;
         let status = self.read_line().await?;
         if !status.starts_with("+OK") {
             return Err(ProtoError::Protocol(format!("POP3 RETR failed: {status}")));
         }
         let mut raw = Vec::new();
+        let mut buf = Vec::new();
         loop {
-            let mut buf = Vec::new();
-            let n = tokio::time::timeout(IO_TIMEOUT, self.reader.read_until(b'\n', &mut buf))
-                .await
-                .map_err(|_| ProtoError::Connection("POP3 I/O timeout".into()))?
-                .map_err(|e| ProtoError::Connection(e.to_string()))?;
+            let remaining = MAX_MESSAGE_BYTES.saturating_sub(raw.len());
+            let line_cap = MAX_POP3_LINE_BYTES.min(remaining.saturating_add(16));
+            let n = crate::tls::read_until_newline_bounded(
+                &mut self.reader,
+                &mut buf,
+                line_cap,
+                "POP3",
+            )
+            .await?;
             if n == 0 {
                 return Err(ProtoError::Connection(
                     "unexpected EOF during POP3 RETR".into(),
@@ -181,16 +191,9 @@ impl Pop3Client {
     }
 
     async fn read_line(&mut self) -> Result<String, ProtoError> {
-        let mut line = String::new();
-        let n = tokio::time::timeout(IO_TIMEOUT, self.reader.read_line(&mut line))
-            .await
-            .map_err(|_| ProtoError::Connection("POP3 I/O timeout".into()))?
-            .map_err(|e| ProtoError::Connection(e.to_string()))?;
-        if n == 0 {
-            return Err(ProtoError::Connection(
-                "unexpected EOF from POP3 server".into(),
-            ));
-        }
+        const MAX_POP3_LINE_BYTES: usize = 16 * 1024;
+        let line =
+            crate::tls::read_line_bounded(&mut self.reader, MAX_POP3_LINE_BYTES, "POP3").await?;
         Ok(line.trim_end_matches(['\r', '\n']).to_owned())
     }
 }

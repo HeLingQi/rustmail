@@ -374,6 +374,7 @@ async fn restore_backup(
             .restore_lock
             .lock()
             .map_err(|_| "恢复锁状态异常".to_owned())?;
+        state.cancel_all_campaigns();
         let tmp =
             write_restricted_temp_file(&std::env::temp_dir(), "rustmail-bk-imp", "zip", &bytes)
                 .map_err(|e| e.to_string())?;
@@ -381,20 +382,44 @@ async fn restore_backup(
         let out =
             restore_backup_zip_with_options(&tmp, &state.paths, false).map_err(|e| e.to_string());
         let _ = std::fs::remove_file(&tmp);
-        if out.is_ok()
-            && let Ok(new_key) =
-                load_or_create_master_key(&FileKeyStore::new(&state.paths.key_path))
-        {
-            state.replace_master_key(new_key.clone());
-            // Re-run full open() so schema migrations apply to the restored database.
-            if let Ok(db) = MailDb::open(&state.paths.db_path)
-                && let Ok(trk) = db.load_tracker_config_secure(Some(&new_key))
-                && let Ok(mut sec) = state.tracking_secret.lock()
-            {
+        let manifest = out?;
+        MailDb::invalidate_fast_path(&state.paths.db_path);
+        let new_key = load_or_create_master_key(&FileKeyStore::new(&state.paths.key_path))
+            .map_err(|e| e.to_string())?;
+        state.replace_master_key(new_key.clone());
+        // Re-run full open() so schema migrations apply to the restored database.
+        let db = MailDb::open(&state.paths.db_path).map_err(|e| e.to_string())?;
+        let _ = db.clear_all_sessions();
+        if let Ok(mut g) = state.connect_flows.lock() {
+            g.clear();
+        }
+        if let Ok(mut g) = state.connect_tickets.lock() {
+            g.clear();
+        }
+        if let Ok(mut g) = state.oauth_flows.lock() {
+            g.clear();
+        }
+        if let Ok(mut g) = state.oauth_results.lock() {
+            g.clear();
+        }
+        if let Ok(mut g) = state.oauth_statuses.lock() {
+            g.clear();
+        }
+        if let Ok(trk) = db.load_tracker_config_secure(Some(&new_key)) {
+            state
+                .tracking_enabled
+                .store(trk.enabled, std::sync::atomic::Ordering::Relaxed);
+            if let Ok(mut sec) = state.tracking_secret.lock() {
                 *sec = trk.signing_secret;
             }
         }
-        out
+        if let Ok(mins) = db.get_auto_sync_interval_mins() {
+            state.sync_interval_secs.store(
+                (mins.min(1440) as u64) * 60,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+        }
+        Ok::<_, String>(manifest)
     })
     .await;
     match res {

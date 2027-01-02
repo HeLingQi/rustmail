@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
-use std::collections::HashMap;
-use std::sync::atomic::AtomicBool;
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Instant;
 
@@ -130,6 +130,7 @@ pub struct AppState {
     pub events_tx: broadcast::Sender<TargetedEvent>,
     pub login_limiter: crate::rate_limit::LoginRateLimiter,
     pub campaign_cancels: Mutex<HashMap<String, Arc<AtomicBool>>>,
+    pub in_flight_syncs: Mutex<HashSet<String>>,
     pub oauth_flows: Mutex<HashMap<String, PendingOAuthFlow>>,
     pub oauth_results: Mutex<HashMap<String, CompletedOAuthResult>>,
     pub oauth_statuses: Mutex<HashMap<String, OAuthFlowStatus>>,
@@ -163,8 +164,47 @@ impl AppState {
     pub fn master_key(&self) -> MasterKey {
         self.master_key
             .read()
-            .expect("master_key rwlock poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .clone()
+    }
+
+    pub fn cancel_all_campaigns(&self) {
+        if let Ok(guard) = self.campaign_cancels.lock() {
+            for flag in guard.values() {
+                flag.store(true, Ordering::Relaxed);
+            }
+        }
+    }
+
+    pub fn cancel_user_campaigns(&self, user_id: &str) {
+        let active_ids: Vec<String> = self
+            .campaign_cancels
+            .lock()
+            .map(|g| g.keys().cloned().collect())
+            .unwrap_or_default();
+        if active_ids.is_empty() {
+            return;
+        }
+        let Ok(db) = self.open_db() else {
+            return;
+        };
+        let to_cancel: Vec<String> = active_ids
+            .into_iter()
+            .filter(|cid| {
+                db.get_campaign(cid)
+                    .ok()
+                    .flatten()
+                    .and_then(|c| db.lookup_account_owner(&c.account_id).ok().flatten())
+                    .is_some_and(|owner| owner == user_id)
+            })
+            .collect();
+        if let Ok(guard) = self.campaign_cancels.lock() {
+            for cid in to_cancel {
+                if let Some(flag) = guard.get(&cid) {
+                    flag.store(true, Ordering::Relaxed);
+                }
+            }
+        }
     }
 
     pub fn replace_master_key(&self, next: MasterKey) {

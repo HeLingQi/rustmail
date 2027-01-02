@@ -181,20 +181,25 @@ async fn click_redirect(
 
     let st = state.clone();
     let tid = track_id.clone();
-    let detail_url = target_url.clone();
+    let detail_url: String = target_url.chars().take(2048).collect();
     let owner = tokio::task::spawn_blocking(move || {
         let db = st.open_db().ok()?;
-        let _ = db.upsert_track_event(&TrackEvent {
-            id: format!("ev-{}", Uuid::new_v4().simple()),
-            track_id: tid.clone(),
-            kind: TrackEventKind::Clicked,
-            occurred_at: now,
-            ip,
-            location: None,
-            user_agent,
-            detail: Some(detail_url),
-            is_privacy_proxy: false,
-        });
+        let inserted = db
+            .upsert_track_event(&TrackEvent {
+                id: format!("ev-{}", Uuid::new_v4().simple()),
+                track_id: tid.clone(),
+                kind: TrackEventKind::Clicked,
+                occurred_at: now,
+                ip,
+                location: None,
+                user_agent,
+                detail: Some(detail_url),
+                is_privacy_proxy: false,
+            })
+            .unwrap_or(false);
+        if !inserted {
+            return None;
+        }
         db.lookup_track_owner(&tid).ok().flatten()
     })
     .await

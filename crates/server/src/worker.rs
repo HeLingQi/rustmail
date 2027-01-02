@@ -203,21 +203,77 @@ pub async fn sync_all_accounts(state: Arc<AppState>) {
     }
 }
 
+static SYNC_SEM: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+static CAMPAIGN_SEM: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+
+struct InFlightSyncGuard {
+    state: Arc<AppState>,
+    account_id: String,
+}
+
+impl Drop for InFlightSyncGuard {
+    fn drop(&mut self) {
+        if let Ok(mut g) = self.state.in_flight_syncs.lock() {
+            g.remove(&self.account_id);
+        }
+    }
+}
+
+struct CampaignCancelGuard {
+    state: Arc<AppState>,
+    campaign_id: String,
+    flag: Arc<AtomicBool>,
+}
+
+impl Drop for CampaignCancelGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.state.campaign_cancels.lock()
+            && guard
+                .get(&self.campaign_id)
+                .is_some_and(|cur| Arc::ptr_eq(cur, &self.flag))
+        {
+            guard.remove(&self.campaign_id);
+        }
+    }
+}
+
 pub async fn sync_single_account(
     state: Arc<AppState>,
     account_id: String,
 ) -> Result<usize, String> {
+    {
+        let mut g = state
+            .in_flight_syncs
+            .lock()
+            .map_err(|_| "sync dedup lock poisoned".to_owned())?;
+        if !g.insert(account_id.clone()) {
+            return Ok(0);
+        }
+    }
+    let guard = InFlightSyncGuard {
+        state: state.clone(),
+        account_id: account_id.clone(),
+    };
+    let permit = SYNC_SEM
+        .acquire()
+        .await
+        .map_err(|_| "sync semaphore closed".to_owned())?;
     let (tx, rx) = tokio::sync::oneshot::channel();
-    std::thread::spawn(move || {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build();
-        let res = match rt {
-            Ok(rt) => rt.block_on(sync_single_account_inner(state, account_id)),
-            Err(e) => Err(e.to_string()),
-        };
-        let _ = tx.send(res);
-    });
+    std::thread::Builder::new()
+        .name("rustmail-sync".into())
+        .spawn(move || {
+            let _guard = guard;
+            let _permit = permit;
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build();
+            let res = match rt {
+                Ok(rt) => rt.block_on(sync_single_account_inner(state, account_id)),
+                Err(e) => Err(e.to_string()),
+            };
+            let _ = tx.send(res);
+        })
+        .map_err(|e| e.to_string())?;
     rx.await.map_err(|e| e.to_string())?
 }
 
@@ -292,28 +348,31 @@ async fn sync_single_account_inner(
 pub async fn pull_external_tracking(state: &Arc<AppState>) -> Result<usize, String> {
     let st = state.clone();
     let (tx, rx) = tokio::sync::oneshot::channel();
-    std::thread::spawn(move || {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build();
-        let res = match rt {
-            Ok(rt) => rt.block_on(async {
-                let db = st.open_db()?;
-                let mk = st.master_key();
-                let cfg = db
-                    .load_tracker_config_secure(Some(&mk))
-                    .map_err(|e| e.to_string())?;
-                if !cfg.enabled || cfg.api_token.trim().is_empty() {
-                    return Ok(0);
-                }
-                pull_tracking_events_to_db(&db, &cfg)
-                    .await
-                    .map_err(|e| e.to_string())
-            }),
-            Err(e) => Err(e.to_string()),
-        };
-        let _ = tx.send(res);
-    });
+    std::thread::Builder::new()
+        .name("rustmail-tracking-pull".into())
+        .spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build();
+            let res = match rt {
+                Ok(rt) => rt.block_on(async {
+                    let db = st.open_db()?;
+                    let mk = st.master_key();
+                    let cfg = db
+                        .load_tracker_config_secure(Some(&mk))
+                        .map_err(|e| e.to_string())?;
+                    if !cfg.enabled || cfg.api_token.trim().is_empty() {
+                        return Ok(0);
+                    }
+                    pull_tracking_events_to_db(&db, &cfg)
+                        .await
+                        .map_err(|e| e.to_string())
+                }),
+                Err(e) => Err(e.to_string()),
+            };
+            let _ = tx.send(res);
+        })
+        .map_err(|e| e.to_string())?;
     rx.await.map_err(|e| e.to_string())?
 }
 
@@ -453,6 +512,9 @@ pub fn resolve_test_secret(
 }
 
 pub fn start_campaign_task(state: Arc<AppState>, campaign_id: String) -> Result<(), String> {
+    let permit = CAMPAIGN_SEM
+        .try_acquire()
+        .map_err(|_| "当前同时运行的群发任务已达上限（2），请稍后再试".to_owned())?;
     let flag = Arc::new(AtomicBool::new(false));
     {
         let mut guard = state
@@ -466,6 +528,11 @@ pub fn start_campaign_task(state: Arc<AppState>, campaign_id: String) -> Result<
         }
         guard.insert(campaign_id.clone(), flag.clone());
     }
+    let cancel_guard = CampaignCancelGuard {
+        state: state.clone(),
+        campaign_id: campaign_id.clone(),
+        flag: flag.clone(),
+    };
     let owner_user_id = state
         .open_db()
         .ok()
@@ -474,86 +541,90 @@ pub fn start_campaign_task(state: Arc<AppState>, campaign_id: String) -> Result<
             db.lookup_account_owner(&c.account_id).ok().flatten()
         })
         .unwrap_or_default();
-    let flag_cleanup = flag.clone();
-    std::thread::spawn(move || {
-        let rt = match tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-        {
-            Ok(r) => r,
-            Err(e) => {
-                state.emit_to(
-                    owner_user_id.clone(),
+    let spawn_state = state.clone();
+    let spawn_cid = campaign_id.clone();
+    let spawn_res = std::thread::Builder::new()
+        .name("rustmail-campaign".into())
+        .spawn(move || {
+            let _cancel_guard = cancel_guard;
+            let _permit = permit;
+            let rt = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(r) => r,
+                Err(e) => {
+                    state.emit_to(
+                        owner_user_id.clone(),
+                        ServerEvent::CampaignFinished {
+                            campaign_id,
+                            status: "failed".into(),
+                            message: e.to_string(),
+                        },
+                    );
+                    return;
+                }
+            };
+            let sender = SmtpCampaignSender::new(state.paths.clone(), state.master_key());
+            let res = match state.open_db() {
+                Ok(mut db) => {
+                    let cid = campaign_id.clone();
+                    let ev_tx = state.events_tx.clone();
+                    let owner_prog = owner_user_id.clone();
+                    rt.block_on(run_campaign(
+                        &mut db,
+                        &campaign_id,
+                        &sender,
+                        flag,
+                        ClockMode::RealTime,
+                        move |stats, status| {
+                            let _ = ev_tx.send(crate::state::TargetedEvent {
+                                owner_user_id: owner_prog.clone(),
+                                event: ServerEvent::CampaignProgress {
+                                    campaign_id: cid.clone(),
+                                    sent: stats.sent,
+                                    failed: stats.failed,
+                                    total: stats.total,
+                                    status: status.as_str().to_owned(),
+                                },
+                            });
+                        },
+                    ))
+                    .map_err(|e| e.to_string())
+                }
+                Err(e) => Err(e),
+            };
+            match res {
+                Ok(summary) => state.emit_to(
+                    owner_user_id,
+                    ServerEvent::CampaignFinished {
+                        campaign_id,
+                        status: summary.final_status.as_str().to_owned(),
+                        message: format!(
+                            "群发任务{}：已发 {}/{}，失败 {}",
+                            summary.final_status.label_zh(),
+                            summary.stats.sent,
+                            summary.stats.total,
+                            summary.stats.failed
+                        ),
+                    },
+                ),
+                Err(message) => state.emit_to(
+                    owner_user_id,
                     ServerEvent::CampaignFinished {
                         campaign_id,
                         status: "failed".into(),
-                        message: e.to_string(),
+                        message,
                     },
-                );
-                return;
+                ),
             }
-        };
-        let sender = SmtpCampaignSender::new(state.paths.clone(), state.master_key());
-        let res = match state.open_db() {
-            Ok(mut db) => {
-                let cid = campaign_id.clone();
-                let ev_tx = state.events_tx.clone();
-                let owner_prog = owner_user_id.clone();
-                rt.block_on(run_campaign(
-                    &mut db,
-                    &campaign_id,
-                    &sender,
-                    flag,
-                    ClockMode::RealTime,
-                    move |stats, status| {
-                        let _ = ev_tx.send(crate::state::TargetedEvent {
-                            owner_user_id: owner_prog.clone(),
-                            event: ServerEvent::CampaignProgress {
-                                campaign_id: cid.clone(),
-                                sent: stats.sent,
-                                failed: stats.failed,
-                                total: stats.total,
-                                status: status.as_str().to_owned(),
-                            },
-                        });
-                    },
-                ))
-                .map_err(|e| e.to_string())
-            }
-            Err(e) => Err(e),
-        };
-        if let Ok(mut guard) = state.campaign_cancels.lock()
-            && guard
-                .get(&campaign_id)
-                .is_some_and(|cur| Arc::ptr_eq(cur, &flag_cleanup))
-        {
-            guard.remove(&campaign_id);
+        });
+    if let Err(e) = spawn_res {
+        if let Ok(mut guard) = spawn_state.campaign_cancels.lock() {
+            guard.remove(&spawn_cid);
         }
-        match res {
-            Ok(summary) => state.emit_to(
-                owner_user_id,
-                ServerEvent::CampaignFinished {
-                    campaign_id,
-                    status: summary.final_status.as_str().to_owned(),
-                    message: format!(
-                        "群发任务{}：已发 {}/{}，失败 {}",
-                        summary.final_status.label_zh(),
-                        summary.stats.sent,
-                        summary.stats.total,
-                        summary.stats.failed
-                    ),
-                },
-            ),
-            Err(message) => state.emit_to(
-                owner_user_id,
-                ServerEvent::CampaignFinished {
-                    campaign_id,
-                    status: "failed".into(),
-                    message,
-                },
-            ),
-        }
-    });
+        return Err(e.to_string());
+    }
     Ok(())
 }
 

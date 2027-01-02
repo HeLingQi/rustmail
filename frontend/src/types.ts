@@ -289,6 +289,7 @@ export interface PendingAiApproval {
     text_body: string
     html_body?: string | null
   }
+  sanitized_html_body?: string | null
   reason: string | null
   status: 'pending' | 'approved' | 'rejected' | 'sent' | 'failed'
   created_at: number

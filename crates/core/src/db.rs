@@ -4,6 +4,17 @@ use std::sync::{Mutex, OnceLock};
 
 static INITIALIZED_DB_PATHS: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
 
+fn escape_like_pattern(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        if matches!(ch, '\\' | '%' | '_') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
 fn canonical_db_key(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
@@ -335,6 +346,19 @@ impl MailDb {
             set.insert(canonical_db_key(p));
         }
         Ok(db)
+    }
+
+    pub fn invalidate_fast_path(path: impl AsRef<Path>) {
+        if let Some(m) = INITIALIZED_DB_PATHS.get()
+            && let Ok(mut set) = m.lock()
+        {
+            set.remove(&canonical_db_key(path.as_ref()));
+        }
+    }
+
+    pub fn clear_all_sessions(&self) -> Result<(), CoreError> {
+        self.conn.execute("DELETE FROM web_sessions", [])?;
+        Ok(())
     }
 
     pub fn open_fast(path: impl AsRef<Path>) -> Result<Self, CoreError> {
@@ -1617,7 +1641,8 @@ impl MailDb {
     }
 
     pub fn claim_due_scheduled_sends(&self, now: i64) -> Result<Vec<ScheduledSend>, CoreError> {
-        let tx = self.conn.unchecked_transaction()?;
+        let tx =
+            rusqlite::Transaction::new_unchecked(&self.conn, rusqlite::TransactionBehavior::Immediate)?;
         let mut due = Vec::new();
         {
             let mut stmt = tx.prepare(
@@ -2629,14 +2654,14 @@ impl MailDb {
         limit: usize,
     ) -> Result<Vec<MessageSummary>, CoreError> {
         let needle = peer_email.trim().to_ascii_lowercase();
-        let pattern = format!("%{needle}%");
+        let pattern = format!("%{}%", escape_like_pattern(&needle));
         let mut stmt = self.conn.prepare(
             "SELECT m.id, m.account_id, m.folder_id, m.message_id, m.thread_id,
                     m.from_name, m.from_addr, m.to_addrs_json, m.subject, m.snippet,
                     m.sent_at, m.size_bytes, m.is_read, m.is_flagged, m.has_attachments,
                     m.track_id
              FROM messages m
-             WHERE LOWER(m.from_addr) = ?1 OR LOWER(m.to_addrs_json) LIKE ?2
+             WHERE LOWER(m.from_addr) = ?1 OR LOWER(m.to_addrs_json) LIKE ?2 ESCAPE '\\'
              ORDER BY m.sent_at DESC
              LIMIT ?3",
         )?;
@@ -3201,7 +3226,9 @@ impl MailDb {
                 d.chars().take(64).collect()
             }
         };
-        let tx = self.conn.transaction()?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         if let Some(mut existing) = tx
             .query_row(
                 "SELECT id, username, display_name, email, password_hash, oauth_subject, auth_provider, role, disabled, created_at
@@ -3233,7 +3260,7 @@ impl MailDb {
                 .query_row(
                     "SELECT id, username, display_name, email, password_hash, oauth_subject, auth_provider, role, disabled, created_at
                      FROM users
-                     WHERE oauth_subject IS NULL AND (LOWER(email) = ?1 OR (email IS NULL AND LOWER(username) = ?1))
+                     WHERE oauth_subject IS NULL AND disabled = 0 AND (LOWER(email) = ?1 OR (email IS NULL AND LOWER(username) = ?1))
                      LIMIT 1",
                     params![em],
                     map_user_record,
@@ -3481,12 +3508,25 @@ impl MailDb {
             )?;
         }
         tx.execute(
-            "DELETE FROM app_settings WHERE key LIKE ?1",
-            params![format!("user:{id}:%")],
+            "DELETE FROM app_settings WHERE key LIKE ?1 ESCAPE '\\'",
+            params![format!("user:{}:%", escape_like_pattern(id))],
         )?;
         let changed = tx.execute("DELETE FROM users WHERE id = ?1", params![id])?;
         tx.commit()?;
         Ok(changed == 1)
+    }
+
+    /// Returns true if the user exists and is not disabled.
+    pub fn is_user_active(&self, user_id: &str) -> Result<bool, CoreError> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT 1 FROM users WHERE id = ?1 AND disabled = 0 LIMIT 1",
+                params![user_id],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()?
+            .is_some())
     }
 
     /// Returns true if the account is unowned (legacy single-user/test mode) or its owner exists and is enabled.
@@ -4123,13 +4163,13 @@ impl MailDb {
         let q_like = query
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(|s| format!("%{}%", s.to_ascii_lowercase()));
+            .map(|s| format!("%{}%", escape_like_pattern(&s.to_ascii_lowercase())));
         let gid = group_id.map(str::trim).filter(|s| !s.is_empty());
         let mut stmt = self.conn.prepare(
             "SELECT id, name, email, company, group_id FROM contacts
              WHERE owner_user_id = ?1
                AND (?2 IS NULL OR group_id = ?2)
-               AND (?3 IS NULL OR LOWER(name) LIKE ?3 OR LOWER(email) LIKE ?3 OR LOWER(COALESCE(company,'')) LIKE ?3)
+               AND (?3 IS NULL OR LOWER(name) LIKE ?3 ESCAPE '\\' OR LOWER(email) LIKE ?3 ESCAPE '\\' OR LOWER(COALESCE(company,'')) LIKE ?3 ESCAPE '\\')
              ORDER BY name ASC, email ASC",
         )?;
         let rows = stmt.query_map(params![owner_user_id, gid, q_like], |r| {
@@ -4310,7 +4350,7 @@ impl MailDb {
         limit: usize,
     ) -> Result<Vec<MessageSummary>, CoreError> {
         let needle = addr.trim().to_ascii_lowercase();
-        let like_needle = format!("%\"{needle}\"%");
+        let like_needle = format!("%\"{}\"%", escape_like_pattern(&needle));
         let mut stmt = self.conn.prepare(
             "SELECT m.id, m.account_id, m.folder_id, m.message_id, m.thread_id,
                     m.from_name, m.from_addr, m.to_addrs_json, m.subject, m.snippet,
@@ -4319,7 +4359,7 @@ impl MailDb {
              FROM messages m
              JOIN accounts a ON a.id = m.account_id
              WHERE a.owner_user_id = ?1
-               AND (LOWER(m.from_addr) = ?2 OR LOWER(m.to_addrs_json) LIKE ?3)
+               AND (LOWER(m.from_addr) = ?2 OR LOWER(m.to_addrs_json) LIKE ?3 ESCAPE '\\')
              ORDER BY m.sent_at DESC LIMIT ?4",
         )?;
         let items = stmt
@@ -4380,7 +4420,7 @@ impl MailDb {
         let q_like = query
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(|s| format!("%{}%", s.to_ascii_lowercase()));
+            .map(|s| format!("%{}%", escape_like_pattern(&s.to_ascii_lowercase())));
         let mut stmt = self.conn.prepare(
             "SELECT att.id, att.message_id, att.filename, att.content_type, att.size_bytes,
                     att.blob_hash, att.content_id, att.is_inline,
@@ -4389,7 +4429,7 @@ impl MailDb {
              JOIN messages m ON m.id = att.message_id
              JOIN accounts a ON a.id = m.account_id
              WHERE a.owner_user_id = ?1 AND att.is_inline = 0
-               AND (?2 IS NULL OR LOWER(att.filename) LIKE ?2 OR LOWER(m.subject) LIKE ?2)
+               AND (?2 IS NULL OR LOWER(att.filename) LIKE ?2 ESCAPE '\\' OR LOWER(m.subject) LIKE ?2 ESCAPE '\\')
              ORDER BY m.sent_at DESC
              LIMIT 200",
         )?;

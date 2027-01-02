@@ -12,6 +12,7 @@ async fn main() {
     let mut http_addr: Option<String> = None;
     let mut db_path: Option<PathBuf> = None;
     let mut token = env::var("RUSTMAIL_MCP_TOKEN").unwrap_or_default();
+    let mut owner_user_id = env::var("RUSTMAIL_MCP_OWNER_USER_ID").unwrap_or_default();
 
     let mut i = 1;
     while i < args.len() {
@@ -40,6 +41,14 @@ async fn main() {
                 token = val.clone();
                 i += 1;
             }
+            "--owner-user-id" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("参数 --owner-user-id 缺少用户 ID");
+                    std::process::exit(2);
+                };
+                owner_user_id = val.clone();
+                i += 1;
+            }
             "--stdio" => {}
             other => {
                 eprintln!("未知参数：{other}");
@@ -59,7 +68,14 @@ async fn main() {
             }
         },
     };
-    let server = Arc::new(McpServer::new(resolved_db));
+    let owner_uid = owner_user_id.trim().to_owned();
+    if owner_uid.is_empty() {
+        eprintln!(
+            "必须通过 --owner-user-id 或环境变量 RUSTMAIL_MCP_OWNER_USER_ID 指定绑定用户 ID"
+        );
+        std::process::exit(2);
+    }
+    let server = Arc::new(McpServer::new_for_user(resolved_db, owner_uid));
 
     if let Some(addr_str) = http_addr {
         let addr = match validate_loopback_bind(&addr_str) {

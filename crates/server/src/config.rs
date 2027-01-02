@@ -70,7 +70,7 @@ impl Default for StorageConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct OAuthConnectConfig {
     #[serde(default = "default_oauth_issuer")]
     pub issuer: String,
@@ -86,6 +86,27 @@ pub struct OAuthConnectConfig {
     pub admin_uids: Vec<u64>,
     #[serde(default)]
     pub allowed_uids: Vec<u64>,
+}
+
+impl std::fmt::Debug for OAuthConnectConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OAuthConnectConfig")
+            .field("issuer", &self.issuer)
+            .field("client_id", &self.client_id)
+            .field(
+                "client_secret",
+                &if self.client_secret.is_empty() {
+                    ""
+                } else {
+                    "<redacted>"
+                },
+            )
+            .field("redirect_uri", &self.redirect_uri)
+            .field("scope", &self.scope)
+            .field("admin_uids", &self.admin_uids)
+            .field("allowed_uids", &self.allowed_uids)
+            .finish()
+    }
 }
 
 impl Default for OAuthConnectConfig {
@@ -139,7 +160,7 @@ impl Default for SyncConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct TrackingServerSettings {
     #[serde(default = "default_true")]
     pub enabled: bool,
@@ -147,6 +168,23 @@ pub struct TrackingServerSettings {
     pub signing_secret: String,
     #[serde(default = "default_self_open_grace")]
     pub self_open_grace_secs: i64,
+}
+
+impl std::fmt::Debug for TrackingServerSettings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TrackingServerSettings")
+            .field("enabled", &self.enabled)
+            .field(
+                "signing_secret",
+                &if self.signing_secret.is_empty() {
+                    ""
+                } else {
+                    "<redacted>"
+                },
+            )
+            .field("self_open_grace_secs", &self.self_open_grace_secs)
+            .finish()
+    }
 }
 
 impl Default for TrackingServerSettings {
@@ -159,7 +197,7 @@ impl Default for TrackingServerSettings {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct McpServerSettings {
     #[serde(default)]
     pub enabled: bool,
@@ -169,6 +207,24 @@ pub struct McpServerSettings {
     pub owner_user_id: String,
     #[serde(default = "default_true")]
     pub loopback_only: bool,
+}
+
+impl std::fmt::Debug for McpServerSettings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("McpServerSettings")
+            .field("enabled", &self.enabled)
+            .field(
+                "bearer_token",
+                &if self.bearer_token.is_empty() {
+                    ""
+                } else {
+                    "<redacted>"
+                },
+            )
+            .field("owner_user_id", &self.owner_user_id)
+            .field("loopback_only", &self.loopback_only)
+            .finish()
+    }
 }
 
 impl Default for McpServerSettings {

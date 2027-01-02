@@ -642,7 +642,7 @@ fn is_safe_inline_style(style: &str) -> bool {
         .filter(|c| !c.is_ascii_control() && !c.is_whitespace())
         .flat_map(char::to_lowercase)
         .collect();
-    if compact.contains('\\') {
+    if compact.contains('\\') || compact.contains("/*") {
         return false;
     }
     ![
@@ -896,5 +896,13 @@ mod tests {
                 .contains(r#"<meta name="viewport" content="width=device-width,initial-scale=1">"#)
         );
         assert!(res.sandbox_document.contains("@media (max-width:600px){"));
+    }
+
+    #[test]
+    fn blocks_css_comment_bypass_in_inline_style() {
+        let html = r#"<div style="position:/**/fixed;inset:0;background:red">overlay</div>"#;
+        let res = sanitize_email_html(html, false);
+        assert!(!res.sandbox_document.contains("position:"));
+        assert!(!res.sandbox_document.contains("/**/"));
     }
 }

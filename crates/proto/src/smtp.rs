@@ -1,7 +1,7 @@
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use rustmail_core::model::TlsSecurity;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncWriteExt, BufReader};
 
 use crate::ProtoError;
 use crate::tls::{IO_TIMEOUT, MailStream, validate_protocol_single_line, validate_xoauth2_field};
@@ -259,27 +259,21 @@ impl SmtpClient {
     }
 
     async fn read_reply(&mut self) -> Result<(u16, String), ProtoError> {
+        const MAX_SMTP_LINE_BYTES: usize = 16 * 1024;
+        const MAX_SMTP_REPLY_LINES: usize = 256;
         let mut collected = Vec::new();
         loop {
-            let mut line = String::new();
-            let n = tokio::time::timeout(IO_TIMEOUT, self.reader.read_line(&mut line))
-                .await
-                .map_err(|_| ProtoError::Connection("SMTP I/O timeout".into()))?
-                .map_err(|e| ProtoError::Connection(e.to_string()))?;
-            if n == 0 {
-                return Err(ProtoError::Connection(
-                    "unexpected EOF from SMTP server".into(),
-                ));
+            if collected.len() >= MAX_SMTP_REPLY_LINES {
+                return Err(ProtoError::Protocol("SMTP reply exceeded line limit".into()));
             }
+            let line = crate::tls::read_line_bounded(&mut self.reader, MAX_SMTP_LINE_BYTES, "SMTP")
+                .await?;
             let trimmed = line.trim_end_matches(['\r', '\n']);
-            if trimmed.len() < 3 {
+            let Some(code) = trimmed.get(..3).and_then(|s| s.parse::<u16>().ok()) else {
                 return Err(ProtoError::Protocol(format!(
-                    "malformed SMTP reply: {trimmed}"
+                    "invalid SMTP code: {trimmed}"
                 )));
-            }
-            let code: u16 = trimmed[..3]
-                .parse()
-                .map_err(|_| ProtoError::Protocol(format!("invalid SMTP code: {trimmed}")))?;
+            };
             let rest = trimmed.get(4..).unwrap_or("");
             collected.push(rest.to_owned());
             let sep = trimmed.as_bytes().get(3).copied();
@@ -349,5 +343,25 @@ mod tests {
         assert!(validate_smtp_addr("MAIL FROM", "a@example.com>\r\nDATA").is_err());
         assert!(validate_smtp_addr("RCPT TO", "b@example.com\nRSET").is_err());
         assert!(validate_smtp_addr("RCPT TO", "<b@example.com>").is_err());
+    }
+
+    #[tokio::test]
+    async fn smtp_reply_handles_multibyte_utf8_without_panic() {
+        for payload in ["a中\r\n", "\r\n", "25\r\n"] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let body = payload.to_owned();
+            tokio::spawn(async move {
+                if let Ok((mut s, _)) = listener.accept().await {
+                    let _ = s.write_all(body.as_bytes()).await;
+                }
+            });
+            let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let mut client = SmtpClient {
+                reader: BufReader::new(MailStream::Plain(tcp)),
+                ehlo_caps: Vec::new(),
+            };
+            assert!(matches!(client.read_reply().await, Err(ProtoError::Protocol(_))));
+        }
     }
 }

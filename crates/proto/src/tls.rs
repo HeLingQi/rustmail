@@ -66,10 +66,16 @@ pub fn is_forbidden_ip(ip: IpAddr) -> bool {
                 || oct[0] == 0
                 // RFC 6598 CGNAT 100.64.0.0/10
                 || (oct[0] == 100 && (64..=127).contains(&oct[1]))
+                // RFC 6890 IETF protocol assignments 192.0.0.0/24
+                || (oct[0] == 192 && oct[1] == 0 && oct[2] == 0)
+                // RFC 2544 benchmarking 198.18.0.0/15
+                || (oct[0] == 198 && (oct[1] == 18 || oct[1] == 19))
+                // Reserved 240.0.0.0/4
+                || oct[0] >= 240
         }
         IpAddr::V6(v6) => {
-            if let Some(mapped) = v6.to_ipv4_mapped() {
-                return is_forbidden_ip(IpAddr::V4(mapped));
+            if let Some(v4) = v6.to_ipv4() {
+                return is_forbidden_ip(IpAddr::V4(v4));
             }
             let seg = v6.segments();
             v6.is_loopback()
@@ -79,6 +85,24 @@ pub fn is_forbidden_ip(ip: IpAddr) -> bool {
                 || (seg[0] & 0xfe00) == 0xfc00
                 // fe80::/10 link-local
                 || (seg[0] & 0xffc0) == 0xfe80
+                // fec0::/10 deprecated site-local
+                || (seg[0] & 0xffc0) == 0xfec0
+                // 64:ff9b::/96 and 64:ff9b:1::/48 NAT64
+                || (seg[0] == 0x0064
+                    && seg[1] == 0xff9b
+                    && ((seg[2] == 0 && seg[3] == 0 && seg[4] == 0 && seg[5] == 0)
+                        || seg[2] == 0x0001))
+                // ::ffff:0:0:0/96 IPv4-translated
+                || (seg[0] == 0
+                    && seg[1] == 0
+                    && seg[2] == 0
+                    && seg[3] == 0
+                    && seg[4] == 0xffff
+                    && seg[5] == 0)
+                // 2002::/16 6to4
+                || seg[0] == 0x2002
+                // 2001::/32 Teredo and 2001:db8::/32 documentation
+                || (seg[0] == 0x2001 && (seg[1] == 0x0000 || seg[1] == 0x0db8))
         }
     }
 }
@@ -264,6 +288,46 @@ impl MailStream {
     }
 }
 
+pub(crate) async fn read_line_bounded<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max_bytes: usize,
+    label: &str,
+) -> Result<String, ProtoError> {
+    let mut buf = Vec::new();
+    let n = read_until_newline_bounded(reader, &mut buf, max_bytes, label).await?;
+    if n == 0 {
+        return Err(ProtoError::Connection(format!(
+            "unexpected EOF from {label} server"
+        )));
+    }
+    String::from_utf8(buf)
+        .map_err(|_| ProtoError::Protocol(format!("non-UTF-8 {label} response line")))
+}
+
+pub(crate) async fn read_until_newline_bounded<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+    out: &mut Vec<u8>,
+    max_bytes: usize,
+    label: &str,
+) -> Result<usize, ProtoError> {
+    use tokio::io::AsyncBufReadExt;
+    out.clear();
+    let cap = max_bytes.saturating_add(1);
+    let n = timeout(
+        IO_TIMEOUT,
+        tokio::io::AsyncReadExt::take(reader, cap as u64).read_until(b'\n', out),
+    )
+    .await
+    .map_err(|_| ProtoError::Connection(format!("{label} I/O timeout")))?
+    .map_err(|e| ProtoError::Connection(e.to_string()))?;
+    if out.len() > max_bytes && !out.ends_with(b"\n") {
+        return Err(ProtoError::Protocol(format!(
+            "{label} response line exceeds {max_bytes} byte limit"
+        )));
+    }
+    Ok(n)
+}
+
 async fn upgrade_tcp_to_tls(tcp: TcpStream, host: &str) -> Result<MailStream, ProtoError> {
     let connector = tls_connector()?;
     let server_name = ServerName::try_from(host.to_owned())
@@ -339,5 +403,29 @@ mod tests {
         let mut addrs = vec![v6_a, v4_a, v6_b, v4_b];
         prefer_ipv4(&mut addrs);
         assert_eq!(addrs, vec![v4_a, v4_b, v6_a, v6_b]);
+    }
+
+    #[test]
+    fn blocks_extended_ssrf_ranges() {
+        for s in [
+            "192.0.0.1",
+            "198.18.0.1",
+            "198.19.255.254",
+            "240.0.0.1",
+            "::127.0.0.1",
+            "::ffff:169.254.169.254",
+            "64:ff9b::127.0.0.1",
+            "64:ff9b:1::1",
+            "::ffff:0:127.0.0.1",
+            "2002:7f00:0001::",
+            "2001::1",
+            "2001:db8::1",
+            "fec0::1",
+        ] {
+            let ip: IpAddr = s.parse().unwrap();
+            assert!(is_forbidden_ip(ip), "expected forbidden: {s}");
+        }
+        assert!(!is_forbidden_ip("1.1.1.1".parse().unwrap()));
+        assert!(!is_forbidden_ip("2606:4700:4700::1111".parse().unwrap()));
     }
 }

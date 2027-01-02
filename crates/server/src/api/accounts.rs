@@ -704,10 +704,13 @@ async fn save_account_inner(
         let has_existing_secret = existing_secret.is_some();
         let mut next_secret = existing_secret.unwrap_or_default();
         let mut touched_secret = false;
+        let mut supplied_password = false;
+        let mut supplied_oauth_token = false;
 
         if let Some(pw) = req.password.filter(|s| !s.is_empty()) {
             next_secret.password = Some(pw);
             touched_secret = true;
+            supplied_password = true;
         }
         if let Some(cs) = req.oauth_client_secret.filter(|s| !s.is_empty()) {
             next_secret.oauth_client_secret = Some(cs);
@@ -731,6 +734,7 @@ async fn save_account_inner(
                 next_secret.oauth_client_secret = None;
             }
             touched_secret = true;
+            supplied_oauth_token = true;
         }
         if config.auth_mode == AccountAuthMode::OAuth2
             && config
@@ -744,15 +748,33 @@ async fn save_account_inner(
         }
 
         if is_update
-            && !touched_secret
             && has_existing_secret
             && let Some(ref saved_cfg) = existing_cfg
             && !is_same_endpoint(&config, saved_cfg)
         {
-            return Err(
-                "修改服务器地址、端口、协议、用户名或降低 TLS 级别时，必须重新输入密码或授权码"
-                    .into(),
-            );
+            match config.auth_mode {
+                AccountAuthMode::Password => {
+                    if !supplied_password {
+                        return Err(
+                            "修改服务器地址、端口、协议、用户名或降低 TLS 级别时，必须重新输入密码"
+                                .into(),
+                        );
+                    }
+                    next_secret.oauth_access_token = None;
+                    next_secret.oauth_refresh_token = None;
+                    next_secret.oauth_expires_at = None;
+                    next_secret.oauth_client_secret = None;
+                }
+                AccountAuthMode::OAuth2 => {
+                    if !supplied_oauth_token {
+                        return Err(
+                            "修改服务器地址、端口、协议、用户名或降低 TLS 级别时，必须重新完成 OAuth2 授权"
+                                .into(),
+                        );
+                    }
+                    next_secret.password = None;
+                }
+            }
         }
         let cred_ref = if touched_secret {
             Some(
@@ -849,6 +871,9 @@ async fn test_connection(
     {
         if oauth.user_id != auth.user.id {
             return json_error(StatusCode::FORBIDDEN, "无权使用其他用户的 OAuth2 授权凭据");
+        }
+        if oauth.created_at.elapsed().as_secs() > 600 {
+            return json_error(StatusCode::BAD_REQUEST, "OAuth2 授权结果已过期，请重新授权");
         }
         secret.oauth_access_token = Some(oauth.access_token.clone());
         secret.oauth_refresh_token = oauth.refresh_token.clone();
@@ -1120,6 +1145,20 @@ async fn oauth_start(
     auth: AuthContext,
     Json(mut req): Json<OAuthStartRequest>,
 ) -> Response {
+    const MAX_OAUTH_FIELD_BYTES: usize = 512;
+    const MAX_OAUTH_FLOWS_PER_USER: usize = 8;
+    if req.client_id.as_deref().is_some_and(|s| s.len() > MAX_OAUTH_FIELD_BYTES)
+        || req
+            .client_secret
+            .as_deref()
+            .is_some_and(|s| s.len() > MAX_OAUTH_FIELD_BYTES)
+        || req
+            .login_hint
+            .as_deref()
+            .is_some_and(|s| s.len() > MAX_OAUTH_FIELD_BYTES)
+    {
+        return json_error(StatusCode::BAD_REQUEST, "OAuth2 参数长度超限");
+    }
     let provider = req.provider.trim().to_ascii_lowercase();
     let Some(endpoint) = endpoint_for_provider(&provider) else {
         return json_error(
@@ -1174,6 +1213,22 @@ async fn oauth_start(
             return json_error(StatusCode::INTERNAL_SERVER_ERROR, "oauth status lock error");
         };
         status_guard.retain(|_, s| s.created_at.elapsed().as_secs() < 600);
+        while status_guard
+            .values()
+            .filter(|s| s.user_id == auth.user.id)
+            .count()
+            >= MAX_OAUTH_FLOWS_PER_USER
+        {
+            let Some(oldest_k) = status_guard
+                .iter()
+                .filter(|(_, s)| s.user_id == auth.user.id)
+                .min_by_key(|(_, s)| s.created_at)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            status_guard.remove(&oldest_k);
+        }
         if status_guard.len() >= MAX_MAILBOX_OAUTH_ENTRIES {
             return json_error(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -1201,6 +1256,22 @@ async fn oauth_start(
             return json_error(StatusCode::INTERNAL_SERVER_ERROR, "oauth state lock error");
         };
         guard.retain(|_, f| f.created_at.elapsed().as_secs() < 600);
+        while guard
+            .values()
+            .filter(|f| f.user_id == auth.user.id)
+            .count()
+            >= MAX_OAUTH_FLOWS_PER_USER
+        {
+            let Some(oldest_k) = guard
+                .iter()
+                .filter(|(_, f)| f.user_id == auth.user.id)
+                .min_by_key(|(_, f)| f.created_at)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            guard.remove(&oldest_k);
+        }
         if guard.len() >= MAX_MAILBOX_OAUTH_ENTRIES {
             false
         } else {
@@ -1412,6 +1483,9 @@ async fn oauth_callback(
         );
     };
     if !constant_time_eq(flow.cookie_nonce.as_bytes(), cookie_nonce.as_bytes()) {
+        if let Ok(mut status_guard) = state.oauth_statuses.lock() {
+            status_guard.remove(&flow.flow_id);
+        }
         return clear(oauth_html_response(
             StatusCode::FORBIDDEN,
             "授权校验失败",

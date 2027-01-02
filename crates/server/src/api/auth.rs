@@ -282,7 +282,7 @@ async fn oauth_callback(
                 Utc::now().timestamp(),
             )
             .map_err(|e| e.to_string())?;
-        if migrated || (demo_mode && user.role == UserRole::Admin) {
+        if !user.disabled && user.role == UserRole::Admin && (migrated || demo_mode) {
             let _ = db.claim_unowned_data_for_user(&user.id);
         }
         Ok::<_, String>(user)
@@ -492,8 +492,10 @@ async fn update_user(
     Json(req): Json<UpdateUserRequest>,
 ) -> Response {
     let admin_id = admin.0.user.id;
+    let disabled_user_id = req.disabled.filter(|&d| d).map(|_| id.clone());
+    let st = state.clone();
     let res = tokio::task::spawn_blocking(move || {
-        let db = state
+        let db = st
             .open_db()
             .map_err(|e| (e, StatusCode::INTERNAL_SERVER_ERROR))?;
         let Some(target) = db
@@ -538,7 +540,12 @@ async fn update_user(
     })
     .await;
     match res {
-        Ok(Ok(user)) => (StatusCode::OK, Json(json!({ "user": user }))).into_response(),
+        Ok(Ok(user)) => {
+            if let Some(uid) = disabled_user_id {
+                state.cancel_user_campaigns(&uid);
+            }
+            (StatusCode::OK, Json(json!({ "user": user }))).into_response()
+        }
         Ok(Err((msg, code))) => json_error(code, msg),
         Err(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "更新用户失败"),
     }

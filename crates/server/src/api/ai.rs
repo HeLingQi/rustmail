@@ -85,6 +85,13 @@ struct ApprovalsQuery {
     status: Option<String>,
 }
 
+#[derive(serde::Serialize)]
+struct ApprovalResponseItem {
+    #[serde(flatten)]
+    approval: rustmail_core::model::PendingAiApproval,
+    sanitized_html_body: Option<String>,
+}
+
 async fn list_approvals(
     State(state): State<Arc<AppState>>,
     auth: AuthContext,
@@ -103,6 +110,26 @@ async fn list_approvals(
         state
             .open_db()?
             .list_ai_approvals_for_user(&uid, status_filter, 100)
+            .map(|items| {
+                items
+                    .into_iter()
+                    .map(|approval| {
+                        let sanitized_html_body = approval
+                            .draft
+                            .html_body
+                            .as_deref()
+                            .filter(|h| !h.trim().is_empty())
+                            .map(|h| {
+                                rustmail_core::html::sanitize_email_html(h, false)
+                                    .sandbox_document
+                            });
+                        ApprovalResponseItem {
+                            approval,
+                            sanitized_html_body,
+                        }
+                    })
+                    .collect::<Vec<_>>()
+            })
             .map_err(|e| e.to_string())
     })
     .await;
@@ -382,13 +409,21 @@ pub async fn mcp_http_handler(
         .to_owned();
     let db_path = state.paths.db_path.clone();
     match tokio::task::spawn_blocking(move || {
+        let active = rustmail_core::db::MailDb::open_fast(&db_path)
+            .ok()
+            .and_then(|db| db.is_user_active(&owner_uid).ok())
+            .unwrap_or(false);
+        if !active {
+            return Err(());
+        }
         let server = McpServer::new_for_user(db_path, owner_uid);
-        server.handle_jsonrpc(&client_name, &body)
+        Ok(server.handle_jsonrpc(&client_name, &body))
     })
     .await
     {
-        Ok(Some(resp)) => (StatusCode::OK, Json(resp)).into_response(),
-        Ok(None) => StatusCode::ACCEPTED.into_response(),
+        Ok(Ok(Some(resp))) => (StatusCode::OK, Json(resp)).into_response(),
+        Ok(Ok(None)) => StatusCode::ACCEPTED.into_response(),
+        Ok(Err(())) => json_error(StatusCode::FORBIDDEN, "用户已被禁用"),
         Err(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "MCP 调用失败"),
     }
 }

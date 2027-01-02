@@ -60,15 +60,17 @@ fn validate_update_url(url: &str) -> Result<(), ProtoError> {
             "invalid characters in update url".into(),
         ));
     }
-    let lower = trimmed.to_ascii_lowercase();
-    let is_loopback_http = ["http://127.0.0.1", "http://localhost", "http://[::1]"]
-        .iter()
-        .any(|prefix| {
-            lower.strip_prefix(prefix).is_some_and(|rest| {
-                rest.is_empty() || rest.starts_with('/') || rest.starts_with(':')
-            })
-        });
-    if lower.starts_with("https://") || is_loopback_http {
+    let parsed = reqwest::Url::parse(trimmed)
+        .map_err(|_| ProtoError::Protocol("更新源 URL 无效".into()))?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(ProtoError::Protocol("更新源 URL 不允许包含 userinfo".into()));
+    }
+    let is_loopback_http = parsed.scheme() == "http"
+        && matches!(
+            parsed.host_str(),
+            Some("127.0.0.1" | "localhost" | "[::1]" | "::1")
+        );
+    if parsed.scheme() == "https" || is_loopback_http {
         Ok(())
     } else {
         Err(ProtoError::Protocol(

@@ -286,6 +286,24 @@ pub fn load_tabular_file(path: &Path) -> Result<TabularDataset, CoreError> {
     }
 }
 
+fn push_cell_within_budget(
+    value: String,
+    total_bytes: &mut usize,
+) -> Result<String, CoreError> {
+    if value.len() > MAX_CELL_BYTES {
+        return Err(CoreError::InvalidInput(
+            "表格单个单元格内容超过 8 KiB 上限".into(),
+        ));
+    }
+    *total_bytes = total_bytes.saturating_add(value.len());
+    if *total_bytes > MAX_DATASET_TOTAL_BYTES {
+        return Err(CoreError::InvalidInput(
+            "表格解析后数据体积超过 32 MiB 上限".into(),
+        ));
+    }
+    Ok(value)
+}
+
 fn load_csv_or_tsv(path: &Path, delimiter: u8) -> Result<TabularDataset, CoreError> {
     let file = File::open(path)?;
     let mut rdr = csv::ReaderBuilder::new()
@@ -297,26 +315,24 @@ fn load_csv_or_tsv(path: &Path, delimiter: u8) -> Result<TabularDataset, CoreErr
     let raw_headers = rdr
         .headers()
         .map_err(|e| CoreError::InvalidInput(format!("读取表头失败：{e}")))?;
-    let mut headers: Vec<String> = raw_headers
-        .iter()
-        .take(MAX_DATASET_COLS)
-        .enumerate()
-        .map(|(i, h)| {
-            let trimmed = if i == 0 {
-                h.strip_prefix('\u{feff}').unwrap_or(h)
-            } else {
-                h
-            };
-            trimmed.trim().to_owned()
-        })
-        .collect();
+    let mut total_bytes = 0usize;
+    let mut headers: Vec<String> = Vec::new();
+    for (i, h) in raw_headers.iter().take(MAX_DATASET_COLS).enumerate() {
+        let trimmed = if i == 0 {
+            h.strip_prefix('\u{feff}').unwrap_or(h)
+        } else {
+            h
+        };
+        let clean = trimmed.trim();
+        let name = if clean.is_empty() {
+            format!("列{}", i + 1)
+        } else {
+            clean.to_owned()
+        };
+        headers.push(push_cell_within_budget(name, &mut total_bytes)?);
+    }
     if headers.is_empty() {
         return Ok(TabularDataset::default());
-    }
-    for (i, h) in headers.iter_mut().enumerate() {
-        if h.is_empty() {
-            *h = format!("列{}", i + 1);
-        }
     }
 
     let mut rows = Vec::new();
@@ -330,7 +346,10 @@ fn load_csv_or_tsv(path: &Path, delimiter: u8) -> Result<TabularDataset, CoreErr
         let mut map = BTreeMap::new();
         let mut any_non_empty = false;
         for (i, header) in headers.iter().enumerate() {
-            let val = rec.get(i).unwrap_or("").trim().to_owned();
+            let val = push_cell_within_budget(
+                rec.get(i).unwrap_or("").trim().to_owned(),
+                &mut total_bytes,
+            )?;
             if !val.is_empty() {
                 any_non_empty = true;
             }
@@ -345,6 +364,8 @@ fn load_csv_or_tsv(path: &Path, delimiter: u8) -> Result<TabularDataset, CoreErr
 
 pub const MAX_DATASET_ROWS: usize = 50_000;
 const MAX_DATASET_COLS: usize = 100;
+const MAX_CELL_BYTES: usize = 8 * 1024;
+const MAX_DATASET_TOTAL_BYTES: usize = 32 * 1024 * 1024;
 const MAX_SPREADSHEET_ZIP_ENTRIES: usize = 512;
 const MAX_SPREADSHEET_UNCOMPRESSED_BYTES: u64 = 64 * 1024 * 1024;
 
@@ -384,57 +405,218 @@ fn preflight_spreadsheet_zip(path: &Path) -> Result<(), CoreError> {
     Ok(())
 }
 
-fn load_spreadsheet(path: &Path) -> Result<TabularDataset, CoreError> {
-    preflight_spreadsheet_zip(path)?;
-    let mut workbook = open_workbook_auto(path)
-        .map_err(|e| CoreError::InvalidInput(format!("打开电子表格失败：{e}")))?;
-    let sheet_names = workbook.sheet_names();
-    for name in sheet_names {
-        let Ok(range) = workbook.worksheet_range(&name) else {
-            continue;
-        };
-        let mut iter = range.rows();
-        let Some(header_row) = iter.next() else {
-            continue;
-        };
-        let headers: Vec<String> = header_row
-            .iter()
-            .take(MAX_DATASET_COLS)
-            .enumerate()
-            .map(|(i, cell)| {
-                let s = cell_to_string(cell);
-                if s.is_empty() {
-                    format!("列{}", i + 1)
-                } else {
-                    s
-                }
-            })
-            .collect();
-        let mut rows = Vec::new();
-        for row in iter {
-            if rows.len() >= MAX_DATASET_ROWS {
-                return Err(CoreError::InvalidInput(format!(
-                    "表格数据超过 {MAX_DATASET_ROWS} 行上限"
-                )));
-            }
-            let mut map = BTreeMap::new();
-            let mut any_non_empty = false;
-            for (i, header) in headers.iter().enumerate() {
-                let val = row.get(i).map(cell_to_string).unwrap_or_default();
-                if !val.is_empty() {
-                    any_non_empty = true;
-                }
-                map.insert(header.clone(), val);
-            }
-            if any_non_empty {
-                rows.push(map);
+fn data_ref_to_string(cell: &calamine::DataRef<'_>) -> String {
+    match cell {
+        calamine::DataRef::Int(v) => v.to_string(),
+        calamine::DataRef::Float(f) => {
+            if f.fract() == 0.0 && f.abs() < 1e15 {
+                format!("{f:.0}")
+            } else {
+                f.to_string()
             }
         }
-        if !headers.is_empty() {
-            return Ok(TabularDataset { headers, rows });
+        calamine::DataRef::SharedString(s) => s.trim().to_owned(),
+        calamine::DataRef::String(s)
+        | calamine::DataRef::DateTimeIso(s)
+        | calamine::DataRef::DurationIso(s) => s.trim().to_owned(),
+        calamine::DataRef::Bool(b) => b.to_string(),
+        calamine::DataRef::DateTime(dt) => dt.to_string(),
+        calamine::DataRef::Error(_) | calamine::DataRef::Empty => String::new(),
+    }
+}
+
+fn assemble_streamed_dataset(
+    raw_rows: BTreeMap<usize, BTreeMap<usize, String>>,
+    mut total_bytes: usize,
+) -> Result<TabularDataset, CoreError> {
+    let mut iter = raw_rows.into_iter();
+    let Some((_, header_cells)) = iter.next() else {
+        return Ok(TabularDataset::default());
+    };
+    let max_col = header_cells.keys().copied().max().unwrap_or(0).min(MAX_DATASET_COLS - 1);
+    let mut headers = Vec::with_capacity(max_col + 1);
+    for col in 0..=max_col {
+        let s = header_cells.get(&col).map(String::as_str).unwrap_or("");
+        let name = if s.is_empty() {
+            push_cell_within_budget(format!("列{}", col + 1), &mut total_bytes)?
+        } else {
+            s.to_owned()
+        };
+        headers.push(name);
+    }
+    let mut rows = Vec::new();
+    for (_, row_cells) in iter {
+        if rows.len() >= MAX_DATASET_ROWS {
+            return Err(CoreError::InvalidInput(format!(
+                "表格数据超过 {MAX_DATASET_ROWS} 行上限"
+            )));
+        }
+        let mut map = BTreeMap::new();
+        let mut any_non_empty = false;
+        for (col, header) in headers.iter().enumerate() {
+            let val = row_cells.get(&col).cloned().unwrap_or_default();
+            if !val.is_empty() {
+                any_non_empty = true;
+            }
+            map.insert(header.clone(), val);
+        }
+        if any_non_empty {
+            rows.push(map);
         }
     }
-    Ok(TabularDataset::default())
+    Ok(TabularDataset { headers, rows })
+}
+
+fn load_range_dataset(range: &calamine::Range<Data>) -> Result<TabularDataset, CoreError> {
+    let (height, _width) = range.get_size();
+    if height > MAX_DATASET_ROWS + 1 {
+        return Err(CoreError::InvalidInput(format!(
+            "表格数据超过 {MAX_DATASET_ROWS} 行上限"
+        )));
+    }
+    let mut iter = range.rows();
+    let Some(header_row) = iter.next() else {
+        return Ok(TabularDataset::default());
+    };
+    let mut total_bytes = 0usize;
+    let mut headers = Vec::new();
+    for (i, cell) in header_row.iter().take(MAX_DATASET_COLS).enumerate() {
+        let s = cell_to_string(cell);
+        let name = if s.is_empty() {
+            format!("列{}", i + 1)
+        } else {
+            s
+        };
+        headers.push(push_cell_within_budget(name, &mut total_bytes)?);
+    }
+    let mut rows = Vec::new();
+    for row in iter {
+        if rows.len() >= MAX_DATASET_ROWS {
+            return Err(CoreError::InvalidInput(format!(
+                "表格数据超过 {MAX_DATASET_ROWS} 行上限"
+            )));
+        }
+        let mut map = BTreeMap::new();
+        let mut any_non_empty = false;
+        for (i, header) in headers.iter().enumerate() {
+            let val = push_cell_within_budget(
+                row.get(i).map(cell_to_string).unwrap_or_default(),
+                &mut total_bytes,
+            )?;
+            if !val.is_empty() {
+                any_non_empty = true;
+            }
+            map.insert(header.clone(), val);
+        }
+        if any_non_empty {
+            rows.push(map);
+        }
+    }
+    Ok(TabularDataset { headers, rows })
+}
+
+fn load_spreadsheet(path: &Path) -> Result<TabularDataset, CoreError> {
+    preflight_spreadsheet_zip(path)?;
+    let workbook = open_workbook_auto(path)
+        .map_err(|e| CoreError::InvalidInput(format!("打开电子表格失败：{e}")))?;
+    match workbook {
+        calamine::Sheets::Xlsx(mut wb) => {
+            for name in wb.sheet_names() {
+                let Ok(mut reader) = wb.worksheet_cells_reader(&name) else {
+                    continue;
+                };
+                let mut raw_rows: BTreeMap<usize, BTreeMap<usize, String>> = BTreeMap::new();
+                let mut total_bytes = 0usize;
+                while let Some(cell) = reader
+                    .next_cell()
+                    .map_err(|e| CoreError::InvalidInput(format!("解析表格单元格失败：{e}")))?
+                {
+                    let (r, c) = cell.get_position();
+                    let row = r as usize;
+                    let col = c as usize;
+                    if row > MAX_DATASET_ROWS {
+                        return Err(CoreError::InvalidInput(format!(
+                            "表格数据超过 {MAX_DATASET_ROWS} 行上限"
+                        )));
+                    }
+                    if col >= MAX_DATASET_COLS {
+                        continue;
+                    }
+                    let val = push_cell_within_budget(
+                        data_ref_to_string(cell.get_value()),
+                        &mut total_bytes,
+                    )?;
+                    if !val.is_empty() {
+                        raw_rows.entry(row).or_default().insert(col, val);
+                    }
+                }
+                if !raw_rows.is_empty() {
+                    return assemble_streamed_dataset(raw_rows, total_bytes);
+                }
+            }
+            Ok(TabularDataset::default())
+        }
+        calamine::Sheets::Xlsb(mut wb) => {
+            for name in wb.sheet_names() {
+                let Ok(mut reader) = wb.worksheet_cells_reader(&name) else {
+                    continue;
+                };
+                let mut raw_rows: BTreeMap<usize, BTreeMap<usize, String>> = BTreeMap::new();
+                let mut total_bytes = 0usize;
+                while let Some(cell) = reader
+                    .next_cell()
+                    .map_err(|e| CoreError::InvalidInput(format!("解析表格单元格失败：{e}")))?
+                {
+                    let (r, c) = cell.get_position();
+                    let row = r as usize;
+                    let col = c as usize;
+                    if row > MAX_DATASET_ROWS {
+                        return Err(CoreError::InvalidInput(format!(
+                            "表格数据超过 {MAX_DATASET_ROWS} 行上限"
+                        )));
+                    }
+                    if col >= MAX_DATASET_COLS {
+                        continue;
+                    }
+                    let val = push_cell_within_budget(
+                        data_ref_to_string(cell.get_value()),
+                        &mut total_bytes,
+                    )?;
+                    if !val.is_empty() {
+                        raw_rows.entry(row).or_default().insert(col, val);
+                    }
+                }
+                if !raw_rows.is_empty() {
+                    return assemble_streamed_dataset(raw_rows, total_bytes);
+                }
+            }
+            Ok(TabularDataset::default())
+        }
+        calamine::Sheets::Xls(mut wb) => {
+            for name in wb.sheet_names() {
+                let Ok(range) = wb.worksheet_range(&name) else {
+                    continue;
+                };
+                let ds = load_range_dataset(&range)?;
+                if !ds.headers.is_empty() {
+                    return Ok(ds);
+                }
+            }
+            Ok(TabularDataset::default())
+        }
+        calamine::Sheets::Ods(mut wb) => {
+            for name in wb.sheet_names() {
+                let Ok(range) = wb.worksheet_range(&name) else {
+                    continue;
+                };
+                let ds = load_range_dataset(&range)?;
+                if !ds.headers.is_empty() {
+                    return Ok(ds);
+                }
+            }
+            Ok(TabularDataset::default())
+        }
+    }
 }
 
 fn cell_to_string(cell: &Data) -> String {
@@ -458,6 +640,9 @@ pub fn parse_recipient_lines(raw: &str) -> TabularDataset {
     let headers = vec!["姓名".into(), "邮箱".into()];
     let mut rows = Vec::new();
     for token in raw.split(['\n', '\r', ',', ';', '，', '；']) {
+        if rows.len() >= MAX_DATASET_ROWS {
+            break;
+        }
         let s = token.trim();
         if s.is_empty() {
             continue;
@@ -1199,5 +1384,73 @@ mod tests {
             zip.write_all(body.as_bytes()).unwrap();
         }
         zip.finish().unwrap();
+    }
+
+    #[test]
+    fn rejects_sparse_xlsx_bomb_and_caps_recipient_lines() {
+        let dir = std::env::temp_dir().join(format!("rustmail-xlsx-bomb-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("bomb.xlsx");
+        let file = File::create(&path).unwrap();
+        let mut zip = ZipWriter::new(file);
+        let opts = SimpleFileOptions::default();
+        let files: &[(&str, &str)] = &[
+            (
+                "[Content_Types].xml",
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>
+  <Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
+</Types>"#,
+            ),
+            (
+                "_rels/.rels",
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>
+</Relationships>"#,
+            ),
+            (
+                "xl/workbook.xml",
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets>
+</workbook>"#,
+            ),
+            (
+                "xl/_rels/workbook.xml.rels",
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
+</Relationships>"#,
+            ),
+            (
+                "xl/worksheets/sheet1.xml",
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <sheetData>
+    <row r="1"><c r="A1" t="inlineStr"><is><t>邮箱</t></is></c></row>
+    <row r="1048576"><c r="XFD1048576" t="inlineStr"><is><t>x</t></is></c></row>
+  </sheetData>
+</worksheet>"#,
+            ),
+        ];
+        for (name, body) in files {
+            zip.start_file(*name, opts).unwrap();
+            zip.write_all(body.as_bytes()).unwrap();
+        }
+        zip.finish().unwrap();
+        let err = load_tabular_file(&path).unwrap_err();
+        assert!(err.to_string().contains("上限"), "unexpected error: {err}");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let huge_lines = (0..(MAX_DATASET_ROWS + 50))
+            .map(|i| format!("u{i}@example.com"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let parsed = parse_recipient_lines(&huge_lines);
+        assert_eq!(parsed.rows.len(), MAX_DATASET_ROWS);
     }
 }

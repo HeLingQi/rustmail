@@ -60,10 +60,13 @@ fn is_forbidden_llm_ip(ip: std::net::IpAddr) -> bool {
                 || v4.is_multicast()
                 || oct[0] == 0
                 || (oct[0] == 100 && (64..=127).contains(&oct[1]))
+                || (oct[0] == 192 && oct[1] == 0 && oct[2] == 0)
+                || (oct[0] == 198 && (oct[1] == 18 || oct[1] == 19))
+                || oct[0] >= 240
         }
         std::net::IpAddr::V6(v6) => {
-            if let Some(mapped) = v6.to_ipv4_mapped() {
-                return is_forbidden_llm_ip(std::net::IpAddr::V4(mapped));
+            if let Some(v4) = v6.to_ipv4() {
+                return is_forbidden_llm_ip(std::net::IpAddr::V4(v4));
             }
             let seg = v6.segments();
             v6.is_loopback()
@@ -71,6 +74,19 @@ fn is_forbidden_llm_ip(ip: std::net::IpAddr) -> bool {
                 || v6.is_multicast()
                 || (seg[0] & 0xfe00) == 0xfc00
                 || (seg[0] & 0xffc0) == 0xfe80
+                || (seg[0] & 0xffc0) == 0xfec0
+                || (seg[0] == 0x0064
+                    && seg[1] == 0xff9b
+                    && ((seg[2] == 0 && seg[3] == 0 && seg[4] == 0 && seg[5] == 0)
+                        || seg[2] == 0x0001))
+                || (seg[0] == 0
+                    && seg[1] == 0
+                    && seg[2] == 0
+                    && seg[3] == 0
+                    && seg[4] == 0xffff
+                    && seg[5] == 0)
+                || seg[0] == 0x2002
+                || (seg[0] == 0x2001 && (seg[1] == 0x0000 || seg[1] == 0x0db8))
         }
     }
 }
@@ -112,6 +128,7 @@ pub async fn run_ai_assist_with_policy(
         .to_owned();
     let port = parsed.port_or_known_default().unwrap_or(80);
     let mut builder = reqwest::Client::builder()
+        .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(std::time::Duration::from_secs(20));
     if !allow_private {
